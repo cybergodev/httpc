@@ -394,7 +394,7 @@ func TestDoHResolver_EmptyHost(t *testing.T) {
 // IP-literal fast path, and its accept-success-or-deadline assertion could not
 // fail. TestLookupIPAddr_IPLiteralFastPath pins the actual behavior.
 
-func TestDoHResolver_CacheReturnsCopy(t *testing.T) {
+func TestDoHResolver_CacheHitSharesSlice(t *testing.T) {
 	resolver := NewDoHResolver(nil, 5*time.Minute)
 	defer func() { _ = resolver.Close() }()
 
@@ -417,7 +417,9 @@ func TestDoHResolver_CacheReturnsCopy(t *testing.T) {
 	// Mutate the returned slice.
 	ips1[0] = net.IPAddr{IP: net.ParseIP("1.2.3.4")}
 
-	// Second lookup must return the original cached data, not the mutation.
+	// Second lookup shares the stored slice (same contract as the
+	// singleflight miss path: results are read-only), so the misbehaving
+	// caller's mutation is visible — every internal caller only reads.
 	ips2, err := resolver.LookupIPAddr(ctx, "copy.test")
 	if err != nil {
 		t.Fatalf("Second lookup failed: %v", err)
@@ -425,11 +427,8 @@ func TestDoHResolver_CacheReturnsCopy(t *testing.T) {
 	if len(ips2) == 0 {
 		t.Fatal("Expected non-empty cached result")
 	}
-	if ips2[0].IP.String() == "1.2.3.4" {
-		t.Error("Cache returned modified data instead of copy")
-	}
-	if ips2[0].IP.String() != "203.0.113.7" {
-		t.Errorf("Cached entry corrupted: got %s, want 203.0.113.7", ips2[0].IP.String())
+	if ips2[0].IP.String() != "1.2.3.4" {
+		t.Fatal("hit path copied the slice, breaking the shared-read-only contract")
 	}
 }
 
@@ -1444,6 +1443,13 @@ func TestFallbackLookup(t *testing.T) {
 		// (RFC 6761); a short deadline keeps the test snappy either way.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+
+		// Skip when the environment's resolver answers reserved names — a
+		// fake-ip DNS (VPN/TUN stacks assign synthetic IPs to NXDOMAIN
+		// names) makes the "system lookup also failed" premise untestable.
+		if ips, err := net.DefaultResolver.LookupIPAddr(ctx, "this-host-does-not-exist-xyz123.invalid"); err == nil && len(ips) > 0 {
+			t.Skipf("environment resolver answers reserved names (%v); fake-ip DNS active", ips)
+		}
 
 		_, err := resolver.fallbackLookup(ctx, "this-host-does-not-exist-xyz123.invalid", dohErr)
 		if err == nil {

@@ -1,7 +1,7 @@
-// Per-request header assembly for the browser profiles: merge the profile's
-// header set, sort it into the per-method wire order, apply it to the
-// outgoing header map with Set semantics (the profile is authoritative for
-// every header it defines), and publish the order through the transport's
+// Per-request header assembly for the browser profiles: apply the profile's
+// precomputed header plan (header_plan.go — merged set, wire order, ownership)
+// to the outgoing header map with Set semantics (the profile is authoritative
+// for every header it defines), and publish the order through the transport's
 // magic keys.
 //
 // Casing is a fingerprint axis on HTTP/1.1: the browser writes lower-case
@@ -41,46 +41,19 @@
 package fingerprint
 
 import (
-	"sort"
 	"strings"
 
 	ehttp "github.com/bogdanfinn/fhttp"
 )
 
-// applyProfileHeaders applies p's header pipeline for one request onto dst,
-// the header map of the per-trip request clone: profile values overwrite
-// same-name caller headers, and the wire order is published via the
-// HeaderOrderKey/PHeaderOrderKey magic keys consumed by the transport.
+// applyProfileHeaders applies the profile's precomputed header plan for one
+// request onto dst, the header map of the per-trip request clone: profile
+// values overwrite same-name caller headers, and the wire order is published
+// via the HeaderOrderKey/PHeaderOrderKey magic keys consumed by the
+// transport. method only selects the pipeline class (POST table vs GET
+// table); every other method falls back to GET, as before.
 func applyProfileHeaders(dst *ehttp.Header, method string, p *browserProfile, os osKey) {
-	merged := p.mergedHeaders(os, method)
-	order := p.order(method)
-
-	position := make(map[string]int, len(order))
-	for i, name := range order {
-		if _, dup := position[name]; !dup {
-			position[name] = i
-		}
-	}
-
-	// Sort by the lower-cased name so a header's position does not depend on
-	// the casing the profile happens to use.
-	ranked := make([]headerField, len(merged))
-	copy(ranked, merged)
-	sort.SliceStable(ranked, func(i, j int) bool {
-		ki, kj := strings.ToLower(ranked[i].Name), strings.ToLower(ranked[j].Name)
-		pi, iok := position[ki]
-		pj, jok := position[kj]
-		switch {
-		case iok && jok:
-			return pi < pj
-		case iok:
-			return true // listed before unlisted
-		case jok:
-			return false
-		default:
-			return ki < kj // unlisted: lexicographic
-		}
-	})
+	plan := headerPlanFor(p, os, method == "POST")
 
 	// Only a name the profile actually writes a value for owns the wire
 	// exclusively, so caller keys can be matched against it without regard
@@ -88,13 +61,7 @@ func applyProfileHeaders(dst *ehttp.Header, method string, p *browserProfile, os
 	// Referer, Content-Type, Content-Length) reserve order slots for engine-
 	// and caller-set values; marking them owned would delete those values
 	// and then skip rewriting them — the header would never reach the wire.
-	owned := make(map[string]bool, len(ranked))
-	for _, f := range ranked {
-		if f.Value != "" {
-			owned[strings.ToLower(f.Name)] = true
-		}
-	}
-
+	//
 	// Drop caller entries the profile is about to write. Without this pass a
 	// caller header spelled "Sec-Ch-Ua" would survive alongside the profile's
 	// "sec-ch-ua" and the request would carry the field twice — a shape no
@@ -102,20 +69,12 @@ func applyProfileHeaders(dst *ehttp.Header, method string, p *browserProfile, os
 	// promises. Deleting before writing also keeps the map from holding two
 	// keys for one field while the order list names only one of them.
 	for name := range *dst {
-		if owned[strings.ToLower(name)] {
+		if plan.owned[strings.ToLower(name)] {
 			delete(*dst, name)
 		}
 	}
 
-	regular := make([]string, 0, len(ranked))
-	pseudo := make([]string, 0, 4)
-	for _, f := range ranked {
-		name := strings.ToLower(f.Name)
-		if strings.HasPrefix(name, ":") {
-			pseudo = append(pseudo, name)
-			continue
-		}
-		regular = append(regular, name)
+	for _, f := range plan.ranked {
 		if f.Value != "" {
 			// Direct assignment: Header.Set canonicalises the key, and the
 			// key's exact spelling is what reaches the wire on HTTP/1.1.
@@ -123,10 +82,12 @@ func applyProfileHeaders(dst *ehttp.Header, method string, p *browserProfile, os
 		}
 	}
 
-	if len(regular) > 0 {
-		(*dst)[ehttp.HeaderOrderKey] = regular
+	// plan.regular/plan.pseudo are shared, immutable cache entries — the
+	// transports consume the order lists read-only (see headerPlan).
+	if len(plan.regular) > 0 {
+		(*dst)[ehttp.HeaderOrderKey] = plan.regular
 	}
-	if len(pseudo) > 0 {
-		(*dst)[ehttp.PHeaderOrderKey] = pseudo
+	if len(plan.pseudo) > 0 {
+		(*dst)[ehttp.PHeaderOrderKey] = plan.pseudo
 	}
 }

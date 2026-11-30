@@ -398,5 +398,10 @@ result, err := dc.Download(ctx, "/files/data.csv",
     &httpc.DownloadConfig{FilePath: "data.csv"})
 ```
 
+> **Credential note:** headers set via `SetHeader` (e.g. `Authorization`)
+> persist in the DomainClient session snapshot across requests;
+> `WithBasicAuth` / `WithBearerToken` are excluded from that snapshot. Treat
+> header-set credentials as long-lived state and rotate them explicitly.
+
 Every method from the `Client` interface works with relative paths:
 `Get` / `Post` / `Put` / `Patch` / `Delete` / `Head` / `Options` / `Request`.

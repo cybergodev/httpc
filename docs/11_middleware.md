@@ -79,6 +79,12 @@ httpc.AuditMiddleware(auditCfgJSON)
 
 `AuditEvent` supports JSON serialization via `MarshalJSON()`.
 
+When `IncludeHeaders: true`, the default `MaskHeaders` set covers the built-in
+credential headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`,
+`X-Auth-Token`, `Proxy-Authorization`). Custom credential headers (e.g.
+`X-Session-Token`) must be added to `AuditConfig.MaskHeaders` explicitly, or
+they reach the audit event in clear text.
+
 ## Chaining
 
 ```go

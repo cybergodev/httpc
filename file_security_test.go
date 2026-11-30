@@ -1,6 +1,7 @@
 package httpc
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -123,5 +124,46 @@ func TestSystemPathsPerGOOS(t *testing.T) {
 				t.Errorf("linux denylist must not block the user-writable %q", open)
 			}
 		}
+	}
+}
+
+// TestIsSystemPath_UnsetEnvVar pins the empty-string sentinel: os.ExpandEnv
+// substitutes "" for an unset variable, so the not-set check must compare
+// against "" — the previous raw-pattern comparison never fired and an unset
+// var degraded the prefix to "\", which fail-opened the non-C: Windows dirs
+// the literal list doesn't cover while falsely matching every drive-relative
+// "\..." path. Sequential test: it mutates process env (restored via cleanup).
+func TestIsSystemPath_UnsetEnvVar(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("env-var system path patterns are windows-only")
+	}
+
+	const varName = "SystemRoot"
+	saved, hadVar := os.LookupEnv(varName)
+	t.Cleanup(func() {
+		if hadVar {
+			_ = os.Setenv(varName, saved)
+		} else {
+			_ = os.Unsetenv(varName)
+		}
+	})
+	if err := os.Unsetenv(varName); err != nil {
+		t.Fatalf("Unsetenv(%s): %v", varName, err)
+	}
+
+	if isSystemPath(`\foo\bar.txt`) {
+		t.Errorf(`isSystemPath("\foo\bar.txt") = true with SystemRoot unset; want false (drive-relative paths are not system paths)`)
+	}
+	// The literal entries keep guarding the C: drive without the env var.
+	if !isSystemPath(`C:\Windows\System32\drivers\etc\hosts`) {
+		t.Errorf(`isSystemPath("C:\Windows\...") = false with SystemRoot unset; want true (literal entries)`)
+	}
+
+	// With the variable set to a non-C location, the expanded form gates it.
+	if err := os.Setenv(varName, `D:\Windows`); err != nil {
+		t.Fatalf("Setenv(%s): %v", varName, err)
+	}
+	if !isSystemPath(`D:\Windows\System32\x.dll`) {
+		t.Errorf(`isSystemPath("D:\Windows\System32\x.dll") = false; want true (expanded ${SystemRoot} entry)`)
 	}
 }

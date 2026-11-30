@@ -208,8 +208,8 @@ const (
 // The final handler is executed after all middlewares have processed the request.
 //
 // Nil entries are skipped: New builds the chain from Config.Middleware.Middlewares
-// at construction time, outside every recover safety net, so a nil MiddlewareFunc
-// must degrade to a no-op rather than crash the constructor (and direct Chain
+// behind buildMiddlewareChain's panic-to-error guard, so a nil MiddlewareFunc
+// degrades to a no-op rather than failing the constructor (and direct Chain
 // users get the same tolerance).
 //
 // Middlewares that WRAP the returned ResponseMutator in their own type should
@@ -331,13 +331,15 @@ func RequestIDMiddleware(config *RequestIDConfig) MiddlewareFunc {
 		}
 	}
 
+	// Header keys are stored canonicalized (engine Request.SetHeader); the
+	// canonical form of the configured name is fixed at construction, so the
+	// per-request handler reads it without recomputing.
+	canonicalName := http.CanonicalHeaderKey(headerName)
+
 	return func(next Handler) Handler {
 		return func(ctx context.Context, req RequestMutator) (ResponseMutator, error) {
-			// Header keys are stored canonicalized (engine Request.SetHeader),
-			// so presence is a direct map read on the canonical form. A
-			// caller-supplied header in any casing ("x-request-id") is stored
-			// under the same canonical key and is still respected.
-			canonicalName := http.CanonicalHeaderKey(headerName)
+			// A caller-supplied header in any casing ("x-request-id") is
+			// stored under the same canonical key and is still respected.
 			if _, exists := req.Headers()[canonicalName]; !exists {
 				req.SetHeader(headerName, generator())
 			}
@@ -406,6 +408,11 @@ func TimeoutMiddleware(config *TimeoutMiddlewareConfig) MiddlewareFunc {
 			baseCtx := req.Context()
 			if baseCtx == nil {
 				baseCtx = ctx
+			}
+			// The engine tolerates a nil ctx, but context.WithTimeout(nil, ...)
+			// panics — fall back to Background so the deadline still applies.
+			if baseCtx == nil {
+				baseCtx = context.Background()
 			}
 
 			timeoutCtx, cancel := context.WithTimeout(baseCtx, timeout)

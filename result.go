@@ -27,7 +27,7 @@ var resultBuilderPool = sync.Pool{
 
 const (
 	// maxResultBuilderCap bounds the backing array retained by resultBuilderPool.
-	// Mirrors the cap guards on formBuilderPool / errorBuilderPool so a result
+	// Mirrors the cap guards on formBuilderPool and the engine text-buffer pool so a result
 	// with an unusually large header set cannot bloat the pooled builder.
 	maxResultBuilderCap = 4096
 )
@@ -245,8 +245,10 @@ func (r *Result) GetCookie(name string) *http.Cookie {
 	if r == nil || r.Response == nil {
 		return nil
 	}
+	// Hand-built Results (blessed for tests/mocks) may carry nil cookie
+	// elements; skip them instead of dereferencing.
 	for _, cookie := range r.Response.Cookies {
-		if cookie.Name == name {
+		if cookie != nil && cookie.Name == name {
 			return cookie
 		}
 	}
@@ -264,7 +266,7 @@ func (r *Result) GetRequestCookie(name string) *http.Cookie {
 		return nil
 	}
 	for _, cookie := range r.Request.Cookies {
-		if cookie.Name == name {
+		if cookie != nil && cookie.Name == name {
 			return cookie
 		}
 	}
@@ -367,7 +369,7 @@ func (r *Result) String() string {
 	// which the next pool user overwrites.
 	result := strings.Clone(b.String())
 	// Guard against retaining an oversized backing array in the pool — matches
-	// the cap guards on formBuilderPool and errorBuilderPool.
+	// the cap guards on formBuilderPool and the engine text-buffer pool.
 	if b.Cap() <= maxResultBuilderCap {
 		resultBuilderPool.Put(b)
 	}

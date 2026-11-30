@@ -888,9 +888,18 @@ func TestPoolManager_HasProxy(t *testing.T) {
 // fingerprint adapter uses to apply the same proxy-selection logic as the
 // standard transport.
 func TestPoolManager_SelectProxy(t *testing.T) {
+	newReq := func(t *testing.T, rawURL string) *http.Request {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		return req
+	}
+
 	t.Run("nil receiver", func(t *testing.T) {
 		var pm *PoolManager
-		got, err := pm.SelectProxy(context.Background(), &url.URL{Scheme: "https", Host: "example.com"})
+		got, err := pm.SelectProxy(newReq(t, "https://example.com/"))
 		if got != nil || err != nil {
 			t.Errorf("SelectProxy on nil receiver = (%v, %v), want (nil, nil)", got, err)
 		}
@@ -907,22 +916,26 @@ func TestPoolManager_SelectProxy(t *testing.T) {
 		if pm.proxyFunc != nil {
 			t.Fatal("expected nil proxyFunc for direct-connection config")
 		}
-		got, err := pm.SelectProxy(context.Background(), &url.URL{Scheme: "https", Host: "example.com"})
+		got, err := pm.SelectProxy(newReq(t, "https://example.com/"))
 		if got != nil || err != nil {
 			t.Errorf("SelectProxy with nil proxyFunc = (%v, %v), want (nil, nil)", got, err)
 		}
 	})
 
-	t.Run("nil target", func(t *testing.T) {
+	t.Run("nil request and nil URL", func(t *testing.T) {
 		pm, err := NewPoolManager(&Config{ProxyURL: "http://proxy.example.com:8080"})
 		if err != nil {
 			t.Fatalf("NewPoolManager: %v", err)
 		}
 		defer func() { _ = pm.Close() }()
 
-		got, err := pm.SelectProxy(context.Background(), nil)
-		if got != nil || err != nil {
-			t.Errorf("SelectProxy with nil target = (%v, %v), want (nil, nil)", got, err)
+		if got, err := pm.SelectProxy(nil); got != nil || err != nil {
+			t.Errorf("SelectProxy with nil request = (%v, %v), want (nil, nil)", got, err)
+		}
+		req := newReq(t, "https://example.com/")
+		req.URL = nil
+		if got, err := pm.SelectProxy(req); got != nil || err != nil {
+			t.Errorf("SelectProxy with nil URL = (%v, %v), want (nil, nil)", got, err)
 		}
 	})
 
@@ -933,7 +946,7 @@ func TestPoolManager_SelectProxy(t *testing.T) {
 		}
 		defer func() { _ = pm.Close() }()
 
-		got, err := pm.SelectProxy(context.Background(), &url.URL{Scheme: "https", Host: "example.com"})
+		got, err := pm.SelectProxy(newReq(t, "https://example.com/"))
 		if err != nil {
 			t.Fatalf("SelectProxy: %v", err)
 		}
@@ -952,7 +965,7 @@ func TestPoolManager_SelectProxy(t *testing.T) {
 		}
 		defer func() { _ = pm.Close() }()
 
-		got, err := pm.SelectProxy(context.Background(), &url.URL{Scheme: "https", Host: "example.com"})
+		got, err := pm.SelectProxy(newReq(t, "https://example.com/"))
 		if err != nil {
 			t.Fatalf("SelectProxy: %v", err)
 		}
@@ -961,8 +974,8 @@ func TestPoolManager_SelectProxy(t *testing.T) {
 		}
 
 		// Per-attempt index on the context routes through SelectIndex.
-		ctx := WithProxyAttempt(context.Background(), 1)
-		got, err = pm.SelectProxy(ctx, &url.URL{Scheme: "https", Host: "example.com"})
+		req := newReq(t, "https://example.com/").WithContext(WithProxyAttempt(context.Background(), 1))
+		got, err = pm.SelectProxy(req)
 		if err != nil {
 			t.Fatalf("SelectProxy with attempt: %v", err)
 		}

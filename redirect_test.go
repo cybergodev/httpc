@@ -486,6 +486,44 @@ func TestRedirect_ZeroMaxRedirectsFallsBackToDefault(t *testing.T) {
 	})
 }
 
+// TestRedirect_PerRequestZeroDisables pins the WithMaxRedirects(0) contract:
+// the per-request pointer makes 0 an explicit disable — exactly one request
+// reaches the server and the first redirect hop stops with "stopped after 0
+// redirects", the same error shape as limit 1. The config-level sentinel 0
+// keeps following the default chain (see
+// TestRedirect_ZeroMaxRedirectsFallsBackToDefault); the two zeros are kept
+// distinct by the config conversion, which normalizes an unset config value
+// to the default before the transport can see it.
+func TestRedirect_PerRequestZeroDisables(t *testing.T) {
+	t.Parallel()
+
+	requestCount := 0
+	var redirectServer *httptest.Server
+	redirectServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		http.Redirect(w, r, redirectServer.URL, http.StatusFound)
+	}))
+	defer redirectServer.Close()
+
+	client, err := New(testConfig())
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.Get(redirectServer.URL, WithMaxRedirects(0)); err == nil || !strings.Contains(err.Error(), "stopped after 0 redirects") {
+		t.Fatalf("error = %v, want \"stopped after 0 redirects\"", err)
+	}
+	if requestCount != 1 {
+		t.Errorf("server hits = %d, want exactly 1 (no redirect followed)", requestCount)
+	}
+
+	// Limit 1 is the closest explicit ceiling: same single-request shape.
+	if _, err := client.Get(redirectServer.URL, WithMaxRedirects(1)); err == nil || !strings.Contains(err.Error(), "stopped after 1 redirects") {
+		t.Fatalf("error = %v, want \"stopped after 1 redirects\"", err)
+	}
+}
+
 // TestRedirect_MixedStatusCodes was removed: the 3-hop chain with RedirectCount
 // assertion is covered by TestRedirect_AutoFollow, and each redirect status
 // individually by TestRedirect_DifferentStatusCodes.

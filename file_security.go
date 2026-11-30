@@ -271,10 +271,15 @@ func isSystemPath(absPath string) bool {
 
 	for _, entry := range cachedSystemPaths {
 		if entry.envPattern != "" {
-			// Windows env-var pattern: expand at check time
+			// Windows env-var pattern: expand at check time. os.ExpandEnv
+			// substitutes "" for an unset variable, so the not-set sentinel is
+			// the EMPTY string — comparing against the raw pattern never fires,
+			// and an unset var previously degraded the prefix to "\" (fail-open:
+			// non-C: Windows dirs the literal list doesn't cover lost their
+			// protection, while every drive-relative "\..." path falsely matched).
 			expanded := os.ExpandEnv(entry.envPattern)
-			if expanded == entry.envPattern {
-				continue // env var not set
+			if expanded == "" {
+				continue // env var not set (or set empty) — no prefix to match
 			}
 			normalized := strings.TrimRight(strings.ToLower(expanded), "\\") + "\\"
 			if strings.HasPrefix(pathNorm, normalized) {
@@ -373,13 +378,13 @@ func isShortNameComponent(comp string) bool {
 		return false
 	}
 	base, ext, hasExt := strings.Cut(comp, ".")
+	// IndexByte returns the FIRST '~', and the digit check below rejects any
+	// additional '~' after it ("a~b~1" is not a numeric suffix) — a generated
+	// 8.3 alias has exactly one tilde; no separate multi-tilde scan needed.
 	tilde := strings.IndexByte(base, '~')
 	if tilde <= 0 || tilde == len(base)-1 {
 		return false // no '~', empty prefix (a generated alias always has
 		// one), or nothing after the '~'
-	}
-	if strings.Contains(base[:tilde], "~") {
-		return false
 	}
 	for i := tilde + 1; i < len(base); i++ {
 		if base[i] < '0' || base[i] > '9' {

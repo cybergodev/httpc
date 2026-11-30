@@ -280,3 +280,90 @@ func TestWithBodyInvalidKindRejected(t *testing.T) {
 		}
 	}
 }
+
+// TestWithQuery_TypedNilSkipped pins the typed-nil guard: a nil pointer /
+// slice / map held in the interface (the common shape of a nil field from a
+// conditionally-built struct or JSON decode) is skipped like an untyped nil
+// — the previous `value == nil` check missed it, and fmt rendered the stored
+// value as the literal "%3Cnil%3E" in the URL.
+func TestWithQuery_TypedNilSkipped(t *testing.T) {
+	req := engine.AcquireRequest()
+	defer engine.ReleaseRequest(req)
+
+	if err := WithQuery("flag", (*int)(nil)).apply(req); err != nil {
+		t.Fatalf("typed-nil pointer should be skipped, got error: %v", err)
+	}
+	if _, exists := req.QueryParams()["flag"]; exists {
+		t.Errorf(`typed-nil pointer stored in query params; it renders as the literal "%%3Cnil%%3E" in the URL`)
+	}
+
+	if err := WithQueryMap(map[string]any{"m": []string(nil), "live": 1}).apply(req); err != nil {
+		t.Fatalf("typed-nil slice in WithQueryMap should be skipped, got error: %v", err)
+	}
+	if _, exists := req.QueryParams()["m"]; exists {
+		t.Errorf("typed-nil slice stored in query params; want skipped")
+	}
+	if v, ok := req.QueryParams()["live"]; !ok || v != 1 {
+		t.Errorf("non-nil sibling param lost: %v %v", v, ok)
+	}
+}
+
+// TestParseCookieString_EmptyNameSegments pins the strict builder contract:
+// an empty NAME in any segment is malformed — the leading-byte-only check
+// missed " =a" / ";=a" / "a=1; =2", which silently parsed to an empty list
+// (a no-op request, no error) while "=a" errored. The lenient response-header
+// parser (parseCookieHeader) still drops bad segments silently; only this
+// builder is strict.
+func TestParseCookieString_EmptyNameSegments(t *testing.T) {
+	for _, in := range []string{"=abc", " =abc", ";=abc", "a=1; =2", "a=1;;=3"} {
+		_, err := parseCookieString(in)
+		if err == nil {
+			t.Errorf("parseCookieString(%q) = nil error, want malformed-cookie error (empty name)", in)
+			continue
+		}
+		if !strings.Contains(err.Error(), "empty name") {
+			t.Errorf("parseCookieString(%q) error = %v, want empty-name message", in, err)
+		}
+	}
+
+	// Legal input is unaffected: stray separators and surrounding whitespace.
+	for _, in := range []string{"a=1", "a=1; b=2", "a=1; ; b=2", " sessionid=xyz "} {
+		cookies, err := parseCookieString(in)
+		if err != nil {
+			t.Errorf("parseCookieString(%q) unexpected error: %v", in, err)
+			continue
+		}
+		if len(cookies) == 0 {
+			t.Errorf("parseCookieString(%q) = no cookies, want parsed pairs", in)
+		}
+	}
+}
+
+// TestValidateConfig_DeterministicHeaderErrorKey pins the sorted-key
+// validation order: WithHeaderMap / SetHeaders / WithQueryMap all report the
+// offending key deterministically, and ValidateConfig previously iterated the
+// raw map — the SAME config could report a different first error key per run.
+func TestValidateConfig_DeterministicHeaderErrorKey(t *testing.T) {
+	var firstErr string
+	for i := 0; i < 50; i++ {
+		cfg := DefaultConfig()
+		cfg.Defaults.Headers = map[string]string{
+			"Zbad":   "v\x01", // invalid value control char
+			"Abad":   "v\x01", // invalid value control char (sorted first)
+			"Mbad\n": "v",     // invalid key char
+		}
+		err := ValidateConfig(&cfg)
+		if err == nil {
+			t.Fatal("ValidateConfig accepted invalid headers")
+		}
+		msg := err.Error()
+		if firstErr == "" {
+			firstErr = msg
+		} else if msg != firstErr {
+			t.Fatalf("ValidateConfig error key order unstable: first %q, then %q", firstErr, msg)
+		}
+		if !strings.Contains(msg, "Abad") {
+			t.Errorf("sorted-order first offending key should be Abad, got: %v", msg)
+		}
+	}
+}

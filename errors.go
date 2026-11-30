@@ -72,7 +72,10 @@ var (
 	ErrInvalidHeader = errors.New("invalid header")
 
 	// ErrInvalidTimeout is returned when timeout is negative or exceeds limits.
-	// Timeout must be between 0 and 30 minutes.
+	// Scope-dependent: at the CONFIG level (Timeouts.Request) 0 is valid and
+	// means "no timeout", so the accepted range is [0, 30min]; the per-request
+	// WithTimeout additionally rejects 0 ("zero is not a valid request timeout
+	// — use WithNoTimeout"), making its accepted range (0, 30min].
 	ErrInvalidTimeout = errors.New("invalid timeout")
 
 	// ErrInvalidRetry is returned when retry configuration is invalid.

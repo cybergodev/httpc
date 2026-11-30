@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -9,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 
 	"github.com/cybergodev/httpc/internal/connection"
@@ -117,29 +115,12 @@ type ClientError struct {
 	causeMsg string
 }
 
-// errorBuilderPool reduces buffer allocations in ClientError.Error(). It
-// pools *bytes.Buffer — NOT strings.Builder: strings.Builder.Reset discards
-// the backing array (buf = nil), so pooling it retains nothing but the
-// ~32-byte header and every reuse regrows from zero; bytes.Buffer.Reset
-// keeps the backing slice. The result is COPIED out (string(b.Bytes()))
-// before the Put — bytes.Buffer's String aliases the live buffer, which the
-// next pool user overwrites.
-var errorBuilderPool = sync.Pool{
-	New: func() any {
-		return &bytes.Buffer{}
-	},
-}
-
 // Error implements the error interface. It formats the error as
 // "METHOD url: message" (with credentials redacted from the URL) followed by
 // the cause and attempt count when present.
 func (e *ClientError) Error() string {
 	// Estimate capacity: method (~8) + URL (~64) + message (~64) + cause (~64) + overhead
-	b, _ := errorBuilderPool.Get().(*bytes.Buffer)
-	if b == nil {
-		b = &bytes.Buffer{}
-	}
-	b.Reset()
+	b := getTextBuffer()
 	b.Grow(220)
 
 	var numBuf [12]byte
@@ -182,9 +163,7 @@ func (e *ClientError) Error() string {
 	// Clone before pooling: bytes.Buffer.String aliases the live buffer,
 	// which the next pool user overwrites.
 	result := strings.Clone(b.String())
-	if b.Cap() <= 1024 {
-		errorBuilderPool.Put(b)
-	}
+	putTextBuffer(b, maxErrorBufferCap)
 	return result
 }
 

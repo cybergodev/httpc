@@ -153,6 +153,22 @@ if err != nil {
 }
 ```
 
+### Disable Redirects via the Limit
+
+```go
+// WithMaxRedirects(0) disables redirect following for this request: the first
+// redirect response is returned together with a "stopped after 0 redirects"
+// error — the same shape as WithMaxRedirects(1).
+result, err := client.Get("https://example.com/redirect",
+    httpc.WithMaxRedirects(0),
+)
+```
+
+This per-request zero differs from the config-level `Security.MaxRedirects`,
+where `0` means "not configured" and maps to the default limit of 10. For a
+variant that hands back the redirect response without an error, use
+`WithFollowRedirects(false)` instead.
+
 ### Combine Options
 
 ```go

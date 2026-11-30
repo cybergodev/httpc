@@ -41,9 +41,9 @@ func (d *Detector) detectPlatform() func(*http.Request) (*url.URL, error) {
 		if isLoopbackRequest(req) || windowsProxyBypass(req.URL.Hostname(), bypass) {
 			return nil, nil
 		}
-		// Per-protocol registry values route by scheme; when only one entry
-		// is present parseWindowsProxyRoutes assigns it to both schemes,
-		// matching Windows' own fallback.
+		// Per-protocol registry values route by scheme; a scheme with no (or
+		// an unparsable) entry has a nil route, and returning (nil, nil) is
+		// net/http's direct connection — Windows' own per-protocol semantics.
 		if req.URL.Scheme == "http" {
 			return routes.httpURL, nil
 		}
@@ -179,11 +179,14 @@ type windowsProxyRoutes struct {
 }
 
 // parseWindowsProxyRoutes parses "server:port" (one proxy for both schemes)
-// or per-protocol "http=a:80;https=b:443" syntax. When both entries are
-// present each scheme routes to its own entry — Windows itself routes
-// per-protocol, and collapsing to the https entry would send plaintext
-// http:// traffic to the https proxy port. When only one entry is present it
-// applies to both schemes, matching Windows' fallback.
+// or per-protocol "http=a:80;https=b:443" syntax. The simple form serves both
+// schemes — that is Windows' single-value ProxyServer semantics. The
+// per-protocol form routes by scheme: a scheme with no (or an unparsable)
+// entry stays nil, which the consumer reads as "connect directly" — Windows
+// itself routes per-protocol and does NOT fall back from one scheme to the
+// other (the previous http↔https force-fallback sent plaintext traffic to a
+// TLS-only proxy port while claiming to match an OS fallback that does not
+// exist for this form).
 func parseWindowsProxyRoutes(proxyStr string) (*windowsProxyRoutes, error) {
 	proxyStr = strings.TrimSpace(proxyStr)
 	if proxyStr == "" {
@@ -203,26 +206,24 @@ func parseWindowsProxyRoutes(proxyStr string) (*windowsProxyRoutes, error) {
 		// scheme here (a "socks://" per-protocol value kept a scheme net/http
 		// cannot use, failing per-request instead of at detection) and skipped
 		// the bare-socks normalization its own simple-format branch below applied.
-		parse := func(server string) (*url.URL, error) {
-			return validation.ParseSystemProxyURL(server)
+		// An unparsable entry is SKIPPED, not fatal: Windows keeps the remaining
+		// protocol's proxy, while aborting the whole detection silently disabled
+		// the system proxy even for the valid scheme.
+		parse := func(server string) *url.URL {
+			u, err := validation.ParseSystemProxyURL(server)
+			if err != nil {
+				return nil // invalid entry: that scheme routes direct
+			}
+			return u
 		}
-		httpURL, err := parse(servers["http"])
-		if err != nil {
-			return nil, fmt.Errorf("invalid http proxy in per-protocol config: %w", err)
-		}
-		httpsURL, err := parse(servers["https"])
-		if err != nil {
-			return nil, fmt.Errorf("invalid https proxy in per-protocol config: %w", err)
-		}
+		httpURL := parse(servers["http"])
+		httpsURL := parse(servers["https"])
 		if httpURL == nil && httpsURL == nil {
 			return nil, fmt.Errorf("no http/https proxy found in per-protocol config: %q", proxyStr)
 		}
-		if httpURL == nil {
-			httpURL = httpsURL
-		}
-		if httpsURL == nil {
-			httpsURL = httpURL
-		}
+		// Missing (or invalid) entries stay nil — the consumer treats a nil
+		// scheme route as "connect directly", mirroring Windows per-protocol
+		// semantics. No cross-scheme fallback: see the function doc above.
 		return &windowsProxyRoutes{httpURL: httpURL, httpsURL: httpsURL}, nil
 	}
 

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1903,6 +1904,106 @@ func TestAcquireDownloadLockTempSibling(t *testing.T) {
 		t.Error("acquire(dest) succeeded while the sibling-holding download owns dest's temp sibling")
 	}
 	releaseB()
+}
+
+// TestAcquireDownloadLockReleaseRace hammers the acquire/release cycle and
+// pins the one-writer invariant: at any instant at most one goroutine may
+// hold ok==true for the same path. The pre-fix release ordering (Unlock
+// before CompareAndDelete) let an acquirer take a mutex the holder had just
+// detached from the map — two goroutines then both held ok==true on
+// different mutexes for one destination, silently losing the serialization
+// the lock exists to provide. Releasing holders must delete the entry while
+// still holding the lock, and acquirers must verify the entry still points
+// at their mutex before proceeding.
+func TestAcquireDownloadLockReleaseRace(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "race.bin")
+
+	var active, violations atomic.Int64
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	for range 8 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				release, ok := acquireDownloadLock(dest)
+				if !ok {
+					continue // contention is the common case under the hammer
+				}
+				if active.Add(1) > 1 {
+					violations.Add(1)
+				}
+				// Widen the hold window so an overlapping (buggy) acquirer is
+				// observable instead of straddling two adjacent instructions.
+				runtime.Gosched()
+				active.Add(-1)
+				release()
+			}
+		})
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	if n := violations.Load(); n > 0 {
+		t.Errorf("detected %d overlapping holders of the same-path download lock", n)
+	}
+}
+
+// TestAcquireDownloadLockRollbackRace hammers the CONFLICTING path pair so the
+// rollback branch of acquireDownloadLock executes constantly: with a download
+// to file.bin.httpc-tmp active, an acquirer of file.bin claims key0, fails
+// key1 (the shared tmp-sibling), and must roll back key0 — the branch the
+// single-path hammer above can never reach (a same-path loser always fails at
+// key0, whose rollback loop is empty). The pre-fix ordering had the same
+// detached-mutex window on this rollback path as on the release closure.
+func TestAcquireDownloadLockRollbackRace(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "rb.bin")
+	tmpDest := dest + downloadTmpSuffix // tmpDest's key0 IS dest's key1
+
+	var active, violations atomic.Int64
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	hammer := func(path string) {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				release, ok := acquireDownloadLock(path)
+				if !ok {
+					continue
+				}
+				// The two paths conflict on the shared tmp-sibling key, so at
+				// most one holder may be active at any instant.
+				if active.Add(1) > 1 {
+					violations.Add(1)
+				}
+				runtime.Gosched()
+				active.Add(-1)
+				release()
+			}
+		})
+	}
+
+	hammer(dest)
+	hammer(tmpDest)
+
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	if n := violations.Load(); n > 0 {
+		t.Errorf("detected %d overlapping holders across the conflicting path pair", n)
+	}
 }
 
 // TestTruncateAtRuneBoundary pins the preview-cut rule: never split a

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cybergodev/httpc/internal/validation"
 )
 
 // TestValidateProxiedTarget is the table-driven branch matrix for the
@@ -25,6 +27,7 @@ func TestValidateProxiedTarget(t *testing.T) {
 		name       string
 		host       string
 		exemptNets []*net.IPNet
+		lookup     func(context.Context, string) ([]net.IPAddr, error) // nil = system resolver
 		wantErr    bool
 		wantSubstr string // empty: assert no error
 	}{
@@ -68,8 +71,12 @@ func TestValidateProxiedTarget(t *testing.T) {
 			wantSubstr: "resolves only to blocked addresses",
 		},
 		{
+			// The failing lookup is injected: a fake-ip DNS (VPN/TUN stacks
+			// resolve reserved names to synthetic IPs) would otherwise make
+			// the reserved .invalid name "resolvable" and flip the case.
 			name:       "unresolvable hostname fails closed",
 			host:       "nonexistent-7f3a-fix001.invalid",
+			lookup:     func(context.Context, string) ([]net.IPAddr, error) { return nil, fmt.Errorf("no such host") },
 			wantErr:    true,
 			wantSubstr: "DNS resolution failed",
 		},
@@ -78,7 +85,7 @@ func TestValidateProxiedTarget(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			target := &url.URL{Scheme: "http", Host: tt.host, Path: "/"}
-			err := validateProxiedTarget(context.Background(), target, tt.exemptNets, time.Second, nil)
+			err := validateProxiedTarget(context.Background(), target, tt.exemptNets, time.Second, tt.lookup, nil)
 
 			if tt.wantErr {
 				if err == nil {
@@ -148,13 +155,99 @@ func TestValidateProxiedTarget_UsesProvidedResolver(t *testing.T) {
 	ctx := context.Background()
 	target := &url.URL{Scheme: "https", Host: "unresolvable.invalid", Path: "/x"}
 
-	if err := validateProxiedTarget(ctx, target, nil, 500*time.Millisecond, nil); err == nil {
-		t.Fatal("unresolvable host must fail closed with the system resolver")
+	// The failure leg injects its lookup: a fake-ip DNS would otherwise
+	// "resolve" the reserved name and mask the fail-closed branch.
+	failing := func(context.Context, string) ([]net.IPAddr, error) {
+		return nil, fmt.Errorf("no such host")
+	}
+	if err := validateProxiedTarget(ctx, target, nil, 500*time.Millisecond, failing, nil); err == nil {
+		t.Fatal("unresolvable host must fail closed")
 	}
 	stub := func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
 	}
-	if err := validateProxiedTarget(ctx, target, nil, 500*time.Millisecond, stub); err != nil {
+	if err := validateProxiedTarget(ctx, target, nil, 500*time.Millisecond, stub, nil); err != nil {
 		t.Fatalf("provided (DoH-shaped) lookup should govern the verdict: %v", err)
+	}
+}
+
+// TestValidateProxiedTarget_ResolveCache pins the opt-in cache wiring: with a
+// cache attached, repeated checks for the same host hit the cache (one
+// lookup), errors stay uncached (retry resolves again), and a nil cache keeps
+// the resolve-per-check behavior.
+func TestValidateProxiedTarget_ResolveCache(t *testing.T) {
+	ctx := context.Background()
+	target := &url.URL{Scheme: "https", Host: "cache-probe.example.com", Path: "/x"}
+
+	calls := 0
+	lookup := func(context.Context, string) ([]net.IPAddr, error) {
+		calls++
+		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+	}
+	cache := validation.NewResolveCache(time.Minute, 16)
+
+	for range 3 {
+		if err := validateProxiedTarget(ctx, target, nil, time.Second, lookup, cache); err != nil {
+			t.Fatalf("cached check failed: %v", err)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("lookups = %d, want 1 (hits must be cached)", calls)
+	}
+
+	// DNS errors are not cached: a fresh host that fails must not poison the
+	// cache — the next check for it resolves again.
+	errTarget := &url.URL{Scheme: "https", Host: "flaky-cache-probe.example.com", Path: "/x"}
+	errLookup := func(context.Context, string) ([]net.IPAddr, error) {
+		return nil, fmt.Errorf("resolver down")
+	}
+	if err := validateProxiedTarget(ctx, errTarget, nil, time.Second, errLookup, cache); err == nil {
+		t.Fatal("DNS failure must surface")
+	}
+	calls = 0
+	if err := validateProxiedTarget(ctx, errTarget, nil, time.Second, lookup, cache); err != nil {
+		t.Fatalf("post-error check failed: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("lookups after error = %d, want 1 (errors must not be cached)", calls)
+	}
+
+	// Nil cache: every check resolves (the default, uncached behavior).
+	calls = 0
+	for range 2 {
+		if err := validateProxiedTarget(ctx, target, nil, time.Second, lookup, nil); err != nil {
+			t.Fatalf("uncached check failed: %v", err)
+		}
+	}
+	if calls != 2 {
+		t.Errorf("lookups without cache = %d, want 2", calls)
+	}
+}
+
+// TestPoolManager_SSRFResolveCacheAccessor pins the opt-in wiring: the cache
+// is constructed only when SSRFResolveCacheEnabled is set, and the nil
+// receiver is safe (the fingerprint adapter probes it at construction).
+func TestPoolManager_SSRFResolveCacheAccessor(t *testing.T) {
+	var nilPM *PoolManager
+	if nilPM.SSRFResolveCache() != nil {
+		t.Error("nil receiver must return nil cache")
+	}
+
+	pm, err := NewPoolManager(&Config{SSRFResolveCacheEnabled: true})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	defer func() { _ = pm.Close() }()
+	if pm.SSRFResolveCache() == nil {
+		t.Error("enabled config must construct the cache")
+	}
+
+	pm2, err := NewPoolManager(&Config{})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	defer func() { _ = pm2.Close() }()
+	if pm2.SSRFResolveCache() != nil {
+		t.Error("disabled config must leave the cache nil")
 	}
 }

@@ -4,7 +4,8 @@
 // (constructed fresh per dial), so no local spec data is needed.
 //
 // The shipped label is Firefox 158 (stable since 2026-10-13); the ClientHello
-// of the 149—58 line is, per every available signal, unchanged from 148's —// no newer parrot exists in the uTLS/tls-client ecosystem, and the 148
+// of the 149–158 line is, per every available signal, unchanged from 148's —
+// no newer parrot exists in the uTLS/tls-client ecosystem, and the 148
 // fingerprint (t13d1715h2_5b57614c22b0_a54fffd0eb61) is still attributed to
 // Firefox in live October-2026 traffic. Both profiles therefore ride
 // HelloFirefox_148; the network gates pin the exact JA4 and will fire if
@@ -20,7 +21,7 @@ import (
 	utls "github.com/bogdanfinn/utls"
 )
 
-// FirefoxMajor is the shipped Firefox major —the label the UA map claims.
+// FirefoxMajor is the shipped Firefox major — the label the UA map claims.
 // The drift gates compare it against the current stable major.
 const FirefoxMajor = 158
 
@@ -162,6 +163,10 @@ var firefox148H2 = h2Config{
 	connectionFlow: 12517377,
 	priority:       priorityParam{exclusive: false, weight: 41},
 	hasPriority:    true,
+	// Firefox's own pseudo order (:path before :authority — see
+	// firefoxOrderGet). Without it, clientProfile installs the Chrome-order
+	// fallback for pipeline-less requests handed straight to the backend.
+	pseudoOrder: []string{":method", ":path", ":authority", ":scheme"},
 }
 
 // firefoxH2Mobile is a placeholder mobile SETTINGS chain (desktop copy);
@@ -237,8 +242,11 @@ var firefox158Android = &browserProfile{
 
 // firefox158IOS is the Firefox 158 iOS profile: FxiOS is WebKit underneath
 // (Apple mandate), so the TLS and HTTP/2 layers are Safari's —the same
-// HelloSafari_26_3 hello and safariIOSH2 chain as chrome-155-ios. The
-// regular-header order remains the desktop approximation.
+// HelloSafari_26_3 hello and safariIOSH2 chain as chrome-155-ios. The insert
+// values ride Safari's WebKit captures as well: the desktop Gecko Accept
+// carries the Chromium-style long list, and "u=4" is desktop Firefox's fetch
+// Priority — iOS WebKit sends "u=3, i". The regular-header order remains the
+// desktop approximation pending a real FxiOS capture.
 var firefox158IOS = &browserProfile{
 	name:              "firefox-158-ios",
 	hello:             helloFromID(utls.HelloSafari_26_3),
@@ -249,7 +257,7 @@ var firefox158IOS = &browserProfile{
 	orderGet:          safariOrderGet,
 	orderPost:         safariOrderPost,
 	baseHeaders:       firefoxBaseHeaders,
-	insertGet:         firefoxInsertGet,
-	insertPost:        firefox158InsertPost,
+	insertGet:         safariInsertGet,
+	insertPost:        safariInsertPost,
 	h2:                safariIOSH2,
 }

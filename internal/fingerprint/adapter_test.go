@@ -13,11 +13,13 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	ehttp "github.com/bogdanfinn/fhttp"
 	utls "github.com/bogdanfinn/utls"
 
 	"github.com/cybergodev/httpc/internal/connection"
+	"github.com/cybergodev/httpc/internal/validation"
 )
 
 // TestBackendForAfterClose verifies the post-Close guard: a request racing
@@ -450,6 +452,19 @@ func TestToStdResponse_FullFieldParity(t *testing.T) {
 	if origReq.Header.Get("User-Agent") != "httpc/1.0" {
 		t.Errorf("original request headers mutated: %v", origReq.Header)
 	}
+	// The redirect-chain link must pass through: redirectFactsFor walks
+	// reportReq.Response.Request hops to classify multi-hop fetch chains, so
+	// a dropped Response field misclassifies every hop after the next one.
+	prev := &http.Response{Request: origReq}
+	chainReq, _ := http.NewRequest(http.MethodPost, "https://example.com/login", nil)
+	chainReq.Response = prev
+	chainResp := toStdResponse(forkResp, chainReq, forkReqHeaders)
+	if chainResp.Request.Response != prev {
+		t.Error("report request lost the Response chain link")
+	}
+	if chainResp.Request.Response.Request != origReq {
+		t.Error("Response chain link does not resolve to the original request")
+	}
 }
 
 // TestToStdResponse_MinimalFields pins the zero-value conversion.
@@ -499,8 +514,12 @@ func TestBackendFor_UnsupportedProxyScheme(t *testing.T) {
 			t.Errorf("error should name the proxy scheme, got: %v", err)
 		}
 	}
-	if len(a.perProxy) != 0 {
-		t.Errorf("failed backend must not be cached, got %d entries", len(a.perProxy))
+	var cached int
+	if m := a.perProxy.Load(); m != nil {
+		cached = len(*m)
+	}
+	if cached != 0 {
+		t.Errorf("failed backend must not be cached, got %d entries", cached)
 	}
 
 	// The supported schemes must construct cleanly (no dial happens here).
@@ -643,9 +662,15 @@ func TestPreflightSSRF(t *testing.T) {
 	})
 
 	t.Run("unresolvable hostname fails fast", func(t *testing.T) {
-		// The .invalid TLD is reserved to never resolve (RFC 6761): the
-		// pre-flight surfaces the resolver failure instead of passing it on.
+		// The pre-flight must surface a resolver failure, not pass the request
+		// on. The lookup is injected (RFC 6761's .invalid is not relied on):
+		// a fake-ip DNS (VPN/TUN stacks answer NXDOMAIN with a synthetic IP)
+		// would otherwise resolve the reserved name and flip the test on
+		// machines where one is active.
 		a := newAdapter(false)
+		a.cfg.DNSLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return nil, fmt.Errorf("no such host %q", host)
+		}
 		req := newReq("http://no-such-host.invalid/x")
 		if err := a.preflightSSRF(req); err == nil {
 			t.Error("unresolvable hostname should fail the pre-flight")
@@ -657,6 +682,27 @@ func TestPreflightSSRF(t *testing.T) {
 		req := newReq("http:///x")
 		if err := a.preflightSSRF(req); err == nil {
 			t.Error("empty host must be rejected")
+		}
+	})
+
+	t.Run("opt-in resolve cache collapses repeat lookups", func(t *testing.T) {
+		a := newAdapter(false)
+		calls := 0
+		a.cfg.DNSLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			calls++
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		}
+		cache := validation.NewResolveCache(time.Minute, 16)
+		a.cfg.ResolveCache = cache
+
+		req := newReq("http://repeat.example.com/x")
+		for range 3 {
+			if err := a.preflightSSRF(req); err != nil {
+				t.Fatalf("cached preflight: %v", err)
+			}
+		}
+		if calls != 1 {
+			t.Errorf("lookups = %d, want 1 (cache must absorb repeats)", calls)
 		}
 	})
 }

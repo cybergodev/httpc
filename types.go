@@ -374,6 +374,34 @@ type SecurityConfig struct {
 	// Invalid CIDRs cause New() to return an error.
 	SSRFExemptCIDRs []string
 
+	// SSRFResolveCacheEnabled opts the two per-request SSRF VALIDATION layers
+	// (the proxied-target guard and the TLS-fingerprint pre-flight) into a
+	// bounded, TTL-based cache of resolve-and-filter verdicts, so repeat
+	// requests to the same hostname do not each pay a DNS resolution. It has
+	// no effect when AllowPrivateIPs is true (nothing resolves) or for
+	// IP-literal targets (no DNS involved).
+	//
+	// Security residual, accepted by opting in: a cached verdict is trusted
+	// for the TTL, so a hostname that rebinds to a private address within the
+	// TTL window is not caught by these validation layers until the entry
+	// expires — the same residual every DNS cache carries. The enforcing DIAL
+	// layers are NOT cached: direct and proxied dials still resolve fresh per
+	// connection, preserving the anti-rebinding guarantee at connect time.
+	// DNS errors are never cached. Default: false.
+	SSRFResolveCacheEnabled bool
+
+	// SSRFResolveCacheTTL is how long a cached resolve-and-filter verdict
+	// stays trusted. Zero takes the default (60s) when
+	// SSRFResolveCacheEnabled is set; validated to [1s, 10m] otherwise.
+	SSRFResolveCacheTTL time.Duration
+
+	// SSRFResolveCacheMaxEntries bounds the cache; on overflow expired
+	// entries are dropped first and an at-capacity cache refuses new entries
+	// (fail-open to uncached resolution) rather than evicting live verdicts.
+	// Zero takes the default (1024) when SSRFResolveCacheEnabled is set;
+	// validated to [1, 65536] otherwise.
+	SSRFResolveCacheMaxEntries int
+
 	// ValidateURL enables URL validation. Default: true.
 	ValidateURL bool
 
@@ -422,8 +450,10 @@ type SecurityConfig struct {
 	FollowRedirects bool
 
 	// MaxRedirects limits automatic redirects. Default: 10.
-	// 0 is the unset sentinel — it falls back to the default of 10, matching
-	// WithMaxRedirects; to disable redirects entirely set FollowRedirects=false.
+	// 0 at the config level is the unset sentinel and maps to the default of
+	// 10 (a handwritten zero-value Config must not silently disable
+	// redirects); to disable redirect following use FollowRedirects=false,
+	// or the per-request WithMaxRedirects(0).
 	MaxRedirects int
 }
 
@@ -924,6 +954,17 @@ func ValidateConfig(cfg *Config) error {
 		}
 	}
 
+	// Opt-in resolve cache: only validated when enabled; zero TTL/entries
+	// take documented defaults at conversion time.
+	if cfg.Security.SSRFResolveCacheEnabled {
+		if ttl := cfg.Security.SSRFResolveCacheTTL; ttl != 0 && (ttl < time.Second || ttl > 10*time.Minute) {
+			return fmt.Errorf("%w: Security.SSRFResolveCacheTTL must be 0 (default 60s) or in [1s, 10m], got %v", ErrInvalidSecurity, ttl)
+		}
+		if n := cfg.Security.SSRFResolveCacheMaxEntries; n != 0 && (n < 1 || n > 65536) {
+			return fmt.Errorf("%w: Security.SSRFResolveCacheMaxEntries must be 0 (default 1024) or in [1, 65536], got %d", ErrInvalidSecurity, n)
+		}
+	}
+
 	// SensitiveHeaders entries are header names only — validate them with the
 	// same key rules as WithHeader (empty value passes: only the key is
 	// checked). Canonicalization happens in convertToEngineConfig.
@@ -976,8 +1017,10 @@ func ValidateConfig(cfg *Config) error {
 	if len(cfg.Defaults.UserAgent) > maxUserAgentLen || !validation.IsValidHeaderString(cfg.Defaults.UserAgent) {
 		return fmt.Errorf("%w: Defaults.UserAgent invalid: max %d chars, no control characters", ErrInvalidMiddleware, maxUserAgentLen)
 	}
-	for key, value := range cfg.Defaults.Headers {
-		if err := validation.ValidateHeaderKeyValue(key, value); err != nil {
+	// Sorted order (see sortedKeys / WithHeaderMap): the reported offending
+	// key is deterministic regardless of Go's randomized map iteration.
+	for _, key := range sortedKeys(cfg.Defaults.Headers) {
+		if err := validation.ValidateHeaderKeyValue(key, cfg.Defaults.Headers[key]); err != nil {
 			return fmt.Errorf("%w: %s: %w", ErrInvalidHeader, key, err)
 		}
 	}
@@ -1074,9 +1117,11 @@ func (c *Config) String() string {
 	b.Write(strconv.AppendInt(numBuf[:0], int64(len(c.Middleware.Middlewares)), 10))
 
 	b.WriteString("}, Defaults:{UserAgent: ")
-	ua := c.Defaults.UserAgent
-	if len(ua) > 50 {
-		ua = ua[:50] + "..."
+	// Cut at a rune boundary: a byte-split of a multi-byte UA renders as
+	// mojibake in the debug string this becomes.
+	ua := truncateAtRuneBoundary(c.Defaults.UserAgent, 50)
+	if len(c.Defaults.UserAgent) > 50 {
+		ua += "..."
 	}
 	b.WriteString(ua)
 
@@ -1085,7 +1130,7 @@ func (c *Config) String() string {
 	// which the next pool user overwrites.
 	result := strings.Clone(b.String())
 	// Guard against retaining an oversized backing array in the pool — matches
-	// the cap guards on resultBuilderPool, formBuilderPool, and errorBuilderPool.
+	// the cap guards on resultBuilderPool, formBuilderPool, and the engine text-buffer pool.
 	if b.Cap() <= maxConfigBuilderCap {
 		configBuilderPool.Put(b)
 	}

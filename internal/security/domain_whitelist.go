@@ -4,8 +4,6 @@ import (
 	"strings"
 	"sync"
 
-	"golang.org/x/net/idna"
-
 	"github.com/cybergodev/httpc/internal/validation"
 )
 
@@ -72,11 +70,10 @@ func normalizeDomainForCompare(domain string) string {
 	if domain == "" {
 		return ""
 	}
-	if !validation.IsASCII(domain) {
-		if ascii, err := idna.Lookup.ToASCII(domain); err == nil {
-			domain = ascii
-		}
-	}
+	// Shared conversion (validation.ASCIIFromIDN): punycode with idna.Lookup,
+	// keep the trimmed form verbatim on failure (fail-closed — an
+	// unconvertible name simply never matches).
+	domain = validation.ASCIIFromIDN(domain)
 	return prefix + domain
 }
 
@@ -177,7 +174,10 @@ func (w *DomainWhitelist) IsAllowed(hostname string) bool {
 // The wildcard matches strict subdomains only: "*.example.com" matches
 // "api.example.com" but not the bare apex "example.com". The leading "." in
 // pattern guarantees the suffix aligns to a label boundary, so "notexample.com"
-// cannot match ".example.com".
+// cannot match ".example.com". Bare whitelist domains are exact entries (see
+// NewDomainWhitelist) — stricter than the NO_PROXY / system-proxy bypass
+// matchers in internal/proxy, whose bare entry matches the apex and its
+// subdomains. Deliberate: a redirect whitelist must not silently widen.
 func (w *DomainWhitelist) matchWildcard(hostname, pattern string) bool {
 	// Subdomain match: hostname ends with .pattern (e.g. "api.example.com" / ".example.com")
 	return strings.HasSuffix(hostname, pattern)

@@ -26,21 +26,17 @@ func (d *Detector) detectPlatform() func(*http.Request) (*url.URL, error) {
 	}
 
 	// Per-scheme routes, mirroring parseWindowsProxyRoutes on Windows: HTTP
-	// traffic uses the Web Proxy, HTTPS traffic the Secure Web Proxy, and
-	// when only one of the two is configured it serves both schemes — the
-	// macOS fallback, identical to the previous single-proxy behavior. The
-	// earlier version preferred the Web Proxy for EVERY scheme, sending
-	// https:// traffic through the plaintext HTTP proxy whenever both were
-	// configured (Windows routes per scheme; net/http's env path is
-	// per-scheme as well).
+	// traffic uses the Web Proxy, HTTPS traffic the Secure Web Proxy. The
+	// per-service settings are independent: a scheme with no (or disabled)
+	// proxy connects DIRECTLY — macOS has no cross-scheme fallback for this
+	// form, and the previous http↔https force-fallback sent plaintext traffic
+	// to a TLS-only proxy port (or vice versa) while calling it "the macOS
+	// fallback". The earlier version still preferred the Web Proxy for EVERY
+	// scheme, sending https:// traffic through the plaintext HTTP proxy
+	// whenever both were configured (net/http's env path is per-scheme as
+	// well).
 	httpURL := d.getMacOSProxy(service, "getwebproxy")
 	httpsURL := d.getMacOSProxy(service, "getsecurewebproxy")
-	if httpURL == nil {
-		httpURL = httpsURL
-	}
-	if httpsURL == nil {
-		httpsURL = httpURL
-	}
 	if httpURL == nil && httpsURL == nil {
 		return nil
 	}
@@ -56,6 +52,8 @@ func (d *Detector) detectPlatform() func(*http.Request) (*url.URL, error) {
 		if isLoopbackRequest(req) || darwinProxyBypass(req.URL.Hostname(), bypass) {
 			return nil, nil
 		}
+		// A nil route is net/http's direct connection — the scheme's proxy is
+		// simply not configured (see the detection comment above).
 		if req.URL.Scheme == "http" {
 			return httpURL, nil
 		}
@@ -83,8 +81,12 @@ func matchBypassCIDR(host, entry string) bool {
 	if ip == nil {
 		return false
 	}
-	if entry == ip.String() {
-		return true
+	// Bare-IP entries compare in PARSED form: bypass lists carry whatever the
+	// user typed ("::0:0:0:1", "0:0::1"), and string equality against
+	// ip.String() misses every non-canonical spelling of the same address —
+	// the same reason the NO_PROXY path uses net.IP.Equal.
+	if pe := net.ParseIP(strings.TrimSpace(entry)); pe != nil {
+		return pe.Equal(ip)
 	}
 	_, cidr, err := net.ParseCIDR(strings.TrimSpace(entry))
 	return err == nil && cidr.Contains(ip)
@@ -156,7 +158,9 @@ func (d *Detector) getPrimaryNetworkService() string {
 	cmd.Stdout = &stdout
 
 	if err := cmd.Run(); err != nil {
-		// Fallback: try common service names
+		// No service list → no detection: platform proxy discovery is
+		// disabled entirely for this call (there is no fallback list; the
+		// environment-variable path still applies upstream).
 		return ""
 	}
 

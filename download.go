@@ -191,10 +191,12 @@ func acquireDownloadLock(path string) (release func(), ok bool) {
 	if err != nil {
 		key = filepath.Clean(path)
 	}
-	if runtime.GOOS == "windows" {
-		// Windows paths are case-insensitive: without normalizing, two
-		// spellings of one path ("FILE.bin" vs "file.bin") would take
-		// different locks and bypass the serialization.
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		// Windows and macOS (default APFS/HFS+) resolve paths
+		// case-insensitively — the same case rule file_security.go applies to
+		// its system-path comparisons. Without normalizing, two spellings of
+		// one path ("FILE.bin" vs "file.bin") would take different locks and
+		// bypass the serialization.
 		key = strings.ToLower(key)
 	}
 	// The suffix has no path separators, so appending it to the normalized
@@ -203,26 +205,54 @@ func acquireDownloadLock(path string) (release func(), ok bool) {
 
 	var held [2]*sync.Mutex
 	for i, k := range keys {
-		v, _ := downloadLocks.LoadOrStore(k, &sync.Mutex{})
-		mu := v.(*sync.Mutex)
-		if !mu.TryLock() {
-			for j := 0; j < i; j++ { // release what was already claimed
-				held[j].Unlock()
-				downloadLocks.CompareAndDelete(keys[j], held[j])
+		for {
+			v, _ := downloadLocks.LoadOrStore(k, &sync.Mutex{})
+			mu, ok := v.(*sync.Mutex)
+			if !ok {
+				// Unreachable while the map stores only *sync.Mutex; treat as
+				// busy rather than panic. Release anything already claimed
+				// for the earlier key, mirroring the TryLock-failure path
+				// below, so this exit can never strand a held slot.
+				for j := range i {
+					downloadLocks.CompareAndDelete(keys[j], held[j]) // delete while still held (see release below)
+					held[j].Unlock()
+				}
+				return nil, false
 			}
-			return nil, false
+			if !mu.TryLock() {
+				for j := range i { // release what was already claimed
+					downloadLocks.CompareAndDelete(keys[j], held[j]) // delete while still held (see release below)
+					held[j].Unlock()
+				}
+				return nil, false
+			}
+			// A mutex detached from the map must not grant the slot: its
+			// holder deletes the entry before unlocking, so a mutex acquired
+			// between that delete and the unlock is orphaned — a later
+			// acquirer would mint a fresh entry and write the same path
+			// concurrently. The entry must still point at mu while we hold
+			// its lock; on mismatch drop the orphan and retry on the current
+			// map state.
+			if cur, loaded := downloadLocks.Load(k); loaded && cur == v {
+				held[i] = mu
+				break
+			}
+			mu.Unlock()
 		}
-		held[i] = mu
 	}
+	// Release ordering is delete-while-held, then unlock. LoadOrStore on an
+	// existing key keeps the stored value, so deleting AFTER the unlock would
+	// remove an entry a new holder is already using (it got this same mutex
+	// from LoadOrStore) and let a third acquirer mint a second mutex for the
+	// same path — two concurrent writers with no error to either. While we
+	// hold the lock no other goroutine can be a verified holder of this
+	// entry, so the delete always succeeds; later acquirers see a map miss
+	// and mint a fresh, exclusively owned mutex. Releases run from deferred
+	// calls after all file I/O, so the brief map-miss window is unobservable.
 	return func() {
 		for i, mu := range held {
-			mu.Unlock()
-			// Best-effort entry cleanup: if another goroutine LoadOrStore'd
-			// this same entry while the lock was held, CompareAndDelete fails
-			// and that goroutine keeps using it — a later acquirer then
-			// creates a fresh entry, degrading (only for that pair) to the
-			// pre-lock behavior. It can never block or deadlock.
 			downloadLocks.CompareAndDelete(keys[i], mu)
+			mu.Unlock()
 		}
 	}, true
 }

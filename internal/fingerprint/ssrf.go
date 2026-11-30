@@ -46,8 +46,19 @@ func (a *Adapter) preflightSSRF(req *http.Request) error {
 	// the same implementation the standard path's dialer and proxied-target
 	// check and the validating dialer below use; dialTimeout 0 keeps the
 	// 10s cap this pre-flight always applied. DNSLookup (nil = system
-	// resolver) keeps the check on the same resolver the dials use.
-	allowed, err := validation.ResolveFilteredIPs(req.Context(), host, a.cfg.ExemptNets, 0, a.cfg.DNSLookup)
+	// resolver) keeps the check on the same resolver the dials use. The
+	// opt-in cache (nil = always resolve) fronts the rule for repeat hosts;
+	// the validating dialer below never caches, so dial-time resolution
+	// stays fresh per connection.
+	var (
+		allowed []net.IP
+		err     error
+	)
+	if a.cfg.ResolveCache != nil {
+		allowed, err = a.cfg.ResolveCache.Filtered(req.Context(), host, a.cfg.ExemptNets, 0, a.cfg.DNSLookup)
+	} else {
+		allowed, err = validation.ResolveFilteredIPs(req.Context(), host, a.cfg.ExemptNets, 0, a.cfg.DNSLookup)
+	}
 	if err != nil {
 		return fmt.Errorf("fingerprint: SSRF pre-flight: DNS resolution failed for %s: %w", host, err)
 	}

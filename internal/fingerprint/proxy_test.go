@@ -125,10 +125,10 @@ func TestReportProxy_FeedsCircuitBreaker(t *testing.T) {
 
 	p0 := &url.URL{Scheme: "http", Host: "p0.example.com:8080"}
 	req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
-	ctx0 := connection.WithProxyAttempt(context.Background(), 0)
+	req = req.WithContext(connection.WithProxyAttempt(context.Background(), 0))
 
 	// Before the breaker opens, attempt 0 selects p0.
-	if got, err := pm.SelectProxy(ctx0, req.URL); err != nil || got.Host != "p0.example.com:8080" {
+	if got, err := pm.SelectProxy(req); err != nil || got.Host != "p0.example.com:8080" {
 		t.Fatalf("pre-breaker selection = (%v, %v), want p0", got, err)
 	}
 
@@ -137,7 +137,7 @@ func TestReportProxy_FeedsCircuitBreaker(t *testing.T) {
 	}
 
 	// The circuit is open: attempt 0 must now scan forward to p1.
-	got, err := pm.SelectProxy(ctx0, req.URL)
+	got, err := pm.SelectProxy(req)
 	if err != nil {
 		t.Fatalf("post-breaker SelectProxy: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestReportProxy_FeedsCircuitBreaker(t *testing.T) {
 
 	// A success report clears the failure streak; p0 returns to rotation.
 	a.reportProxy(p0, true)
-	if got, err := pm.SelectProxy(ctx0, req.URL); err != nil || got.Host != "p0.example.com:8080" {
+	if got, err := pm.SelectProxy(req); err != nil || got.Host != "p0.example.com:8080" {
 		t.Errorf("after ReportProxySuccess attempt 0 = (%v, %v), want p0 back", got, err)
 	}
 }
@@ -181,7 +181,11 @@ func TestAdapterRoundTrip_ThroughProxy(t *testing.T) {
 
 	// The proxy backend is cached under its URL key.
 	key := (&url.URL{Scheme: "http", Host: proxyAddr}).String()
-	if _, ok := a.perProxy[key]; !ok {
+	m := a.perProxy.Load()
+	if m == nil {
+		t.Fatal("per-proxy backend map is empty")
+	}
+	if _, ok := (*m)[key]; !ok {
 		t.Error("per-proxy backend was not cached")
 	}
 }
@@ -222,7 +226,7 @@ func TestAdapterRoundTrip_DeadProxyReportsFailure(t *testing.T) {
 	// The failure was reported: the dead proxy's circuit is open, so every
 	// subsequent selection (round-robin from any start) lands on p1.
 	for range 3 {
-		got, err := pm.SelectProxy(context.Background(), req.URL)
+		got, err := pm.SelectProxy(req)
 		if err != nil {
 			t.Fatalf("post-failure SelectProxy: %v", err)
 		}

@@ -112,7 +112,11 @@ func NewDoHResolver(providers []*dohProvider, cacheTTL time.Duration) *DoHResolv
 	if len(providers) == 0 {
 		providers = defaultDoHProviders()
 	}
-	if cacheTTL == 0 {
+	// A NEGATIVE TTL is a constructor misuse (the public config layer rejects
+	// it, but this internal boundary must not trust that): every entry would
+	// expire immediately and evictions would spin on each admission. Treat any
+	// non-positive value as "use the default", matching NewResolveCache.
+	if cacheTTL <= 0 {
 		cacheTTL = 5 * time.Minute
 	}
 
@@ -120,10 +124,19 @@ func NewDoHResolver(providers []*dohProvider, cacheTTL time.Duration) *DoHResolv
 	// structs. The template pre-split below writes resolver-internal fields
 	// (urlPrefix/urlMiddle/urlSuffix) onto each provider, so operate on owned
 	// copies to avoid mutating the caller's input or aliasing across resolvers.
-	owned := make([]*dohProvider, len(providers))
-	for i := range providers {
-		cp := *providers[i]
-		owned[i] = &cp
+	// Nil elements are skipped — this constructor runs outside every recover
+	// net, and a nil deref here would crash the process; an all-nil slice
+	// falls back to the defaults, matching the documented empty-slice contract.
+	owned := make([]*dohProvider, 0, len(providers))
+	for _, p := range providers {
+		if p == nil {
+			continue
+		}
+		cp := *p
+		owned = append(owned, &cp)
+	}
+	if len(owned) == 0 {
+		owned = defaultDoHProviders()
 	}
 
 	// Query in Priority order (lower value = tried first) regardless of the
@@ -188,22 +201,23 @@ func (r *DoHResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAd
 		return []net.IPAddr{{IP: ip}}, nil
 	}
 
-	// DNS names are case-insensitive (RFC 1035 §3.1). Normalize the key so
-	// Example.com and example.com share one cache entry and one singleflight
-	// round-trip instead of duplicating provider queries and cache slots.
-	// strings.ToLower returns s unchanged (no allocation) when already lower.
-	host = strings.ToLower(host)
+	// Cache keys are the host EXACTLY as received. DNS case-insensitivity
+	// (RFC 1035 §3.1) is ASCII-only: normalizing with strings.ToLower applies
+	// full Unicode folding, which aliases DISTINCT DNS names onto one entry
+	// ("İ.example" with U+0130 folds onto "i.example") and would return one
+	// domain's addresses for another. Mixed-case spellings just spend
+	// separate cache slots and singleflight round-trips.
 
 	// Check cache — Load is safe since cacheEntry is read-only after creation.
 	if cached, ok := r.cache.Load(host); ok {
 		if entry, typeOk := cached.(*cacheEntry); typeOk && entry != nil {
 			if time.Now().Before(entry.Expires) {
-				// Shallow copy the slice header. net.IP values from DNS are
-				// treated as read-only by all callers, so sharing the underlying
-				// byte data is safe and avoids per-IP allocations.
-				ips := make([]net.IPAddr, len(entry.IPs))
-				copy(ips, entry.IPs)
-				return ips, nil
+				// Return the stored slice directly: cacheEntry is immutable
+				// after creation and callers treat the result as read-only
+				// (the singleflight path below documents the same contract),
+				// so sharing the slice — not just its byte data — is safe and
+				// saves one copy per cache hit.
+				return entry.IPs, nil
 			}
 			// Expired — delete only when the entry we saw is still the stored
 			// one. A keyed LoadAndDelete here could evict a FRESH entry that a
@@ -234,11 +248,27 @@ func (r *DoHResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAd
 		return nil, fmt.Errorf("DoH lookup for %s returned no addresses", host)
 	}
 
+	// A lookup that started before Close should not repopulate the cache
+	// Close just cleared: the resolver can never serve again, so stranded
+	// entries would only hold memory until the resolver is GC'd. The result
+	// still returns to this caller. Checked here and re-checked inside the
+	// admission loop — the store itself cannot be made atomic with
+	// ClearCache, so a lookup racing Close can still strand one entry for
+	// those few instructions (memory-only, dies with the resolver).
+	if r.closed.Load() {
+		return ips, nil
+	}
+
 	// SECURITY: Use CAS to atomically reserve cache slot before storing.
 	// Bounded retry prevents theoretical livelock under extreme contention
 	// where concurrent goroutines continuously fill and evict the cache.
 	const maxCacheRetryAttempts = 3
 	for range maxCacheRetryAttempts {
+		// Re-check at admission: Close can ClearCache between the pre-loop
+		// check and the store below.
+		if r.closed.Load() {
+			return ips, nil
+		}
 		current := r.cacheSize.Load()
 		if current >= maxDoHCacheSize {
 			// Cache full — evict expired entries first, then the oldest fresh
@@ -381,7 +411,7 @@ func (r *DoHResolver) lookupViaProviders(ctx context.Context, host string) ([]ne
 	return r.fallbackLookup(ctx, host, errs)
 }
 
-// CacheSize returns the current number of entries in the cache (O(1) via atomic counter).
+// cacheLen returns the current number of entries in the cache (O(1) via atomic counter).
 // Currently exercised only by tests; admission control reads the atomic directly.
 func (r *DoHResolver) cacheLen() int64 {
 	return r.cacheSize.Load()

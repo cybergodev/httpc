@@ -863,3 +863,68 @@ func TestValidateConfig_TLSEffectivePair(t *testing.T) {
 		}
 	})
 }
+
+// TestValidateConfig_SSRFResolveCache pins the opt-in cache knobs: ignored
+// while disabled (zero values are the defaults), range-checked once enabled,
+// and a fully defaulted enablement must construct a working client.
+func TestValidateConfig_SSRFResolveCache(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr bool
+	}{
+		{"disabled with zero values", func(c *Config) {}, false},
+		{"disabled ignores out-of-range ttl", func(c *Config) { c.Security.SSRFResolveCacheTTL = time.Hour }, false},
+		{"enabled with defaults", func(c *Config) { c.Security.SSRFResolveCacheEnabled = true }, false},
+		{"enabled ttl at lower bound", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheTTL = time.Second
+		}, false},
+		{"enabled ttl at upper bound", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheTTL = 10 * time.Minute
+		}, false},
+		{"enabled ttl below range", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheTTL = 500 * time.Millisecond
+		}, true},
+		{"enabled ttl above range", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheTTL = 11 * time.Minute
+		}, true},
+		{"enabled entries at lower bound", func(c *Config) { c.Security.SSRFResolveCacheEnabled = true; c.Security.SSRFResolveCacheMaxEntries = 1 }, false},
+		{"enabled entries at upper bound", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheMaxEntries = 65536
+		}, false},
+		{"enabled entries negative", func(c *Config) { c.Security.SSRFResolveCacheEnabled = true; c.Security.SSRFResolveCacheMaxEntries = -5 }, true},
+		{"enabled entries above range", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheMaxEntries = 65537
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			if tt.wantErr && err == nil {
+				t.Error("Validate = nil, want error")
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("Validate = %v, want nil", err)
+			}
+		})
+	}
+
+	t.Run("enabled default constructs a client", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Security.SSRFResolveCacheEnabled = true
+		cfg.Security.AllowPrivateIPs = true
+		client, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+	})
+}

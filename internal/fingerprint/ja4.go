@@ -29,10 +29,15 @@ import (
 	utls "github.com/bogdanfinn/utls"
 )
 
-// ja4OfSpec returns the JA4 fingerprint of one ClientHelloSpec.
+// ja4OfSpec returns the JA4 fingerprint of one ClientHelloSpec. The spec is
+// deep-cloned first: ApplyPreset's re-GREASE rewrites the extension structs
+// through their shared pointers, and an aliased spec (e.g. a package-level
+// profile spec) would be silently corrupted — callers are NOT required to
+// pass a private copy.
 func ja4OfSpec(spec utls.ClientHelloSpec) (string, error) {
+	cloned := cloneSpec(&spec)
 	conn := utls.UClient(nil, &utls.Config{ServerName: "ja4.httpc.test", OmitEmptyPsk: true}, utls.HelloCustom, false, false, true)
-	if err := conn.ApplyPreset(&spec); err != nil {
+	if err := conn.ApplyPreset(cloned); err != nil {
 		return "", fmt.Errorf("fingerprint: apply spec preset: %w", err)
 	}
 	if err := conn.BuildHandshakeStateWithoutSession(); err != nil {
@@ -128,7 +133,11 @@ func sniMark(serverName string) rune {
 }
 
 // alpnMark returns the first and last ASCII alphanumeric characters of the
-// first ALPN value ("h2" → "h2", "http/1.1" → "h1"), "00" when absent.
+// first ALPN value ("h2" → "h2", "http/1.1" → "h1"), "00" when absent. When
+// either boundary byte is not alphanumeric, the two bytes are hex-escaped —
+// a 4-character departure from the fixed 2-character JA4 field shape;
+// shipped profiles advertise only "h2"/"http/1.1" (both alphanumeric), so
+// the branch is defensive only.
 func alpnMark(protos []string) string {
 	if len(protos) == 0 || protos[0] == "" {
 		return "00"

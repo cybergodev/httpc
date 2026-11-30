@@ -104,10 +104,9 @@ func (d *validatingDialer) Dial(network, addr string) (net.Conn, error) {
 func (d *validatingDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	// Context-less H2 replacement dials carry no deadline; without a bound
 	// the TCP dial (and the uTLS handshake above it) hangs forever on an
-	// unreachable target. Apply the default only when the context has none.
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, contextlessDialTimeout)
+	// unreachable target (see withDialDeadline in proxydial.go).
+	ctx, cancel := withDialDeadline(ctx)
+	if cancel != nil {
 		defer cancel()
 	}
 	allowPrivateIPs := d.allowPrivateIPs

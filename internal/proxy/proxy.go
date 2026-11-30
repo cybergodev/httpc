@@ -22,11 +22,12 @@ func NewDetector() *Detector {
 // GetProxyFunc returns a proxy function that automatically detects system proxy settings.
 // It returns nil if no proxy is configured, which means direct connection.
 //
-// Detection runs on every call — no cache. The only production caller
-// (connection.NewPoolManager) calls this exactly once per Detector, so a
-// double-checked-locking cache guarded concurrency that never occurs while
-// freezing the first detection for the Detector's lifetime (surprising for
-// anything named "auto-detect").
+// Detection runs once per GetProxyFunc call, and the returned closure serves
+// the detected result for the closure's lifetime — the Detector itself does
+// not memoize. The only production caller (connection.NewPoolManager) calls
+// this exactly once per Detector; caching the detection on the Detector
+// would additionally freeze the first result for the Detector's lifetime
+// (surprising for anything named "auto-detect"), so a fresh call re-detects.
 func (d *Detector) GetProxyFunc() func(*http.Request) (*url.URL, error) {
 	return d.detect()
 }
@@ -52,10 +53,11 @@ func (d *Detector) detect() func(*http.Request) (*url.URL, error) {
 }
 
 // detectFromEnvironment checks environment variables for proxy settings.
-// Unlike http.ProxyFromEnvironment's process-wide sync.Once cache, each
-// Detector re-reads the environment on its FIRST detection and caches the
-// result for that detector's lifetime — later os.Setenv calls are not
-// reflected by an already-created detector (a fresh Detector picks them up).
+// Unlike http.ProxyFromEnvironment's process-wide sync.Once cache, the
+// environment is read at detect time and the values are captured by the
+// returned closure, which serves them for the closure's lifetime — later
+// os.Setenv calls are not reflected by an already-returned proxy func (a
+// fresh GetProxyFunc call re-reads the environment).
 func (d *Detector) detectFromEnvironment() func(*http.Request) (*url.URL, error) {
 	httpProxy := getEnvAny("HTTP_PROXY", "http_proxy")
 	httpsProxy := getEnvAny("HTTPS_PROXY", "https_proxy")
@@ -72,6 +74,10 @@ func (d *Detector) detectFromEnvironment() func(*http.Request) (*url.URL, error)
 	// Pre-parse and normalize proxy URLs at detection time.
 	httpURL, httpErr := parseProxyURL(httpProxy)
 	httpsURL, httpsErr := parseProxyURL(httpsProxy)
+	// NO_PROXY likewise parses once here: the per-request loop below matches
+	// pre-parsed entries instead of re-running net.ParseCIDR/ParseIP over the
+	// raw list on every call.
+	bypassList := parseBypassList(noProxy)
 
 	return func(req *http.Request) (*url.URL, error) {
 		// Don't use proxies in a CGI environment. net/http refuses
@@ -100,7 +106,7 @@ func (d *Detector) detectFromEnvironment() func(*http.Request) (*url.URL, error)
 		// NO_PROXY="example.com:443" must exempt it — the raw
 		// req.URL.Port() is "" for implicit ports and never matches a
 		// ported entry, diverging from net/http.
-		if noProxy != "" && !shouldUseProxy(host, canonicalPort(req), noProxy) {
+		if noProxy != "" && !shouldUseProxyList(host, canonicalPort(req), bypassList) {
 			return nil, nil
 		}
 
@@ -153,6 +159,11 @@ func getEnvAny(names ...string) string {
 // httpproxy compares NO_PROXY entries against host:port in that form, so
 // NO_PROXY="example.com:443" must exempt https://example.com/ whose raw
 // req.URL.Port() is "".
+//
+// Deliberately its own policy, NOT validation.EffectivePort (fail-closed ""
+// on unknown schemes) or validation.schemeDefaultPorts (transport-faithful,
+// socks:1080): NO_PROXY matching wants net/http's catch-all default. Do not
+// unify the three tables.
 func canonicalPort(req *http.Request) string {
 	if port := req.URL.Port(); port != "" {
 		return port
@@ -165,21 +176,23 @@ func canonicalPort(req *http.Request) string {
 
 // applyNoProxy wraps a platform-detected proxy function (Windows registry,
 // macOS networksetup) so NO_PROXY is honored exactly as on the
-// environment-variable path: the shared shouldUseProxy rule with canonical
-// port semantics. A noProxy of "" returns fn unchanged (zero per-request
-// overhead). Platform bypass outcomes (loopback, ProxyOverride /
-// bypass-domains) and detection errors pass through untouched — NO_PROXY can
-// only make an outcome more direct, never less.
+// environment-variable path: the shared shouldUseProxyList rule with
+// canonical port semantics, parsed once here at detection time. A noProxy of
+// "" returns fn unchanged (zero per-request overhead). Platform bypass
+// outcomes (loopback, ProxyOverride / bypass-domains) and detection errors
+// pass through untouched — NO_PROXY can only make an outcome more direct,
+// never less.
 func applyNoProxy(fn func(*http.Request) (*url.URL, error), noProxy string) func(*http.Request) (*url.URL, error) {
 	if noProxy == "" {
 		return fn
 	}
+	bypassList := parseBypassList(noProxy)
 	return func(req *http.Request) (*url.URL, error) {
 		u, err := fn(req)
 		if err != nil || u == nil {
 			return u, err
 		}
-		if !shouldUseProxy(req.URL.Hostname(), canonicalPort(req), noProxy) {
+		if !shouldUseProxyList(req.URL.Hostname(), canonicalPort(req), bypassList) {
 			return nil, nil
 		}
 		return u, nil
@@ -209,6 +222,11 @@ func isLoopbackRequest(req *http.Request) bool {
 // Windows default rule), "*.suffix" matches strict subdomains (the apex
 // itself is not included — list it separately), and any other entry matches
 // the host exactly. Comparison is case-insensitive.
+//
+// A bare entry is EXACT-only — stricter than shouldUseProxyList's NO_PROXY
+// branch (bare = apex + subdomains, net/http convention) and matching the
+// redirect whitelist's bare-exact rule. Deliberate; do not unify the three
+// matchers.
 func matchProxyBypassEntry(host, entry string) bool {
 	host = strings.ToLower(strings.TrimSpace(host))
 	entry = strings.ToLower(strings.TrimSpace(entry))
@@ -239,51 +257,71 @@ func parseProxyURL(proxy string) (*url.URL, error) {
 	return validation.ParseSystemProxyURL(proxy)
 }
 
-// shouldUseProxy reports whether requests to the given host should use a proxy,
-// according to the NO_PROXY environment variable. It supports hostname suffix
-// matching, IP addresses, CIDR notation, and the "*" wildcard, following the
-// same conventions as net/http's httpproxy package.
-func shouldUseProxy(host, port, noProxy string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" {
-		return true
-	}
+// bypassKind discriminates one pre-parsed NO_PROXY entry.
+type bypassKind uint8
 
-	ip := net.ParseIP(host)
+const (
+	bypassWildcard bypassKind = iota // "*": bypass every host
+	bypassCIDR                       // CIDR match (e.g., 10.0.0.0/8)
+	bypassIP                         // IP literal, parsed form (net.IP.Equal)
+	bypassDomain                     // suffix match; host starts with "."
+)
 
-	// SplitSeq iterates the NO_PROXY list without allocating the pattern
-	// slice. This runs on every request when a system proxy is configured and
-	// NO_PROXY is set; iteration order and yielded entries (including empty
-	// ones, skipped below) are identical to strings.Split.
+// bypassEntry is one pre-parsed NO_PROXY pattern. Parsing happens once at
+// detection time; shouldUseProxyList runs per request without re-parsing
+// (net.ParseCIDR/ParseIP per pattern per request was measurable when a
+// system proxy and a long NO_PROXY list were both active).
+type bypassEntry struct {
+	kind      bypassKind
+	net       *net.IPNet // bypassCIDR
+	ip        net.IP     // bypassIP
+	host      string     // bypassDomain: normalized suffix (".example.com")
+	matchHost bool       // bypassDomain: bare entry also matches the apex
+	port      string     // optional ":port" qualifier ("" = any port)
+}
+
+// parseBypassList parses a NO_PROXY value into match-ready entries,
+// porting the per-pattern branch order of the old string-reparse
+// implementation verbatim: "*" wildcard, then CIDR, then optional
+// host:port split (bracketed IPv6 without a port fails SplitHostPort and
+// keeps its brackets stripped), then IP literal, then domain-suffix
+// normalization ("*.example.com" → ".example.com"; a bare entry matches
+// the apex AND subdomains, net/http convention). Patterns that can never
+// match are dropped at parse time, as the old loop's `continue`s did.
+func parseBypassList(noProxy string) []bypassEntry {
+	var list []bypassEntry
 	for pattern := range strings.SplitSeq(noProxy, ",") {
 		pattern = strings.ToLower(strings.TrimSpace(pattern))
 		if pattern == "" {
 			continue
 		}
-
 		if pattern == "*" {
-			return false // bypass all hosts
+			list = append(list, bypassEntry{kind: bypassWildcard})
+			continue
 		}
 
 		// CIDR match (e.g., 10.0.0.0/8).
 		if _, pnet, err := net.ParseCIDR(pattern); err == nil {
-			if ip != nil && pnet.Contains(ip) {
-				return false
-			}
+			list = append(list, bypassEntry{kind: bypassCIDR, net: pnet})
 			continue
 		}
 
-		// Split optional host:port in pattern.
+		// Split optional host:port in pattern. A bracketed IPv6 entry without
+		// a port ("[::1]") fails SplitHostPort — strip the brackets so it
+		// still parses as an IP literal below.
 		phost, pport := pattern, ""
 		if h, p, err := net.SplitHostPort(pattern); err == nil {
 			phost, pport = h, p
+		} else if unbracketed := strings.TrimSuffix(strings.TrimPrefix(pattern, "["), "]"); unbracketed != pattern {
+			phost = unbracketed
 		}
 
-		// IP literal match.
-		if net.ParseIP(phost) != nil {
-			if host == phost && (pport == "" || pport == port) {
-				return false
-			}
+		// IP literal match, compared in PARSED form (net.IP.Equal): NO_PROXY
+		// entries arrive in arbitrary spellings ("[::1]", "::0:0:...:1") and
+		// string equality missed every non-canonical form. Mirrors stdlib
+		// httpproxy.
+		if pip := net.ParseIP(phost); pip != nil {
+			list = append(list, bypassEntry{kind: bypassIP, ip: pip, port: pport})
 			continue
 		}
 
@@ -291,24 +329,55 @@ func shouldUseProxy(host, port, noProxy string) bool {
 			continue
 		}
 
-		// Domain suffix match (e.g., ".example.com" or "example.com").
+		// Domain suffix match (e.g., ".example.com" or "example.com"). A bare
+		// entry matches the apex AND its subdomains (net/http NO_PROXY
+		// convention) — deliberately looser than matchProxyBypassEntry
+		// (exact-only) and the redirect whitelist; do not unify the three
+		// matchers.
+		entry := bypassEntry{kind: bypassDomain, port: pport}
 		if strings.HasPrefix(phost, "*.") {
 			phost = phost[1:] // "*.example.com" -> ".example.com"
 		}
-		matchHost := false
 		if !strings.HasPrefix(phost, ".") {
-			matchHost = true
+			entry.matchHost = true
 			phost = "." + phost
 		}
+		entry.host = phost
+		list = append(list, entry)
+	}
+	return list
+}
 
-		if ip == nil {
-			if strings.HasSuffix(host, phost) {
-				if pport == "" || pport == port {
+// shouldUseProxyList reports whether requests to host:port should use the
+// proxy, applying pre-parsed NO_PROXY entries (parseBypassList). Supports
+// hostname suffix matching, IP addresses, CIDR notation, and the "*"
+// wildcard, following net/http's httpproxy conventions.
+func shouldUseProxyList(host, port string, list []bypassEntry) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	for _, e := range list {
+		switch e.kind {
+		case bypassWildcard:
+			return false // bypass all hosts
+		case bypassCIDR:
+			if ip != nil && e.net.Contains(ip) {
+				return false
+			}
+		case bypassIP:
+			if ip != nil && ip.Equal(e.ip) && (e.port == "" || e.port == port) {
+				return false
+			}
+		case bypassDomain:
+			if ip == nil {
+				if strings.HasSuffix(host, e.host) && (e.port == "" || e.port == port) {
 					return false
 				}
-			}
-			if matchHost && host == phost[1:] {
-				if pport == "" || pport == port {
+				if e.matchHost && host == e.host[1:] && (e.port == "" || e.port == port) {
 					return false
 				}
 			}
@@ -316,4 +385,11 @@ func shouldUseProxy(host, port, noProxy string) bool {
 	}
 
 	return true
+}
+
+// shouldUseProxy is the parse-and-match convenience form of
+// shouldUseProxyList (tests, one-off checks). Per-request callers parse once
+// at detection time instead.
+func shouldUseProxy(host, port, noProxy string) bool {
+	return shouldUseProxyList(host, port, parseBypassList(noProxy))
 }

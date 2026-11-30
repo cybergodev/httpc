@@ -309,23 +309,42 @@ func TestValidateSSRFHost(t *testing.T) {
 	}{
 		{"localhost blocked", "localhost", nil, true, "localhost"},
 		{"localhost with port blocked", "localhost:8080", nil, true, "localhost"},
-		{"127.0.0.1 blocked", "127.0.0.1", nil, true, "localhost"},
+		{"127.0.0.1 blocked", "127.0.0.1", nil, true, "private/reserved"},
 		{"private IP blocked", "192.168.1.1", nil, true, "private/reserved"},
 		{"public IP allowed", "8.8.8.8", nil, false, ""},
 		{"public IP with port allowed", "8.8.8.8:443", nil, false, ""},
 		{"exempt private IP allowed", "10.0.0.1", []string{"10.0.0.0/8"}, false, ""},
 		{"non-exempt private IP blocked", "192.168.1.1", []string{"10.0.0.0/8"}, true, "private/reserved"},
 		{"normal hostname allowed", "api.example.com", nil, false, ""},
+		// Loopback IP literals honor exemptNets exactly like the dial-layer IP
+		// checks (the pre-check previously hard-blocked them ahead of the
+		// exemption lookup, disagreeing with the execution layers); the bare
+		// "localhost" NAME stays hard-blocked regardless of exemptions.
+		{"exempt loopback literal allowed", "127.0.0.1", []string{"127.0.0.0/8"}, false, ""},
+		{"exempt IPv6 loopback literal allowed", "::1", []string{"::1/128"}, false, ""},
+		{"exempt bracketed IPv6 loopback allowed", "[::1]", []string{"::1/128"}, false, ""},
+		{"loopback literal under other exemption blocked", "127.0.0.1", []string{"10.0.0.0/8"}, true, "private/reserved"},
+		// Unspecified addresses rode isLocalhost's switch before the literal
+		// path moved ahead of it — pin that the exemption-aware path still
+		// classifies them as reserved (IsUnspecified / 0.0.0.0/8).
+		{"unspecified IPv4 blocked", "0.0.0.0", nil, true, "private/reserved"},
+		{"unspecified IPv6 blocked", "::", nil, true, "private/reserved"},
+		{"localhost name with exemption still blocked", "localhost", []string{"127.0.0.0/8"}, true, "localhost"},
 		// Short-form inet_aton literals must be blocked: proxied requests
 		// resolve the host remotely where libc resolvers still accept them.
 		{"short-form two-part IP blocked", "10.1", nil, true, "legacy"},
 		{"short-form three-part IP blocked", "192.168.1", nil, true, "legacy"},
 		{"out-of-range octet blocked", "1.2.3.256", nil, true, "legacy"},
 		{"short-form with port blocked", "10.1:8080", nil, true, "legacy"},
-		// Trailing-dot FQDN spellings must not bypass hostname checks.
+		// Trailing-dot FQDN spellings must not bypass hostname checks;
+		// multi-dot spellings are trimmed too.
 		{"trailing-dot localhost blocked", "localhost.", nil, true, "localhost"},
-		{"trailing-dot loopback blocked", "127.0.0.1.", nil, true, "localhost"},
+		{"trailing-dot loopback blocked", "127.0.0.1.", nil, true, "private/reserved"},
 		{"trailing-dot private IP blocked", "10.0.0.1.", nil, true, "private/reserved"},
+		{"trailing-dot loopback literal exempt allowed", "127.0.0.1.", []string{"127.0.0.0/8"}, false, ""},
+		{"multi-dot localhost blocked", "localhost..", nil, true, "localhost"},
+		// UTS-46 folds full-width spellings to the ASCII name before the checks.
+		{"full-width localhost blocked", "ｌｏｃａｌｈｏｓｔ", nil, true, "localhost"},
 	}
 
 	for _, tt := range tests {
@@ -834,5 +853,49 @@ func TestCanonicalProxyAddr_IDNA(t *testing.T) {
 	u4, _ := url.Parse("http://proxy.internal")
 	if got := CanonicalProxyAddr(u4); got != "proxy.internal:80" {
 		t.Errorf("ascii default port: got %q", got)
+	}
+}
+
+// TestASCIIFromIDN pins the shared IDNA conversion contract: ASCII passes
+// through untouched, IDNs punycode via idna.Lookup (the form net/http dials),
+// and conversion failure returns the input verbatim — the fail-verbatim rule
+// both CanonicalProxyAddr and the redirect whitelist rely on.
+func TestASCIIFromIDN(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty", "", ""},
+		{"ascii passthrough", "proxy.internal", "proxy.internal"},
+		{"idn punycodes", "münchen.de", "xn--mnchen-3ya.de"},
+		{"already punycode stays", "xn--mnchen-3ya.de", "xn--mnchen-3ya.de"},
+		// U+FFFD (the replacement rune) is disallowed by IDNA2008: Lookup
+		// rejects the label and the input must come back unchanged — never
+		// emptied, never partially converted.
+		{"unconvertible keeps verbatim", "�.example", "�.example"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ASCIIFromIDN(tc.in); got != tc.want {
+				t.Errorf("ASCIIFromIDN(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseSystemProxyURL_SOCKSCaseInsensitive pins the case-insensitive
+// socks:// normalization: "SOCKS://host:1080" previously missed the
+// case-sensitive prefix match, reached validation with scheme "socks"
+// (outside the allow-list) and silently yielded no proxy.
+func TestParseSystemProxyURL_SOCKSCaseInsensitive(t *testing.T) {
+	for _, raw := range []string{"socks://gw.corp:1080", "SOCKS://gw.corp:1080", "Socks://gw.corp:1080"} {
+		u, err := ParseSystemProxyURL(raw)
+		if err != nil {
+			t.Fatalf("ParseSystemProxyURL(%q): %v", raw, err)
+		}
+		if u.Scheme != "socks5" {
+			t.Errorf("ParseSystemProxyURL(%q) scheme = %q, want socks5", raw, u.Scheme)
+		}
 	}
 }

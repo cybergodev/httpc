@@ -21,14 +21,17 @@ func main() {
 	// Example 3: Without compression
 	demonstrateNoCompression()
 
+	// Example 4: Brotli decompression (opt-in via Accept-Encoding)
+	demonstrateBrotliDecompression()
+
 	fmt.Println("\n[OK] All compression examples completed successfully!")
 	fmt.Println("\nNote:")
-	fmt.Println("  - The library automatically detects and decompresses gzip and deflate responses")
+	fmt.Println("  - The library automatically detects and decompresses gzip, deflate, brotli and zstd responses")
 	fmt.Println("  - Decompression is based on the Content-Encoding header")
-	fmt.Println("  - Legacy compress formats (LZW) are not supported")
-	fmt.Println("  - Unsupported encodings (brotli, zstd) fail with a clear error,")
-	fmt.Println("    never a silent garbled body")
-	fmt.Println("  - To request compressed responses, set Accept-Encoding header")
+	fmt.Println("  - Requests advertise 'Accept-Encoding: gzip, deflate' by default;")
+	fmt.Println("    advertise more (e.g. 'gzip, deflate, br, zstd') to receive brotli/zstd")
+	fmt.Println("  - Legacy compress formats (LZW) and multi-token lists (e.g. 'gzip, br')")
+	fmt.Println("    fail with a clear error, never a silent garbled body")
 }
 
 // demonstrateGzipDecompression shows automatic gzip decompression
@@ -87,5 +90,27 @@ func demonstrateNoCompression() {
 	fmt.Printf("   Content-Encoding: %s\n", resp.Response.Headers.Get("Content-Encoding"))
 	body := resp.Body()
 	fmt.Printf("   Body length: %d bytes\n", len(body))
+	fmt.Printf("   Body preview: %.200s...\n\n", body)
+}
+
+// demonstrateBrotliDecompression shows brotli decoding after opting in via
+// Accept-Encoding (zstd decodes the same way once advertised).
+func demonstrateBrotliDecompression() {
+	fmt.Println("4. Automatic brotli decompression (advertise br first):")
+	headers := map[string]string{
+		"Accept-Encoding": "gzip, deflate, br, zstd",
+		"User-Agent":      "httpc-example/1.0",
+	}
+
+	resp, err := httpc.Get("https://httpbin.org/brotli", httpc.WithHeaderMap(headers))
+	if err != nil {
+		log.Printf("Request failed: %v\n", err)
+		return
+	}
+
+	fmt.Printf("   Status: %d\n", resp.StatusCode())
+	fmt.Printf("   Content-Encoding: %s\n", resp.Response.Headers.Get("Content-Encoding"))
+	body := resp.Body()
+	fmt.Printf("   Decompressed body length: %d bytes\n", len(body))
 	fmt.Printf("   Body preview: %.200s...\n\n", body)
 }

@@ -346,7 +346,16 @@ func (dc *DomainClient) buildURL(pathStr string) (string, error) {
 	// Clone the cached URL to avoid modifying the original
 	result := *dc.parsedURL
 
-	// Parse pathStr to separate path from query/fragment
+	// Parse pathStr to separate path from query/fragment.
+	// PATH FIDELITY NOTE: joining happens on the DECODED form (url.Parse
+	// hands us parsed.Path with %2F already decoded to "/"), so an encoded
+	// slash inside one segment ("/files/a%2Fb") is rejoined as a SEGMENT
+	// SEPARATOR ("/files/a/b"). Resource identifiers containing literal
+	// slashes are addressed as different resources — callers that need
+	// slash-preserving segments must pass the path pre-joined in a form the
+	// server accepts (or use Client.Request with the full URL, which does
+	// not re-join paths). Traversal defense is unaffected: a decoded ".."
+	// is cleaned by the Join below and scope-checked afterward.
 	parsed, err := url.Parse(pathStr)
 	if err != nil {
 		return "", fmt.Errorf("invalid path %q: %w", pathStr, err)

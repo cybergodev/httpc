@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -284,6 +285,10 @@ func TestCheckRedirect_WhitelistBlock(t *testing.T) {
 			redirectReq, _ := http.NewRequest("GET", "https://"+tt.redirectHost+"/path", nil)
 			settings := getRedirectSettings()
 			settings.followRedirects = true
+			// Explicit default: a config-level 0 is normalized to 10 by the
+			// config conversion, so settings zero means the per-request
+			// WithMaxRedirects(0) disable — these tests must opt into the cap.
+			settings.maxRedirects = 10
 			ctx := context.WithValue(redirectReq.Context(), redirectContextKey{}, settings)
 			redirectReq = redirectReq.WithContext(ctx)
 			defer putRedirectSettings(settings)
@@ -342,6 +347,9 @@ func TestCheckRedirect_SSRFPrivateIPBlocked(t *testing.T) {
 			redirectReq, _ := http.NewRequest("GET", tt.redirectURL, nil)
 			settings := getRedirectSettings()
 			settings.followRedirects = true
+			// Explicit default: see TestCheckRedirect_WhitelistBlock — settings
+			// zero is the per-request disable, not the config sentinel.
+			settings.maxRedirects = 10
 			ctx := context.WithValue(redirectReq.Context(), redirectContextKey{}, settings)
 			redirectReq = redirectReq.WithContext(ctx)
 			defer putRedirectSettings(settings)
@@ -358,6 +366,52 @@ func TestCheckRedirect_SSRFPrivateIPBlocked(t *testing.T) {
 				if !strings.Contains(err.Error(), tt.wantErr) {
 					t.Errorf("error %q does not contain %q", err.Error(), tt.wantErr)
 				}
+			}
+		})
+	}
+}
+
+// TestCheckRedirect_PerRequestZeroDisables pins the transport branch for the
+// per-request WithMaxRedirects(0) override: CheckRedirect only runs when a
+// redirect is about to be followed, so a settings cap of 0 errors on the
+// first hop ("stopped after 0 redirects"), the same shape as a cap of 1. A
+// config-level 0 never reaches the transport — the config conversion
+// normalizes it to the default 10 — so zero in settings is unambiguously
+// the explicit per-request disable.
+func TestCheckRedirect_PerRequestZeroDisables(t *testing.T) {
+	config := &Config{Timeout: 30 * time.Second}
+
+	connConfig := testConnectionConfig()
+	poolManager, err := connection.NewPoolManager(connConfig)
+	if err != nil {
+		t.Fatalf("Failed to create pool manager: %v", err)
+	}
+	defer func() { _ = poolManager.Close() }()
+
+	trans, err := newTransport(config, poolManager)
+	if err != nil {
+		t.Fatalf("Failed to create transport: %v", err)
+	}
+	defer func() { _ = trans.Close() }()
+
+	for _, limit := range []int{0, 1} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			redirectReq, _ := http.NewRequest("GET", "https://example.com/other", nil)
+			settings := getRedirectSettings()
+			settings.followRedirects = true
+			settings.maxRedirects = limit
+			ctx := context.WithValue(redirectReq.Context(), redirectContextKey{}, settings)
+			redirectReq = redirectReq.WithContext(ctx)
+			defer putRedirectSettings(settings)
+
+			// via always carries the initial request by the time
+			// CheckRedirect runs — model that shape exactly.
+			err := trans.checkRedirect(redirectReq, []*http.Request{redirectReq})
+			if err == nil {
+				t.Fatalf("expected 'stopped after %d redirects' error, got nil", limit)
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("stopped after %d redirects", limit)) {
+				t.Errorf("error %q does not contain 'stopped after %d redirects'", err.Error(), limit)
 			}
 		})
 	}

@@ -631,10 +631,11 @@ func TestDeepCloneInterface_NilPointer(t *testing.T) {
 	}
 }
 
-// TestDeepCloneExtension_InterfaceTypedPSKVariants pins the inner dispatch
-// of the PreSharedKeyExtension case: a value held in the interface type (as
-// the extension list does) reaches the concrete Fake/Utls clones, not the
-// reflection fallback.
+// TestDeepCloneExtension_InterfaceTypedPSKVariants pins that the OUTER
+// concrete-type cases take the PSK variants away from the interface case: a
+// type switch matches the DYNAMIC type, so a Fake/Utls PSK value held in the
+// interface type (as the extension list does) reaches the concrete clones —
+// the interface case's former inner PSK sub-dispatch was unreachable.
 func TestDeepCloneExtension_InterfaceTypedPSKVariants(t *testing.T) {
 	t.Run("fake variant", func(t *testing.T) {
 		var asPSK utls.PreSharedKeyExtension = &utls.FakePreSharedKeyExtension{
@@ -712,5 +713,38 @@ func TestDeepCopyGuardArms(t *testing.T) {
 	deepCopyStruct(reflect.ValueOf(7), dst)
 	if dst.Interface() != 7 {
 		t.Errorf("deepCopyStruct(non-struct) = %v, want 7", dst.Interface())
+	}
+}
+
+// TestDeepCloneInterface_TypedNilInterfaceField pins the typed-nil guard in
+// the reflection Interface case: deepCloneInterface returns UNTYPED nil for a
+// typed-nil interface value, and reflect.ValueOf(nil) is the zero Value —
+// Set used to panic ("Set using zero Value argument") instead of writing the
+// typed zero. Requires a struct carrying an interface field, which is
+// exactly the shape the reflection fallback exists for (future profile data).
+func TestDeepCloneInterface_TypedNilInterfaceField(t *testing.T) {
+	type holder struct {
+		Ext utls.TLSExtension // interface field holding a typed-nil pointer
+	}
+	in := holder{Ext: (*utls.GenericExtension)(nil)}
+
+	outAny := deepCloneInterface(in)
+	out, ok := outAny.(holder)
+	if !ok {
+		t.Fatalf("clone type = %T (%v), want holder", outAny, outAny)
+	}
+	if out.Ext != nil {
+		t.Errorf("typed-nil interface field = %v, want nil", out.Ext)
+	}
+
+	// The non-nil control: the same field with a live value clones by value.
+	live := holder{Ext: &utls.GenericExtension{Id: 42, Data: []byte{1}}}
+	outLive, ok := deepCloneInterface(live).(holder)
+	if !ok {
+		t.Fatalf("clone type = %T, want holder", deepCloneInterface(live))
+	}
+	g, ok := outLive.Ext.(*utls.GenericExtension)
+	if !ok || g.Id != 42 || len(g.Data) != 1 {
+		t.Errorf("live interface field not cloned: %#v", outLive.Ext)
 	}
 }

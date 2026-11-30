@@ -10,18 +10,19 @@ import (
 // TestParseWindowsProxyString verifies parsing of Windows proxy server strings
 // in both simple host:port and per-protocol formats, including protocol priority
 // and URL verification.
-// TestParseWindowsProxyString pins the historical single-URL contract
-// (the https entry serves as the preferred URL) against
-// parseWindowsProxyRoutes — the production routing entry point. The
-// parseWindowsProxyString wrapper this table originally drove was
-// production-dead and removed; its .httpsURL selection lives on here.
+// TestParseWindowsProxyString pins parseWindowsProxyRoutes' .httpsURL selection
+// — the production routing entry point. For per-protocol inputs the https
+// entry IS the https route; a scheme with no entry routes direct (nil, pinned
+// via wantHTTPSNil) — the parseWindowsProxyString wrapper this table
+// originally drove was production-dead and removed.
 func TestParseWindowsProxyString(t *testing.T) {
 	tests := []struct {
-		name     string
-		input    string
-		wantErr  bool
-		wantHost string // expected hostname (checked when wantErr is false and non-empty)
-		wantURL  string // expected full URL string (checked when non-empty)
+		name         string
+		input        string
+		wantErr      bool
+		wantHTTPSNil bool   // pin httpsURL == nil (scheme routes direct)
+		wantHost     string // expected hostname (checked when wantErr is false and non-empty)
+		wantURL      string // expected full URL string (checked when non-empty)
 	}{
 		// Basic parsing cases
 		{
@@ -60,10 +61,10 @@ func TestParseWindowsProxyString(t *testing.T) {
 			wantErr:  false,
 		},
 		{
-			name:     "Per-protocol HTTP only",
-			input:    "http=proxy-http:8080",
-			wantHost: "proxy-http",
-			wantErr:  false,
+			name:         "Per-protocol HTTP only: https routes direct",
+			input:        "http=proxy-http:8080",
+			wantHTTPSNil: true,
+			wantErr:      false,
 		},
 		// Protocol priority: https before http regardless of registry ordering
 		{
@@ -102,10 +103,10 @@ func TestParseWindowsProxyString(t *testing.T) {
 			wantURL: "socks5h://proxy.example.com:1080",
 		},
 		{
-			name:     "Per-protocol with FTP fallback to HTTP",
-			input:    "ftp=ftp-proxy:2121;http=http-proxy:8888",
-			wantHost: "http-proxy",
-			wantErr:  false,
+			name:         "Per-protocol FTP + HTTP entries: https routes direct",
+			input:        "ftp=ftp-proxy:2121;http=http-proxy:8888",
+			wantHTTPSNil: true,
+			wantErr:      false,
 		},
 		// URL verification: ensure returned URL is valid and usable
 		{
@@ -145,7 +146,13 @@ func TestParseWindowsProxyString(t *testing.T) {
 			}
 
 			if result == nil {
+				if tt.wantHTTPSNil {
+					return // pinned: the scheme has no entry and routes direct
+				}
 				t.Fatal("expected non-nil URL, got nil")
+			}
+			if tt.wantHTTPSNil {
+				t.Fatalf("httpsURL = %v, want nil (direct)", result)
 			}
 
 			// Verify the host part of the resulting URL

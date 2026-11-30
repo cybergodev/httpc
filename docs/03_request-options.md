@@ -399,7 +399,7 @@ configuration is unchanged:
 | `WithTimeout(d)` | `Config.Timeouts.Request` — `d` must be > 0 (zero returns `ErrInvalidTimeout`; use `WithNoTimeout()` to disable the timeout for this request) |
 | `WithMaxRetries(n)` | `Config.Retry.MaxRetries` |
 | `WithFollowRedirects(b)` | `Config.Security.FollowRedirects` |
-| `WithMaxRedirects(n)` | `Config.Security.MaxRedirects` |
+| `WithMaxRedirects(n)` | `Config.Security.MaxRedirects` — per-request `n` = 0 disables following; the config-level 0 means "not configured" (default 10) |
 | `WithContext(ctx)` | the client's default background context |
 
 All other options (headers, body, query, auth, cookies, callbacks) are request-only
@@ -690,7 +690,7 @@ result, err = client.Post(url, httpc.WithBody(data, httpc.BodyMultipart))
 | `WithCookieString(cookieStr)`    | Parse cookie string  | `WithCookieString("a=1; b=2")`          |
 | `WithSecureCookie(cfg)`          | Cookie security      | `WithSecureCookie(httpc.StrictCookieSecurityConfig())` |
 | `WithFollowRedirects(follow)`    | Redirect policy      | `WithFollowRedirects(false)`            |
-| `WithMaxRedirects(n)`            | Max redirects        | `WithMaxRedirects(5)`                   |
+| `WithMaxRedirects(n)`            | Max redirects (0 disables following for this request) | `WithMaxRedirects(0)`                   |
 | `WithAllowPrivateIPs(allow)`     | Per-request SSRF override | `WithAllowPrivateIPs(true)`        |
 | `WithProxy(url)`                 | Route through an explicit proxy (package-level functions only) | `WithProxy("http://127.0.0.1:7890")` |
 | `WithSystemProxy()`              | Route through the system proxy (package-level functions only) | `WithSystemProxy()` |

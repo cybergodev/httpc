@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,24 @@ import (
 	"github.com/cybergodev/httpc/internal/types"
 	"github.com/cybergodev/httpc/internal/validation"
 )
+
+// isNilValue reports whether value is nil or a TYPED nil (a nil pointer, map,
+// slice, func, or channel held in the interface — the common shape of a nil
+// pointer from a conditionally-built struct or JSON decode). Such values
+// emit no query parameter, matching the untyped-nil skip and keeping the
+// literal "<nil>" that fmt renders for a typed nil out of the URL.
+func isNilValue(value any) bool {
+	if value == nil {
+		return true
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
 
 // headerOption is the named request-option type backing WithHeader. It exists
 // (rather than an anonymous closure) so SessionManager.captureFromOptions can
@@ -319,10 +338,10 @@ func WithQuery(key string, value any) RequestOption {
 			return err
 		}
 
-		// Skip nil values: a nil value emits no parameter, consistent with
-		// engine.FormatQueryParam (which formats nil as ""). Previously nil was
-		// stored raw and later rendered as the literal "<nil>" in the URL.
-		if value == nil {
+		// Skip nil values (untyped or typed — see isNilValue): a nil value
+		// emits no parameter. Previously a typed nil was stored raw and
+		// rendered as the literal "%3Cnil%3E" in the URL.
+		if isNilValue(value) {
 			return nil
 		}
 		if valueLen := queryValueLength(value); valueLen > validation.MaxValueLen {
@@ -357,9 +376,10 @@ func WithQueryMap(params map[string]any) RequestOption {
 				return fmt.Errorf("invalid key %s: %w", k, err)
 			}
 
-			// Skip nil values (see WithQuery): a nil value emits no parameter
-			// rather than rendering as the literal "<nil>".
-			if v == nil {
+			// Skip nil values, untyped or typed (see WithQuery / isNilValue):
+			// a nil value emits no parameter rather than rendering as the
+			// literal "<nil>".
+			if isNilValue(v) {
 				continue
 			}
 			if valueLen := queryValueLength(v); valueLen > validation.MaxValueLen {
@@ -507,6 +527,10 @@ func encodeExplicitBody(data any, encode func(any) ([]byte, error)) (any, error)
 // Returns an error if data is nil, or if the body type is incompatible with the
 // specified BodyKind (e.g., BodyMultipart requires *FormData, BodyForm requires
 // map[string]string or url.Values, BodyBinary requires []byte or string).
+// Under BodyAuto an EMPTY []byte (len 0) is also rejected ("binary data
+// cannot be empty") while an empty string is sent as a zero-length
+// text/plain body — for an intentionally empty request body, omit the body
+// option entirely or use an explicit BodyText.
 func WithBody(data any, kind ...BodyKind) RequestOption {
 	return RequestOptionFunc(func(r RequestMutator) error {
 		if data == nil {
@@ -1092,10 +1116,13 @@ func WithStreamBody(stream bool) RequestOption {
 // WithMaxRedirects sets the maximum number of redirects to follow for this request.
 // Returns ErrInvalidMaxRedirects if maxRedirects is negative or exceeds 50.
 //
-// Note: a value of 0 does NOT disable redirects. The engine treats 0 as the
-// "not explicitly set" sentinel and falls back to the default limit (10), so
-// WithMaxRedirects(0) is equivalent to omitting the option. To disable redirect
-// following entirely, use WithFollowRedirects(false) instead.
+// A value of 0 disables redirect following for this request: the first
+// redirect response is returned to the caller together with a "stopped
+// after 0 redirects" error, the same shape as WithMaxRedirects(1). For a
+// variant that hands back the redirect response without an error, use
+// WithFollowRedirects(false). This per-request zero differs from the
+// config-level Security.MaxRedirects, where 0 means "not configured" and
+// maps to the default limit of 10.
 //
 // Counting matches net/http: the limit includes the initial request, so
 // WithMaxRedirects(n) follows at most n-1 redirects (the default 10 follows 9).
@@ -1255,8 +1282,24 @@ func parseCookieString(cookieString string) ([]http.Cookie, error) {
 		return nil, fmt.Errorf("malformed cookie: missing '=' separator")
 	}
 
-	if strings.HasPrefix(cookieString, "=") {
-		return nil, fmt.Errorf("malformed cookie: empty name before '='")
+	// An empty NAME in ANY segment is malformed. The leading-byte check this
+	// replaces only caught "=" as the first byte of the whole string, so
+	// " =a" / ";=a" parsed to an empty list — a silent no-op with no error,
+	// while "=a" errored. (The lenient parseCookieHeader below drops such
+	// segments silently, matching response-header tolerance; this public
+	// builder keeps its documented strictness.)
+	for segment := range strings.SplitSeq(cookieString, ";") {
+		segment = strings.TrimSpace(segment)
+		if segment == "" {
+			continue // stray separator between pairs
+		}
+		name := segment
+		if idx := strings.IndexByte(segment, '='); idx >= 0 {
+			name = segment[:idx]
+		}
+		if strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("malformed cookie: empty name before '='")
+		}
 	}
 
 	parsedCookies := parseCookieHeader(cookieString)

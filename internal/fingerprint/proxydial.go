@@ -52,7 +52,22 @@ const proxyDialTimeout = 30 * time.Second
 // never reach those dials. Without this bound, a proxy that accepts TCP but
 // stalls its TLS handshake or CONNECT reply hangs the replacement dial (and
 // the request riding it) forever.
+//
+// Mutable only by tests, and only from non-parallel ones: production dial
+// paths read it unsynchronized on every context-less dial.
 var contextlessDialTimeout = 30 * time.Second
+
+// withDialDeadline applies contextlessDialTimeout when ctx carries no
+// deadline of its own — the "apply only when absent" invariant in one place.
+// cancel is nil when the context already had a deadline (nothing to own).
+// Shared by the proxy tunnel dialer and the validating direct dialer, which
+// previously carried byte-identical copies of this block.
+func withDialDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, nil
+	}
+	return context.WithTimeout(ctx, contextlessDialTimeout)
+}
 
 // proxyLegError marks a failure that occurred while establishing the proxy
 // leg — TCP/TLS dial to the proxy, the CONNECT exchange, or the SOCKS
@@ -130,15 +145,12 @@ func (d *connectDialer) Dial(network, addr string) (net.Conn, error) {
 // schemes, CONNECT for http/https.
 func (d *connectDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	// Context-less H2 replacement dials (see contextlessDialTimeout) arrive
-	// with context.Background(): the request deadline never reaches the
-	// proxy-leg TLS handshake or the CONNECT watchdog, both of which would
-	// hang forever on a stalled proxy. Give the whole tunnel establishment a
-	// default deadline; every downstream piece (SetDeadline from ctx,
-	// HandshakeContext, the watchdog) then works exactly as it does on the
+	// with context.Background(); give the whole tunnel establishment a
+	// default deadline so every downstream piece (SetDeadline from ctx,
+	// HandshakeContext, the watchdog) works exactly as on the
 	// request-context path.
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, contextlessDialTimeout)
+	ctx, cancel := withDialDeadline(ctx)
+	if cancel != nil {
 		defer cancel()
 	}
 	if d.socks != nil {
@@ -251,6 +263,10 @@ func writeConnect(ctx context.Context, conn net.Conn, proxyURL *url.URL, addr st
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
+		// The caller's recover net cannot reach this goroutine; a panic here
+		// would kill the process. Contain it — worst case the stuck CONNECT is
+		// not interrupted by the deadline.
+		defer func() { _ = recover() }()
 		select {
 		case <-ctx.Done():
 			select {

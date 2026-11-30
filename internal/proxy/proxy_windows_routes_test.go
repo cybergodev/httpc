@@ -5,9 +5,11 @@ package proxy
 import "testing"
 
 // Per-protocol registry values must route by scheme: both entries present →
-// each scheme gets its own proxy; only one entry present → it serves both
-// schemes (Windows' own fallback). The old https-always collapse sent
-// plaintext http:// traffic to the https proxy port.
+// each scheme gets its own proxy; a scheme with no (or an unparsable) entry
+// routes DIRECT (nil) — Windows' own per-protocol semantics, with no
+// cross-scheme fallback. The old https-always collapse sent plaintext
+// http:// traffic to the https proxy port; the single-entry-serves-both
+// fallback it fell back to is simple-form semantics only.
 func TestParseWindowsProxyRoutes_PerProtocol(t *testing.T) {
 	routes, err := parseWindowsProxyRoutes("http=proxy-http:8080;https=proxy-https:8443")
 	if err != nil {
@@ -20,22 +22,28 @@ func TestParseWindowsProxyRoutes_PerProtocol(t *testing.T) {
 		t.Errorf("https route = %q, want proxy-https:8443", got)
 	}
 
-	// Only an http entry: it serves both schemes.
+	// Only an http entry: https routes DIRECT (nil — no cross-scheme fallback).
 	routes, err = parseWindowsProxyRoutes("http=proxy-http:8080")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if routes.httpURL == nil || routes.httpsURL != routes.httpURL || routes.httpURL.Host != "proxy-http:8080" {
-		t.Errorf("http-only config: http=%v https=%v, want both proxy-http:8080", routes.httpURL, routes.httpsURL)
+	if routes.httpURL == nil || routes.httpURL.Host != "proxy-http:8080" {
+		t.Errorf("http-only config: http=%v, want proxy-http:8080", routes.httpURL)
+	}
+	if routes.httpsURL != nil {
+		t.Errorf("http-only config: https=%v, want nil (direct)", routes.httpsURL)
 	}
 
-	// Only an https entry: it serves both schemes.
+	// Only an https entry: http routes DIRECT (nil).
 	routes, err = parseWindowsProxyRoutes("https=proxy-https:8443")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if routes.httpsURL == nil || routes.httpURL != routes.httpsURL || routes.httpsURL.Host != "proxy-https:8443" {
-		t.Errorf("https-only config: http=%v https=%v, want both proxy-https:8443", routes.httpURL, routes.httpsURL)
+	if routes.httpsURL == nil || routes.httpsURL.Host != "proxy-https:8443" {
+		t.Errorf("https-only config: https=%v, want proxy-https:8443", routes.httpsURL)
+	}
+	if routes.httpURL != nil {
+		t.Errorf("https-only config: http=%v, want nil (direct)", routes.httpURL)
 	}
 
 	// Single server:port serves both schemes.
@@ -50,6 +58,21 @@ func TestParseWindowsProxyRoutes_PerProtocol(t *testing.T) {
 	// Neither http nor https entry is an error.
 	if _, err := parseWindowsProxyRoutes("ftp=proxy-ftp:21"); err == nil {
 		t.Error("ftp-only config accepted")
+	}
+
+	// An unparsable entry is SKIPPED, not fatal: the valid scheme keeps its
+	// proxy (Windows itself keeps the remaining protocol's proxy; aborting
+	// detection previously disabled the system proxy even for the valid one).
+	// "ftp://…" fails the scheme allow-list in ParseSystemProxyURL.
+	routes, err = parseWindowsProxyRoutes("http=ftp://proxy-ftp:21;https=proxy-https:8443")
+	if err != nil {
+		t.Fatalf("invalid http entry must be skipped, got error: %v", err)
+	}
+	if routes.httpURL != nil {
+		t.Errorf("invalid http entry: http=%v, want nil (direct)", routes.httpURL)
+	}
+	if routes.httpsURL == nil || routes.httpsURL.Host != "proxy-https:8443" {
+		t.Errorf("invalid http entry: https=%v, want proxy-https:8443 (kept)", routes.httpsURL)
 	}
 }
 

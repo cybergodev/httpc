@@ -190,6 +190,30 @@ func TestFingerprintRedirectFollowedByEngine(t *testing.T) {
 	}
 }
 
+// TestFingerprintPerRequestRedirectLimitZero pins the per-request
+// WithMaxRedirects(0) disable on the fingerprint path: the engine's
+// CheckRedirect reads the same context-carried redirect settings for the
+// standard transport and this adapter, so the explicit zero stops the chain
+// on the first hop with exactly one server hit — the parity guard that keeps
+// the engine-driven redirect split intact if the backend ever grew its own
+// following policy (the backend is built WithNotFollowRedirects today).
+func TestFingerprintPerRequestRedirectLimitZero(t *testing.T) {
+	var hops int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hops++
+		http.Redirect(w, r, "/final", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	client := newFingerprintClient(t, "chrome")
+	if _, err := client.Get(srv.URL+"/start", httpc.WithMaxRedirects(0)); err == nil || !strings.Contains(err.Error(), "stopped after 0 redirects") {
+		t.Fatalf("error = %v, want \"stopped after 0 redirects\"", err)
+	}
+	if hops != 1 {
+		t.Errorf("hops = %d, want exactly 1 (no redirect followed)", hops)
+	}
+}
+
 // TestFingerprintUserAgentRule verifies the UA coherence rule: the preset's
 // browser UA is authoritative on the fingerprint path. With the default
 // httpc UA it is dropped so the preset applies; an explicitly set UA is also
@@ -305,9 +329,14 @@ func TestFingerprintSSRFBlocked(t *testing.T) {
 		t.Fatal("loopback request must be blocked with SSRF protection on")
 	}
 	// Either layer may fire first: the engine's URL validation or the
-	// adapter's resolve-and-validate pre-flight. Both are SSRF protection.
+	// adapter's resolve-and-validate pre-flight. Both are SSRF protection,
+	// and their block messages all carry "blocked" ("localhost access
+	// blocked for security", "private/reserved IP address blocked", "legacy
+	// IP literal notation blocked for security") — loopback literals now
+	// route through the exemption-aware check, which reports the
+	// private/reserved wording.
 	msg := err.Error()
-	if !strings.Contains(msg, "SSRF") && !strings.Contains(msg, "blocked for security") {
+	if !strings.Contains(msg, "SSRF") && !strings.Contains(msg, "blocked") {
 		t.Errorf("error should come from an SSRF layer, got: %v", err)
 	}
 }

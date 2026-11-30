@@ -126,8 +126,12 @@ func allZero(b []byte) bool {
 }
 
 // isIPExempted checks if an IP address matches any of the exempt CIDR ranges.
+// nil entries are skipped: (*net.IPNet)(nil).Contains panics.
 func isIPExempted(ip net.IP, nets []*net.IPNet) bool {
 	for _, n := range nets {
+		if n == nil {
+			continue
+		}
 		if n.Contains(ip) {
 			return true
 		}
@@ -230,7 +234,7 @@ func ValidatedCandidates(ctx context.Context, addr string, exemptNets []*net.IPN
 
 // FilterAllowedIPs filters a list of IPs to only those allowed under SSRF rules.
 // Private/reserved IPs are excluded unless they match an exempt CIDR range.
-// Returns nil slice when no IPs are allowed.
+// Returns an empty (non-nil) slice when no IPs are allowed — check len(), not nil.
 // This supports Split-Horizon DNS environments where a domain may resolve to
 // both public and private IPs — only public (or exempted) IPs are used for dialing.
 func FilterAllowedIPs(ips []net.IP, exemptNets []*net.IPNet) []net.IP {
@@ -255,6 +259,12 @@ func FilterAllowedIPs(ips []net.IP, exemptNets []*net.IPNet) []net.IP {
 // resolve to loopback IPs are still blocked at the dialer layer (see
 // ValidateSSRFHost and isPrivateOrReservedIP), so excluding them here only
 // affects this early hostname-string fast path, not overall SSRF protection.
+//
+// NOTE: since ValidateSSRFHost routes every parseable IP literal through the
+// exemption-aware check AHEAD of this call, the IP-literal branches below are
+// DEFENSIVE ONLY for that caller — they fire only if the check order ever
+// changes. If touched, keep them in sync with isPrivateOrReservedIP's
+// classification.
 //
 // Optimized to avoid repeated string allocations from strings.ToLower.
 func isLocalhost(hostname string) bool {
@@ -472,8 +482,12 @@ func ParseSystemProxyURL(raw string) (*url.URL, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	if after, ok := strings.CutPrefix(raw, "socks://"); ok {
-		raw = "socks5://" + after
+	// EqualFold, not CutPrefix: registry/env values arrive in any case
+	// ("SOCKS://host:1080"; url.Parse lowercases the scheme only afterwards),
+	// and a case-sensitive miss fell through with scheme "socks" — outside
+	// ValidateProxyURL's allow-list — so detection silently yielded no proxy.
+	if len(raw) >= 8 && strings.EqualFold(raw[:8], "socks://") {
+		raw = "socks5://" + raw[8:]
 	} else if !strings.Contains(raw, "://") {
 		raw = "http://" + raw
 	}
@@ -483,6 +497,10 @@ func ParseSystemProxyURL(raw string) (*url.URL, error) {
 // schemeDefaultPorts maps proxy URL schemes to the port net/http appends when
 // the proxy URL omits one (mirrors net/http transport.schemePort, which drives
 // the address the transport actually dials).
+//
+// Deliberately separate from EffectivePort (SameOrigin, fail-closed "") and
+// proxy.canonicalPort (NO_PROXY catch-all 80): this table is transport-
+// faithful, socks included. Do not unify the three tables.
 var schemeDefaultPorts = map[string]string{
 	"http":    "80",
 	"https":   "443",
@@ -514,12 +532,7 @@ func CanonicalProxyAddr(u *url.URL) string {
 	// ("http://proxy:" → Host "proxy:", Port() "") — then appends the scheme
 	// default. Testing SplitHostPort instead would keep the literal "proxy:"
 	// and never match the dialed "proxy:80".
-	host := u.Hostname()
-	if !IsASCII(host) {
-		if ascii, err := idna.Lookup.ToASCII(host); err == nil {
-			host = ascii
-		}
-	}
+	host := ASCIIFromIDN(u.Hostname())
 	port := u.Port()
 	if port == "" {
 		port = schemeDefaultPorts[u.Scheme]
@@ -534,6 +547,12 @@ func CanonicalProxyAddr(u *url.URL) string {
 // credential-stripping and the fingerprint path's sec-fetch-site computation —
 // the two previously carried private copies whose semantics had drifted apart.
 func SameOrigin(a, b *url.URL) bool {
+	// Nil tolerance matching CanonicalProxyAddr in this file: a nil operand
+	// is not an origin, so it matches nothing (fail-closed for callers that
+	// gate on SameOrigin).
+	if a == nil || b == nil {
+		return false
+	}
 	return strings.EqualFold(a.Scheme, b.Scheme) &&
 		strings.EqualFold(a.Hostname(), b.Hostname()) &&
 		EffectivePort(a) == EffectivePort(b)
@@ -547,7 +566,17 @@ func SameOrigin(a, b *url.URL) bool {
 // (ws/wss included for the transports that speak them), so the "" default is
 // unreachable through validated requests and exists to fail closed on the
 // exotic forms rather than lump them onto port 80.
+//
+// That fail-closed "" is deliberate and distinct from schemeDefaultPorts
+// (transport-faithful, socks:1080) and proxy.canonicalPort (NO_PROXY
+// catch-all 80) — three policies that must not be unified.
 func EffectivePort(u *url.URL) string {
+	// Nil tolerance matching SameOrigin/CanonicalProxyAddr in this file: a
+	// nil URL has no port and no scheme, and "" is already this function's
+	// fail-closed default.
+	if u == nil {
+		return ""
+	}
 	if p := u.Port(); p != "" {
 		return p
 	}
@@ -575,9 +604,27 @@ func IsASCII(s string) bool {
 	return true
 }
 
+// ASCIIFromIDN maps a non-ASCII (IDN) hostname to its punycode form with
+// idna.Lookup — the same conversion net/http applies at dial time — and
+// returns s unchanged when already ASCII or on conversion failure. It is the
+// single conversion shared by every site that compares a configured domain
+// against a dialed/emitted form (CanonicalProxyAddr, the redirect whitelist):
+// a policy change here (stricter profile, fail-on-error) must apply to all of
+// them at once.
+func ASCIIFromIDN(s string) string {
+	if IsASCII(s) {
+		return s
+	}
+	if ascii, err := idna.Lookup.ToASCII(s); err == nil {
+		return ascii
+	}
+	return s
+}
+
 // ValidateSSRFHost checks whether a hostname (which may include a port) should be
-// blocked under SSRF protection rules. It checks localhost, direct IP addresses,
-// and legacy IP-literal notation.
+// blocked under SSRF protection rules: private/reserved/loopback IP literals
+// (honoring exemptNets — the same policy as the dial-layer IP checks), the bare
+// "localhost" name (unconditionally blocked), and legacy IP-literal notation.
 // Returns nil if the host is allowed, or an error describing why it was blocked.
 //
 // DNS resolution of hostnames is deliberately NOT performed here: the
@@ -594,17 +641,19 @@ func ValidateSSRFHost(host string, exemptNets []*net.IPNet) error {
 	// Strip the square brackets net/url keeps on IPv6 literals without a port
 	// ("[::1]"): SplitHostPort only removes them together with the port, and
 	// net.ParseIP / isLocalhost reject bracketed strings. Without this, a bare
-	// bracketed literal sailed through every check below — and when a proxy is
-	// configured, the dialer-level SSRF validation is bypassed entirely
-	// (pool.go: proxy connections dial the proxy address, not the target), so
-	// this pre-check is then the only line of defense.
+	// bracketed literal would sail through every check below. When a proxy is
+	// configured the dialer-level IP validation is skipped (proxy connections
+	// dial the proxy address, not the target); the proxied-target guard
+	// (pool.go validateProxiedTarget) re-checks per new connection, so this
+	// pre-check is the early fail-fast layer rather than the only defense.
 	if len(hostname) >= 2 && hostname[0] == '[' && hostname[len(hostname)-1] == ']' {
 		hostname = hostname[1 : len(hostname)-1]
 	}
 
 	// Normalize the fully-qualified trailing dot ("localhost." is a legal FQDN
-	// spelling of "localhost") so hostname checks cannot be bypassed by it.
-	hostname = strings.TrimSuffix(hostname, ".")
+	// spelling of "localhost"); TrimRight so multi-dot spellings ("localhost..")
+	// cannot bypass the hostname checks below either.
+	hostname = strings.TrimRight(hostname, ".")
 
 	// Fail closed on an empty hostname ("http://:8080/x"): every check below
 	// treats "" as nothing-to-block, letting the request slip past host
@@ -614,15 +663,32 @@ func ValidateSSRFHost(host string, exemptNets []*net.IPNet) error {
 		return fmt.Errorf("empty host")
 	}
 
-	if isLocalhost(hostname) {
-		return fmt.Errorf("localhost access blocked for security")
+	// Fold non-ASCII (IDN) forms to their ASCII equivalent before the checks:
+	// full-width spellings of "localhost" ("ｌｏｃａｌｈｏｓｔ") are mapped to
+	// the ASCII name by UTS-46 and would otherwise slip past the ASCII-only
+	// checks below. Conversion failure returns the input verbatim; failing to
+	// block here is safe because the dial layer resolves locally and filters
+	// every IP against the same exemption rules.
+	if !IsASCII(hostname) {
+		hostname = ASCIIFromIDN(hostname)
 	}
 
+	// IP literals go through the exemption-aware check FIRST, matching the
+	// execution layers (pool dialer, proxied-target guard, fingerprint
+	// preflight): a loopback literal is blocked unless its network is in
+	// exemptNets, exactly like a hostname that resolves to it. The "localhost"
+	// NAME stays hard-blocked below — a hostname has no IP an exemption could
+	// cover, and exempting the literal while blocking the name would keep the
+	// spelling-dependent inconsistency.
 	if ip := net.ParseIP(hostname); ip != nil {
 		if err := ValidateIPWithExemptions(ip, exemptNets); err != nil {
 			return fmt.Errorf("private/reserved IP address blocked")
 		}
 		return nil
+	}
+
+	if isLocalhost(hostname) {
+		return fmt.Errorf("localhost access blocked for security")
 	}
 
 	// Block legacy integer/hex/octal IPv4 notation (e.g. "2130706433",
@@ -695,9 +761,11 @@ func looksLikeLegacyIPLiteral(s string) bool {
 	// already rejected this string, and a legal DNS hostname cannot have an
 	// all-numeric final label (RFC 1123 §2.1), so treat it as a legacy IP
 	// literal. Proxied requests resolve the host remotely, where libc-family
-	// resolvers still accept these forms — this pre-check is then the only
-	// line of SSRF defense. Full dotted quads with every octet in range are
-	// excluded: net.ParseIP accepts those before this helper is consulted.
+	// resolvers still accept these forms — blocking here fails the request up
+	// front, and the proxied-target guard (validateProxiedTarget) re-checks
+	// per new connection when a proxy is configured. Full dotted quads with
+	// every octet in range are excluded: net.ParseIP accepts those before
+	// this helper is consulted.
 	parts := strings.Split(s, ".")
 	if last := parts[len(parts)-1]; isAllDigits(last) {
 		if len(parts) != 4 {

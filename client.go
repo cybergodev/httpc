@@ -247,7 +247,12 @@ func newFromConfig(cfg Config) (Client, error) {
 
 	// Build middleware chain if middlewares are configured
 	if client.hasMiddlewares {
-		client.middlewareChain = client.buildMiddlewareChain(cfg.Middleware.Middlewares)
+		chain, chainErr := client.buildMiddlewareChain(cfg.Middleware.Middlewares)
+		if chainErr != nil {
+			_ = engineClient.Close() // construction failed; release the engine
+			return nil, fmt.Errorf("failed to build middleware chain: %w", chainErr)
+		}
+		client.middlewareChain = chain
 	}
 
 	return client, nil
@@ -325,7 +330,7 @@ func copyConfig(src Config) Config {
 // shared interface does not expose at all. The terminal handler therefore reads them
 // via a concrete-type assertion. This is a deliberate, bounded coupling to
 // *engine.Request with a graceful fallback — see finalHandler.
-func (c *clientImpl) buildMiddlewareChain(middlewares []MiddlewareFunc) Handler {
+func (c *clientImpl) buildMiddlewareChain(middlewares []MiddlewareFunc) (chain Handler, err error) {
 	finalHandler := func(ctx context.Context, req RequestMutator) (ResponseMutator, error) {
 		reqCtx := req.Context()
 		if reqCtx == nil {
@@ -396,7 +401,18 @@ func (c *clientImpl) buildMiddlewareChain(middlewares []MiddlewareFunc) Handler 
 		return resp, nil
 	}
 
-	return Chain(middlewares...)(finalHandler)
+	// SEC-003: the wrapping pass runs at construction, outside the request-path
+	// recover nets. A middleware factory that panics while wrapping is converted
+	// to an error instead of escaping New().
+	defer func() {
+		if r := recover(); r != nil {
+			chain = nil
+			err = panicToError(r)
+		}
+	}()
+
+	chain = Chain(middlewares...)(finalHandler)
+	return chain, nil
 }
 
 // Get makes a GET request to the specified URL using the client's configuration.
@@ -601,6 +617,10 @@ func getDefaultClient() (Client, error) {
 // CloseDefaultClient closes the default client and resets it.
 // After calling this, the next package-level function call will create a new client.
 // This function is safe for concurrent use.
+//
+// Requests already resolved through the singleton when Close runs are not
+// waited on: an in-flight request observes the close as a transport error
+// (the same documented semantics as SetDefaultClient). It never blocks.
 func CloseDefaultClient() error {
 	defaultClientMu.Lock()
 	defer defaultClientMu.Unlock()

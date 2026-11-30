@@ -343,6 +343,12 @@ func (r *Request) Apply(src *Request) {
 	r.moveHeaders(src.headers)
 	r.moveQueryParams(src.queryParams)
 	r.SetBody(src.body)
+	// Internal lifecycle marker (executeWithRetry sets it when retry buffering
+	// replaced a caller reader): forward it too so Apply keeps its "in sync by
+	// construction" promise — it is always false on facade-side requests today,
+	// but a future option surface would otherwise silently lose it here and
+	// mislabel the replay body's Content-Type.
+	r.bodyFromRawReader = src.bodyFromRawReader
 	r.SetTimeout(src.timeout)
 	r.SetMaxRetries(src.maxRetries)
 	r.SetCookies(src.cookies)
@@ -436,17 +442,6 @@ var stringsReaderPool = sync.Pool{
 // bytesReaderPool reduces allocations for bytes.Reader used in request bodies
 var bytesReaderPool = sync.Pool{
 	New: func() any { return &bytes.Reader{} },
-}
-
-// stringBuilderPool reduces buffer allocations in escapeQuotes. It pools
-// *bytes.Buffer — NOT strings.Builder (whose Reset discards the backing
-// array, retaining only the ~32-byte header); the result is COPIED out
-// (strings.Clone) before the Put — bytes.Buffer's String aliases the live
-// buffer, which the next pool user overwrites.
-var stringBuilderPool = sync.Pool{
-	New: func() any {
-		return &bytes.Buffer{}
-	},
 }
 
 // maxMultipartBufferSize limits the maximum buffer size returned to the pool
@@ -597,16 +592,25 @@ func (r *pooledBody) Len() int {
 
 // putPooledStringsReader resets a strings.Reader and returns it to its pool.
 // SECURITY: the reset drops the request body string before pooling.
+// Comma-ok on purpose: putInner can run on net/http's writeLoop goroutine
+// (HTTP/2), where no recover net covers a failed assertion — drop, don't panic.
 func putPooledStringsReader(r io.Reader) {
-	sr := r.(*strings.Reader)
+	sr, ok := r.(*strings.Reader)
+	if !ok || sr == nil {
+		return
+	}
 	sr.Reset("")
 	stringsReaderPool.Put(sr)
 }
 
 // putPooledBytesReader resets a bytes.Reader and returns it to its pool.
 // SECURITY: the reset drops the request body bytes before pooling.
+// Comma-ok rationale: see putPooledStringsReader.
 func putPooledBytesReader(r io.Reader) {
-	br := r.(*bytes.Reader)
+	br, ok := r.(*bytes.Reader)
+	if !ok || br == nil {
+		return
+	}
 	br.Reset(nil)
 	bytesReaderPool.Put(br)
 }
@@ -836,8 +840,13 @@ func putMultipartBuffer(buf *bytes.Buffer) {
 
 // putPooledMultipartBuffer returns a multipart bytes.Buffer to its pool via
 // putMultipartBuffer (which resets it and enforces the size cap).
+// Comma-ok rationale: see putPooledStringsReader.
 func putPooledMultipartBuffer(r io.Reader) {
-	putMultipartBuffer(r.(*bytes.Buffer))
+	buf, ok := r.(*bytes.Buffer)
+	if !ok {
+		return
+	}
+	putMultipartBuffer(buf)
 }
 
 // getPooledMultipartBufferWrapper wraps a multipart bytes.Buffer in a pooled
@@ -869,8 +878,13 @@ func putJSONBuffer(buf *bytes.Buffer) {
 
 // putPooledJSONBuffer returns a JSON bytes.Buffer to its pool via
 // putJSONBuffer (which resets it and enforces the size cap).
+// Comma-ok rationale: see putPooledStringsReader.
 func putPooledJSONBuffer(r io.Reader) {
-	putJSONBuffer(r.(*bytes.Buffer))
+	buf, ok := r.(*bytes.Buffer)
+	if !ok {
+		return
+	}
+	putJSONBuffer(buf)
 }
 
 // getPooledJSONBufferWrapper wraps a JSON bytes.Buffer in a pooled pooledBody;
@@ -1270,6 +1284,14 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 		Host:       parsedURL.Host,
 	}
 	httpReq := tmpl.WithContext(ctx)
+	// SECURITY: WithContext is a shallow copy — tmpl.Header and the in-flight
+	// httpReq.Header are the same (pooled) map. Drop the template's references
+	// before the Put so the sensitive header values (Authorization, Cookie, …)
+	// held by that map are not retained via the global pool after the request
+	// headers are captured or the map is recycled — the same release-clears-
+	// references discipline every other pool in this package follows.
+	tmpl.Header = nil
+	tmpl.Body = nil
 	httpRequestPool.Put(tmpl)
 
 	// Set Content-Length from known body types
@@ -1415,7 +1437,18 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 		}
 	}
 	if len(cookies) > 0 {
-		setHeader(hdrCookie, buildCookieHeader(cookies))
+		built := buildCookieHeader(cookies)
+		// Merge with an explicit Cookie header (WithHeader/WithHeaderMap)
+		// instead of overwriting it: the user header stays first, so a
+		// same-name entry resolves to it (servers read the first match, like
+		// net/http's r.Cookie) — the previous unconditional overwrite
+		// silently dropped it. net/http's send() still appends jar cookies
+		// after this when EnableCookies is set; a user header sharing a name
+		// with the jar therefore remains duplicated (unchanged pre-merge).
+		if existing := httpReq.Header[hdrCookie]; len(existing) > 0 && existing[0] != "" {
+			built = existing[0] + "; " + built
+		}
+		setHeader(hdrCookie, built)
 	}
 
 	return httpReq, nil
@@ -1423,10 +1456,10 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 
 // buildCookieHeader constructs a "name=value; name2=value2" string from cookies,
 // applying the same sanitization rules as net/http.AddCookie. It uses a pooled
-// strings.Builder and a fast-path scan so that already-valid values (the common
-// case after ValidateCookie) incur zero intermediate allocations.
+// buffer (textBufferPool) and a fast-path scan so that already-valid values
+// (the common case after ValidateCookie) incur zero intermediate allocations.
 func buildCookieHeader(cookies []http.Cookie) string {
-	sb := getQueryBuilder()
+	sb := getTextBuffer()
 	// Pre-grow to the estimated size so the buffer's backing array is
 	// allocated (or reused from the pool) once instead of growing
 	// incrementally.
@@ -1440,7 +1473,7 @@ func buildCookieHeader(cookies []http.Cookie) string {
 		sb.WriteString(sanitizeCookieValue(cookies[i].Value))
 	}
 	result := strings.Clone(sb.String()) // copy: the buffer is pooled and reused
-	putQueryBuilder(sb)
+	putTextBuffer(sb, maxTextBufferCap)
 	return result
 }
 
@@ -1547,7 +1580,7 @@ func (p *requestProcessor) setContentLength(req *http.Request, body io.Reader) {
 }
 
 // escapeQuotes escapes backslashes and double quotes in filenames per RFC 7578.
-// Optimized to use a pooled buffer (see stringBuilderPool).
+// Optimized to use a pooled buffer (see textBufferPool).
 func escapeQuotes(s string) string {
 	// Fast path: no escapes needed - use direct byte scanning
 	var hasEscape bool
@@ -1562,11 +1595,7 @@ func escapeQuotes(s string) string {
 	}
 
 	// Slow path: build escaped string using the pooled buffer
-	sb, ok := stringBuilderPool.Get().(*bytes.Buffer)
-	if !ok || sb == nil {
-		sb = &bytes.Buffer{}
-	}
-	sb.Reset()
+	sb := getTextBuffer()
 	sb.Grow(len(s) + len(s)/10) // Pre-allocate ~10% extra for escapes
 
 	for i := 0; i < len(s); i++ {
@@ -1584,10 +1613,7 @@ func escapeQuotes(s string) string {
 	result := strings.Clone(sb.String())
 	// Discard oversized buffers so a malicious multipart filename (user-controlled,
 	// full of escape chars) can't grow the pooled backing array and bloat memory.
-	// Mirrors putQueryBuilder's cap guard.
-	if sb.Cap() <= 4096 {
-		stringBuilderPool.Put(sb)
-	}
+	putTextBuffer(sb, maxTextBufferCap)
 	return result
 }
 

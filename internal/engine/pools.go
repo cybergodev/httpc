@@ -105,22 +105,29 @@ func CloneHeader(src http.Header) http.Header {
 // Read-only: never appended to or mutated.
 var zeroStringSlice = []string{}
 
-// queryBuilderPool reduces buffer allocations for building query strings and
-// cookie headers. It pools *bytes.Buffer — NOT strings.Builder (whose Reset
-// discards the backing array, so a pooled strings.Builder retains only its
-// ~32-byte header and every reuse regrows from zero); bytes.Buffer.Reset
-// keeps the backing slice. Callers must extract the result with
-// strings.Clone before the Put — bytes.Buffer's String aliases the live
-// buffer, which the next pool user overwrites.
-var queryBuilderPool = sync.Pool{
+// textBufferPool is the single *bytes.Buffer pool for wire-format and text
+// building (query strings, cookie headers, escaped multipart names, error
+// text). It replaces three identical per-file pools whose get/put discipline
+// previously lived as three hand-synced copies. Callers must extract the
+// result with strings.Clone before the Put — bytes.Buffer's String aliases
+// the live buffer, which the next pool user overwrites — and pass their own
+// cap guard so one call site's oversized buffer cannot bloat the shared pool.
+var textBufferPool = sync.Pool{
 	New: func() any {
 		return &bytes.Buffer{}
 	},
 }
 
-// getQueryBuilder retrieves a buffer from the pool for query building.
-func getQueryBuilder() *bytes.Buffer {
-	sb, ok := queryBuilderPool.Get().(*bytes.Buffer)
+// Per-call-site retention bounds for textBufferPool: the query/cookie/escape
+// builders may keep up to 4KB backings; ClientError.Error keeps 1KB.
+const (
+	maxTextBufferCap  = 4096
+	maxErrorBufferCap = 1024
+)
+
+// getTextBuffer retrieves a reset buffer from the shared pool.
+func getTextBuffer() *bytes.Buffer {
+	sb, ok := textBufferPool.Get().(*bytes.Buffer)
 	if !ok || sb == nil {
 		return &bytes.Buffer{}
 	}
@@ -128,14 +135,14 @@ func getQueryBuilder() *bytes.Buffer {
 	return sb
 }
 
-// putQueryBuilder returns a buffer to the pool.
-// Buffers with large capacity are discarded to prevent memory bloat.
-func putQueryBuilder(sb *bytes.Buffer) {
-	if sb == nil || sb.Cap() > 4096 {
+// putTextBuffer returns a buffer to the shared pool. Buffers whose backing
+// array exceeds maxCap are discarded to prevent memory bloat.
+func putTextBuffer(sb *bytes.Buffer, maxCap int) {
+	if sb == nil || sb.Cap() > maxCap {
 		return
 	}
 	sb.Reset()
-	queryBuilderPool.Put(sb)
+	textBufferPool.Put(sb)
 }
 
 // queryKeysPool reduces allocations for the scratch key slice used to sort
@@ -273,7 +280,7 @@ func appendQueryParams(existingQuery string, params map[string]any) string {
 		return existingQuery
 	}
 
-	sb := getQueryBuilder()
+	sb := getTextBuffer()
 
 	// Pre-calculate size
 	estimatedSize := len(existingQuery) + len(params)*32
@@ -299,7 +306,7 @@ func appendQueryParams(existingQuery string, params map[string]any) string {
 			writeQueryParamValue(sb, value, numBuf[:0])
 		}
 		result := strings.Clone(sb.String()) // copy: the buffer is pooled and reused
-		putQueryBuilder(sb)
+		putTextBuffer(sb, maxTextBufferCap)
 		return result
 	}
 
@@ -331,7 +338,7 @@ func appendQueryParams(existingQuery string, params map[string]any) string {
 	putQueryKeys(kp)
 
 	result := strings.Clone(sb.String()) // copy: the buffer is pooled and reused
-	putQueryBuilder(sb)
+	putTextBuffer(sb, maxTextBufferCap)
 	return result
 }
 

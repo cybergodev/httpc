@@ -46,9 +46,9 @@
 | **默认安全** | TLS 1.2+、SSRF 防护、CRLF 注入防护、路径遍历阻断 |
 | **高性能** | 连接池、HTTP/2、goroutine 安全、`sync.Pool` 优化 |
 | **内置弹性** | 智能重试，支持指数退避和抖动 —— 非幂等请求（POST/PATCH）默认仅执行一次 |
-| **自动解压缩** | 透明的 gzip/deflate 处理，带 Zip 炸弹防护 |
+| **自动解压缩** | 透明的 gzip/deflate/brotli/zstd 处理，带 Zip 炸弹防护 |
 | **开发者友好** | 简洁的 API、直观的选项模式、完善的文档 |
-| **依赖** | 7 个直接模块 —— 标准路径用 `golang.org/x/net` + `golang.org/x/sys`；brotli / compress / uTLS / tls-client / fhttp 仅供 `Security.TLSFingerprint` 使用 |
+| **依赖** | 7 个直接模块 —— 标准路径用 `golang.org/x/net` + `golang.org/x/sys` + brotli / compress（响应解压）；uTLS / tls-client / fhttp 仅供 `Security.TLSFingerprint` 使用 |
 | **Cookie 管理** | 完整的 Cookie Jar 支持，带安全验证 |
 | **文件操作** | 安全的文件下载，支持进度跟踪和断点续传 |
 | **流式传输** | `io.Reader` 请求体、零拷贝 `io.Pipe` 上传、磁盘流式下载 |
@@ -142,7 +142,7 @@ result, _ := httpc.Request(ctx, "PROPFIND", url)
 | **请求体** | `WithJSON(data)`, `WithXML(data)`, `WithForm(map)`, `WithFormData(*FormData)`, `WithFile(field, filename, content)`, `WithBody(data, ...BodyKind)`, `WithBinary([]byte, ...contentType)`, `WithStreamBody(bool)` |
 | **Cookie** | `WithCookies([]http.Cookie)`, `WithCookieMap(map)`, `WithCookieString("a=1; b=2")`, `WithSecureCookie(config)` |
 | **控制** | `WithTimeout(dur)`, `WithNoTimeout()`, `WithMaxRetries(n)`, `WithRetryNonIdempotent(bool)`, `WithContext(ctx)`, `WithAllowPrivateIPs(bool)` |
-| **重定向** | `WithFollowRedirects(bool)`, `WithMaxRedirects(n)` |
+| **重定向** | `WithFollowRedirects(bool)`, `WithMaxRedirects(n)` —— `n` = 0 对该请求禁用重定向跟随 |
 | **路由** | `WithProxy(url)`, `WithSystemProxy()`, `WithTLSFingerprint(preset)` — 仅包级函数 |
 | **回调** | `WithOnRequest(fn)`, `WithOnResponse(fn)` |
 
@@ -180,10 +180,12 @@ fmt.Println(result.String())      // 可安全打日志 —— 敏感请求头�
 
 ### 自动解压缩
 
-`gzip` / `deflate` 响应会被透明解压（解压缩炸弹防护将解压后大小限制在
-`Security.MaxDecompressedBodySize`，默认 100 MB）。其他任何
-`Content-Encoding`（如 `br`、`zstd` 或 `gzip, br` 列表）都会直接返回错误，
-而不是把原始压缩字节当正文返回 —— 通常仅在手动设置 `Accept-Encoding` 时发生。
+`gzip` / `deflate` / `br`（brotli）/ `zstd` 响应会被透明解压（解压缩炸弹防护
+将解压后大小限制在 `Security.MaxDecompressedBodySize`，默认 100 MB）。请求
+默认声明 `Accept-Encoding: gzip, deflate`；如需接收 brotli/zstd，请显式声明
+（如 `WithHeader("Accept-Encoding", "gzip, deflate, br, zstd")`），响应会自动
+解码。其他任何 `Content-Encoding`（如 `gzip, br` 列表）都会直接返回错误，
+而不是把原始压缩字节当正文返回。
 
 完整检查 API（Cookie、`SaveToFile`、重定向链、请求元数据）：
 [docs/08_request-inspection.md](docs/08_request-inspection.md)。
@@ -383,6 +385,9 @@ result, err := httpc.Get("http://localhost:8080/health",
 经代理时，httpc 会在请求进入代理前本地解析并校验目标主机名。两个注意点：
 **本地 DNS 失败即拒绝**（本进程无法解析的主机名会被拒绝，即使代理能解析 ——
 请用 `SSRFExemptCIDRs` 豁免）；**无 DNS 重绑定保证**（代理会做自己的第二次解析）。
+高并发的客户端如果反复命中少数主机名，可以用少量信任窗口换取逐请求 DNS
+成本：`Security.SSRFResolveCacheEnabled = true` 会为校验层缓存"解析并过滤"
+的判定结果（默认 60s TTL、1024 条）；拨号层解析始终保持新鲜，DNS 错误永不缓存。
 
 ### 证书固定
 
@@ -538,6 +543,7 @@ func (m *MockClient) Get(url string, options ...httpc.RequestOption) (*httpc.Res
 | [浏览器传输指纹](docs/10_tls-fingerprinting.md) | 浏览器传输指纹详解 |
 | [中间件](docs/11_middleware.md) | 内置与自定义中间件 |
 | [代理](docs/12_proxy.md) | 代理池、轮换、熔断 |
+| [迁移指南](docs/13_migrations.md) | 跨版本升级与破坏性变更 |
 | [安全](SECURITY.md) | 安全特性和最佳实践 |
 
 ### 示例代码

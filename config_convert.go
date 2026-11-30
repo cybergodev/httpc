@@ -217,6 +217,20 @@ func buildConnectionSubConfig(cfg *Config, jar http.CookieJar) connection.Config
 	conn.AllowPrivateIPs = cfg.Security.AllowPrivateIPs
 	conn.ExemptNets = cfg.parsedCIDRs
 
+	// Opt-in SSRF resolve cache: zero TTL/entries take the documented
+	// defaults here so the connection layer receives concrete values.
+	conn.SSRFResolveCacheEnabled = cfg.Security.SSRFResolveCacheEnabled
+	if cfg.Security.SSRFResolveCacheEnabled {
+		conn.SSRFResolveCacheTTL = cfg.Security.SSRFResolveCacheTTL
+		if conn.SSRFResolveCacheTTL == 0 {
+			conn.SSRFResolveCacheTTL = 60 * time.Second
+		}
+		conn.SSRFResolveCacheMaxEntries = cfg.Security.SSRFResolveCacheMaxEntries
+		if conn.SSRFResolveCacheMaxEntries == 0 {
+			conn.SSRFResolveCacheMaxEntries = 1024
+		}
+	}
+
 	conn.CookieJar = jar
 	conn.EnableDoH = cfg.Connection.EnableDoH
 	conn.DoHCacheTTL = cfg.Connection.DoHCacheTTL

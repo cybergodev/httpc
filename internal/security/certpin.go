@@ -102,6 +102,9 @@ const pinCacheMaxSize = 1024
 // This is the most common form of certificate pinning used in HTTP Public Key Pinning (HPKP)
 // and similar security mechanisms.
 type spkiHashPinner struct {
+	// hashes is immutable after construction — read lock-free on the TLS
+	// verify hot path. A future pin-update/reload API must copy-on-write the
+	// map under mu (never write it in place) or take mu around these reads.
 	hashes      map[string]bool // Base64-encoded SHA-256 hashes of SPKI
 	mu          sync.RWMutex
 	pinCache    map[string]string // fingerprint -> base64(SPKI hash)
@@ -259,10 +262,13 @@ func (p *spkiHashPinner) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains
 		// Cache the computed hash for future lookups
 		p.mu.Lock()
 		if _, exists := p.pinCache[fpKey]; !exists {
-			// Evict oldest entries when cache exceeds limit
-			if len(p.pinCache) >= pinCacheMaxSize && len(p.pinCacheOrd) > 0 {
-				evictCount := pinCacheMaxSize / 4
-				for i := 0; i < evictCount && i < len(p.pinCacheOrd); i++ {
+			// Evict oldest entries when cache exceeds limit. pinCacheOrd and
+			// pinCache are updated together under p.mu, so their lengths stay
+			// equal — bound evictCount by that length instead of half-guarding
+			// the loop while the slice below runs unguarded.
+			if len(p.pinCache) >= pinCacheMaxSize {
+				evictCount := min(pinCacheMaxSize/4, len(p.pinCacheOrd))
+				for i := 0; i < evictCount; i++ {
 					delete(p.pinCache, p.pinCacheOrd[i])
 				}
 				remaining := p.pinCacheOrd[evictCount:]

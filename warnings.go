@@ -51,7 +51,12 @@ func getSecurityWarnOutput() io.Writer {
 // isTestEnvironment detects if the code is running in a test environment.
 // This is used to warn against using TestingConfig in production.
 func isTestEnvironment() bool {
-	return isTestEnvironmentFrom(filepath.Base(os.Args[0]), os.Getenv("GO_TEST"), os.Getenv("GOTEST"))
+	// Embedded hosts may clear os.Args; index defensively instead of panicking.
+	exe := ""
+	if len(os.Args) > 0 {
+		exe = os.Args[0]
+	}
+	return isTestEnvironmentFrom(filepath.Base(exe), os.Getenv("GO_TEST"), os.Getenv("GOTEST"))
 }
 
 // isTestEnvironmentFrom is the pure (process-global-free) core of

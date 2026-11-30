@@ -35,7 +35,7 @@ HTTPC implements **two-layer SSRF protection**:
 
 #### Layer 1: Pre-DNS Validation
 Located in `internal/security/validator.go`:
-- Blocks obvious localhost patterns (`localhost`, `127.0.0.1`, `::1`)
+- Blocks the `localhost` hostname unconditionally; IP-literal loopback/private addresses (`127.0.0.1`, `::1`) are blocked unless their network is listed in `SSRFExemptCIDRs` — the same exemption rules the dial layer applies, so a loopback target validates identically whether spelled as a literal or resolved from a hostname (the bare `localhost` name stays blocked: a hostname has no IP an exemption could cover)
 - Validates direct IP addresses before DNS resolution
 - Rejects invalid URL schemes (only `http` and `https` allowed)
 
@@ -54,7 +54,7 @@ Located in `internal/connection/pool.go`:
 **Configuration:**
 ```go
 config := httpc.DefaultConfig()
-config.AllowPrivateIPs = false  // blocks private IPs (production)
+config.Security.AllowPrivateIPs = false  // blocks private IPs (production default)
 // Set to true only for development/testing environments
 ```
 
@@ -162,7 +162,7 @@ if err := prepareFilePath(filePath); err != nil {
 
 **Response Size Limits:**
 - Default: 10 MB per response
-- Configurable via `MaxResponseBodySize`
+- Configurable via `Security.MaxResponseBodySize`
 - JSON parsing limited to 50 MB
 - Prevents memory exhaustion attacks
 
@@ -247,11 +247,11 @@ client, err := httpc.New(httpc.DefaultConfig())
 ```
 - TLS 1.2-1.3 supported
 - Certificate verification enabled
-- **Private IPs allowed** (for VPN/proxy/corporate network compatibility)
+- **Private IPs blocked** (`Security.AllowPrivateIPs` defaults to `false`)
 - Full validation enabled
 - Reasonable resource limits
 - **Use for:** Most applications, microservices, web services
-- **⚠️ If making requests to user-provided URLs, set `Security.AllowPrivateIPs = false` or use `SecureConfig()`**
+- **⚠️ Only opt into `Security.AllowPrivateIPs = true` when your deployment must reach intranet/VPN/corporate addresses; keep the default (`false`) for user-provided URLs or use `SecureConfig()`**
 
 ### TestingConfig() - Development Only
 ```go
@@ -292,7 +292,7 @@ client, err := httpc.New(httpc.TestingConfig())
 | A03:2021 - Injection                 | CRLF prevention, input validation                   |
 | A04:2021 - Insecure Design           | Secure defaults, defense-in-depth                   |
 | A05:2021 - Security Misconfiguration | Secure presets, validation enforcement              |
-| A06:2021 - Vulnerable Components     | Zero external dependencies                          |
+| A06:2021 - Vulnerable Components     | Pinned dependency set; govulncheck gate in CI       |
 | A07:2021 - Authentication Failures   | Secure auth helpers, credential validation          |
 | A08:2021 - Software/Data Integrity   | TLS verification, no insecure defaults              |
 | A09:2021 - Logging Failures          | Error classification, structured errors             |
@@ -313,17 +313,17 @@ resp, err := client.Get("http://api.example.com")
 ```go
 // ❌ NEVER do this in production
 config := httpc.DefaultConfig()
-config.InsecureSkipVerify = true  // Vulnerable to MITM attacks
+config.Security.InsecureSkipVerify = true  // Vulnerable to MITM attacks
 ```
 
 ### 3. Block Private IPs for External APIs
 ```go
 // ✅ Good for production
 config := httpc.DefaultConfig()
-config.AllowPrivateIPs = false
+config.Security.AllowPrivateIPs = false
 
 // ⚠️ Only for development/testing
-config.AllowPrivateIPs = true
+config.Security.AllowPrivateIPs = true
 ```
 
 ### 4. Set Appropriate Timeouts
@@ -341,7 +341,7 @@ resp, err := client.Get(url)  // Uses default, but be explicit
 ```go
 // ✅ Good - prevents memory exhaustion
 config := httpc.DefaultConfig()
-config.MaxResponseBodySize = 10 * 1024 * 1024  // 10 MB
+config.Security.MaxResponseBodySize = 10 * 1024 * 1024  // 10 MB
 ```
 
 ### 6. Validate User-Provided URLs
@@ -404,8 +404,8 @@ func makeRequest() {
 ```go
 // ✅ Good - limit concurrent requests
 config := httpc.DefaultConfig()
-config.MaxConnsPerHost = 10  // Limit per host
-config.MaxIdleConns = 50     // Total pool limit
+config.Connection.MaxConnsPerHost = 10  // Limit per host
+config.Connection.MaxIdleConns = 50     // Total pool limit
 ```
 
 ## Security Testing

@@ -50,7 +50,10 @@ var ErrNoProxies = errors.New("proxy pool is empty")
 // Config configures a proxy pool. Zero-value fields receive defaults.
 type Config struct {
 	// Proxies is the list of proxy URLs (http, https, socks5, socks5h).
-	// Entries sharing the same host:port are collapsed to the first occurrence.
+	// Entries are collapsed to the first occurrence of the same identity —
+	// host:port PLUS credentials: entries differing only in user:pass are
+	// kept as distinct pool entries (per-user egress credentials through one
+	// gateway are a real pattern).
 	Proxies []string
 
 	// Strategy selects how proxies are chosen. The zero value defaults to
@@ -80,8 +83,14 @@ type entry struct {
 }
 
 // Pool is a concurrency-safe, rotating proxy pool with passive circuit breaking.
-// It is safe for concurrent use by multiple goroutines. Create one with New.
+// It is safe for concurrent use by multiple goroutines. Create one with New:
+// the zero value is NOT usable — Select/SelectIndex/NextIndex would divide by
+// zero or dereference a nil fallback (New rejects empty input, so every
+// constructed Pool has at least one entry).
 type Pool struct {
+	// entries and byHost are immutable after New (no membership API):
+	// Select reads them lock-free. A future Add/Remove/Close must swap a
+	// copy-on-write snapshot under an atomic pointer — never mutate in place.
 	entries []*entry
 	byHost  map[string][]*entry // host:port -> entries (credential variants share a key); built once, read-only after
 
@@ -105,8 +114,8 @@ type Pool struct {
 
 // New creates a proxy pool from the given configuration. All proxy URLs are
 // validated with the same validator the public Config layer uses, so scheme
-// and host rules cannot drift. Entries sharing a host:port are collapsed to
-// the first occurrence.
+// and host rules cannot drift. Entries are collapsed to the first occurrence
+// of the same identity (host:port + credentials) — see Config.Proxies.
 func New(cfg Config) (*Pool, error) {
 	if len(cfg.Proxies) == 0 {
 		return nil, ErrNoProxies
@@ -151,7 +160,11 @@ func New(cfg Config) (*Pool, error) {
 		// than a same-variant streak would.
 		ident := host
 		if u.User != nil {
-			ident += "|" + u.User.String()
+			// Escape before joining: Userinfo.String() returns the raw decoded
+			// text, so a credential containing the separator ("|" or an encoded
+			// ":") could collide with a different credential's concatenation
+			// ("x|y:z" vs "x" + "|y:z") and silently drop a distinct proxy.
+			ident += "|" + url.QueryEscape(u.User.String())
 		}
 		if seen[ident] {
 			continue

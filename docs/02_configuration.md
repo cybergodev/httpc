@@ -448,9 +448,12 @@ client, err := httpc.New(config)
 | `Security.InsecureSkipVerify`   | `bool`        | false   | Skip TLS verification (dangerous)  |
 | `Security.MaxResponseBodySize`  | `int64`       | 10 MB   | Max response body size             |
 | `Security.MaxRequestBodySize`   | `int64`       | 0 (no limit; no fallback) | Max request body size. Known body types are sized before sending; `io.Reader` bodies are enforced at send time by a counting reader that aborts the transfer once the limit is crossed |
-| `Security.MaxDecompressedBodySize` | `int64`    | 100 MB  | Max decompressed response body size (decompression bomb protection) |
+| `Security.MaxDecompressedBodySize` | `int64`    | 100 MB  | Max decompressed response body size for gzip/deflate/br/zstd responses (decompression bomb protection) |
 | `Security.AllowPrivateIPs`      | `bool`        | false   | Allow private IP addresses (SSRF protection) |
 | `Security.SSRFExemptCIDRs`      | `[]string`    | nil     | CIDR ranges exempt from private IP blocking |
+| `Security.SSRFResolveCacheEnabled` | `bool`     | false   | Cache SSRF resolve-and-filter verdicts for the per-request validation layers (proxied-target guard, fingerprint pre-flight) so repeat hostnames do not each pay a DNS resolution. Residual, accepted by opting in: a verdict is trusted for the TTL, so DNS rebinding within the window is not caught by these layers; the enforcing dial layers always resolve fresh. No effect when `AllowPrivateIPs` is true or for IP-literal targets; DNS errors are never cached |
+| `Security.SSRFResolveCacheTTL`  | `time.Duration` | 60s (when enabled) | Trust window for cached verdicts (0 = default; range [1s, 10m]) |
+| `Security.SSRFResolveCacheMaxEntries` | `int`  | 1024 (when enabled) | Cache bound; at capacity expired entries are dropped first and new entries are served uncached (0 = default; range [1, 65536]) |
 | `Security.StrictContentLength`  | `bool`        | true    | Enforce Content-Length validation  |
 | `Security.TLSConfig`            | `*tls.Config` | nil     | Custom TLS configuration           |
 | `Security.ValidateURL`          | `bool`        | true    | Enable URL validation              |

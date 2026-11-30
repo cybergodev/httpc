@@ -88,12 +88,11 @@ func isSensitiveQueryParamDecoded(name string) bool {
 	return isSensitiveQueryParamCI(decoded)
 }
 
-// IsSensitiveQueryParam reports whether the given query parameter name is
+// isSensitiveQueryParam reports whether the given query parameter name is
 // considered sensitive and should be redacted from logs and cache keys.
 //
-// Currently exercised only by tests; the redaction paths use the
-// case-insensitive and percent-decoding variants directly. Retained as the
-// package's simple exported probe.
+// Unexported and exercised only by tests; the production redaction paths use
+// the case-insensitive and percent-decoding variants directly.
 func isSensitiveQueryParam(name string) bool {
 	return isSensitiveQueryParamCI(name)
 }

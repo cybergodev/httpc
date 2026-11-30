@@ -46,9 +46,9 @@ A fast, secure HTTP client library for Go with sensible defaults, a lean depende
 | **Secure by Default** | TLS 1.2+, SSRF protection, CRLF injection prevention, path traversal blocking |
 | **High Performance** | Connection pooling, HTTP/2, goroutine-safe, `sync.Pool` optimization |
 | **Built-in Resilience** | Smart retry with exponential backoff and jitter — non-idempotent requests (POST/PATCH) execute exactly once by default |
-| **Automatic Decompression** | Transparent gzip/deflate handling with zip-bomb protection |
+| **Automatic Decompression** | Transparent gzip/deflate/brotli/zstd handling with zip-bomb protection |
 | **Developer Friendly** | Clean API, intuitive options pattern, comprehensive documentation |
-| **Dependencies** | 7 direct modules — `golang.org/x/net` + `golang.org/x/sys` for the standard path, plus brotli / compress / uTLS / tls-client / fhttp pulled in only by `Security.TLSFingerprint` |
+| **Dependencies** | 7 direct modules — `golang.org/x/net` + `golang.org/x/sys` + brotli / compress (response decompression), plus uTLS / tls-client / fhttp pulled in only by `Security.TLSFingerprint` |
 | **Cookie Management** | Full cookie jar support with security validation |
 | **File Operations** | Secure file download with progress tracking and resume support |
 | **Streaming** | `io.Reader` request bodies, zero-copy `io.Pipe` uploads, disk-streaming downloads |
@@ -143,7 +143,7 @@ proxy/fingerprint routing:
 | **Body** | `WithJSON(data)`, `WithXML(data)`, `WithForm(map)`, `WithFormData(*FormData)`, `WithFile(field, filename, content)`, `WithBody(data, ...BodyKind)`, `WithBinary([]byte, ...contentType)`, `WithStreamBody(bool)` |
 | **Cookies** | `WithCookies([]http.Cookie)`, `WithCookieMap(map)`, `WithCookieString("a=1; b=2")`, `WithSecureCookie(config)` |
 | **Control** | `WithTimeout(dur)`, `WithNoTimeout()`, `WithMaxRetries(n)`, `WithRetryNonIdempotent(bool)`, `WithContext(ctx)`, `WithAllowPrivateIPs(bool)` |
-| **Redirects** | `WithFollowRedirects(bool)`, `WithMaxRedirects(n)` |
+| **Redirects** | `WithFollowRedirects(bool)`, `WithMaxRedirects(n)` — `n` = 0 disables redirect following for the request |
 | **Routing** | `WithProxy(url)`, `WithSystemProxy()`, `WithTLSFingerprint(preset)` — package-level functions only |
 | **Callbacks** | `WithOnRequest(fn)`, `WithOnResponse(fn)` |
 
@@ -182,11 +182,14 @@ fmt.Println(result.String())      // safe for logging — masks sensitive header
 
 ### Automatic Decompression
 
-`gzip` / `deflate` responses are decompressed transparently (a
-decompression-bomb guard caps the size at `Security.MaxDecompressedBodySize`,
-default 100 MB). Any other `Content-Encoding` (e.g. `br`, `zstd`, or a list
-like `gzip, br`) is rejected with an error rather than returned as raw bytes —
-normally only reachable by setting `Accept-Encoding` manually.
+`gzip` / `deflate` / `br` (brotli) / `zstd` responses are decompressed
+transparently (a decompression-bomb guard caps the size at
+`Security.MaxDecompressedBodySize`, default 100 MB). Requests advertise
+`Accept-Encoding: gzip, deflate` by default; to receive brotli/zstd, advertise
+them explicitly (e.g. `WithHeader("Accept-Encoding", "gzip, deflate, br, zstd")`)
+and the response is decoded automatically. Any other `Content-Encoding` (e.g. a
+list like `gzip, br`) is rejected with an error rather than returned as raw
+bytes.
 
 Full inspection API (cookies, `SaveToFile`, redirect chain, request
 metadata): [docs/08_request-inspection.md](docs/08_request-inspection.md).
@@ -393,6 +396,11 @@ before the proxy carries the request. Two caveats: it is **fail-closed on
 local DNS** (unresolvable hostnames are rejected even if the proxy could
 resolve them — exempt them via `SSRFExemptCIDRs`) and carries **no
 DNS-rebinding guarantee** (the proxy performs its own second resolution).
+High-volume clients hitting the same few hostnames can trade a small trust
+window for the per-request DNS cost: `Security.SSRFResolveCacheEnabled =
+true` caches resolve-and-filter verdicts (default 60s TTL, 1024 entries) for
+the validation layers — dial-time resolution always stays fresh, and DNS
+errors are never cached.
 
 ### Certificate Pinning
 
@@ -560,6 +568,7 @@ func (m *MockClient) Get(url string, options ...httpc.RequestOption) (*httpc.Res
 | [TLS Fingerprinting](docs/10_tls-fingerprinting.md) | Browser transport fingerprinting in depth |
 | [Middleware](docs/11_middleware.md) | Built-in and custom middleware |
 | [Proxy](docs/12_proxy.md) | Pools, rotation, circuit breaking |
+| [Migrations](docs/13_migrations.md) | Upgrading between versions with breaking changes |
 | [Security](SECURITY.md) | Security features and best practices |
 
 ### Example Code

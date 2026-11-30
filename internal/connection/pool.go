@@ -44,10 +44,11 @@ var httpcDebug = sync.OnceValue(func() bool {
 type PoolManager struct {
 	config *Config
 
-	transport   *http.Transport
-	dohResolver *dns.DoHResolver
-	proxyAddrs  []string
-	proxyPool   *proxypool.Pool
+	transport    *http.Transport
+	dohResolver  *dns.DoHResolver
+	proxyAddrs   []string
+	proxyPool    *proxypool.Pool
+	resolveCache *validation.ResolveCache // nil unless SSRFResolveCacheEnabled
 
 	// proxyFunc is the transport.Proxy function chosen at construction time
 	// (manual URL, proxy pool, or system proxy). Transports that dial outside
@@ -157,6 +158,16 @@ type Config struct {
 	EnableDoH   bool          // Enable DNS-over-HTTPS
 	DoHCacheTTL time.Duration // DoH cache TTL
 
+	// SSRFResolveCacheEnabled opts the two SSRF VALIDATION layers that run per
+	// NEW proxied connection (the proxied-target guard in the net/http Proxy
+	// callback, the fingerprint pre-flight) into a bounded TTL cache of
+	// resolve-and-filter verdicts. Default false. The enforcing DIAL layers
+	// never use it (they resolve fresh per connection). Zero TTL/maxEntries
+	// take the defaults documented on public SecurityConfig.
+	SSRFResolveCacheEnabled    bool
+	SSRFResolveCacheTTL        time.Duration
+	SSRFResolveCacheMaxEntries int
+
 	// Certificate pinning
 	CertPinner CertPinner
 }
@@ -226,6 +237,12 @@ func NewPoolManager(config *Config) (*PoolManager, error) {
 	// Initialize DoH resolver if enabled
 	if config.EnableDoH {
 		pm.dohResolver = dns.NewDoHResolver(nil, config.DoHCacheTTL)
+	}
+
+	// Opt-in SSRF resolve cache for the validation layers (never the dial
+	// layers — see validation.ResolveCache).
+	if config.SSRFResolveCacheEnabled {
+		pm.resolveCache = validation.NewResolveCache(config.SSRFResolveCacheTTL, config.SSRFResolveCacheMaxEntries)
 	}
 
 	// EnableHTTP2=false must override ForceAttemptHTTP2 regardless of its
@@ -416,21 +433,20 @@ func (pm *PoolManager) buildTransport(forceAttemptHTTP2 bool) *http.Transport {
 	return transport
 }
 
-// SelectProxy returns the proxy URL that applies to a request for targetURL,
-// applying the same selection logic the standard transport path uses: the
-// per-attempt index (WithProxyAttempt) and ProxyRecorder carried on ctx are
+// SelectProxy returns the proxy URL that applies to req, applying the same
+// selection logic the standard transport path uses: the per-attempt index
+// (WithProxyAttempt) and ProxyRecorder carried on the request context are
 // honored, so proxy-pool rotation and per-request reporting behave identically
 // for external transports. Returns (nil, nil) for a direct connection.
 //
-// ctx must be non-nil; callers typically pass the request context.
-func (pm *PoolManager) SelectProxy(ctx context.Context, targetURL *url.URL) (*url.URL, error) {
-	if pm == nil || pm.proxyFunc == nil || targetURL == nil {
+// req (with its URL and context) must be non-nil; both callers — the
+// fingerprint adapter and the HTTP/2 dispatcher — hold the real request, so
+// the synthesized placeholder request this function used to build per call
+// is gone.
+func (pm *PoolManager) SelectProxy(req *http.Request) (*url.URL, error) {
+	if pm == nil || pm.proxyFunc == nil || req == nil || req.URL == nil {
 		return nil, nil
 	}
-	req := (&http.Request{
-		Method: http.MethodGet,
-		URL:    targetURL,
-	}).WithContext(ctx)
 	return pm.proxyFunc(req)
 }
 
@@ -445,9 +461,10 @@ func (pm *PoolManager) SelectProxy(ctx context.Context, targetURL *url.URL) (*ur
 // pass the pre-flight check (ValidateSSRFHost does not resolve hostnames) and
 // be forwarded by the proxy, completing a full SSRF.
 //
-// net/http invokes Proxy on every request, so this hook is the right place to
-// enforce the policy for proxied targets only: it runs exactly when a proxy is
-// about to carry the request, and it short-circuits to a direct connection
+// net/http invokes Proxy only when dialing a NEW connection (a request
+// reusing an idle connection skips the callback), so this hook enforces the
+// policy exactly when a proxy is about to carry a request over a fresh
+// connection, and it short-circuits to a direct connection
 // (nil proxy) when SSRF would allow it, leaving the direct path's
 // dialer-level validation to enforce the same policy as before.
 //
@@ -462,9 +479,10 @@ func (pm *PoolManager) SelectProxy(ctx context.Context, targetURL *url.URL) (*ur
 //     safe answer is to refuse. Intranet-only hostnames must be reachable via
 //     Security.SSRFExemptCIDRs, or the caller opts out with AllowPrivateIPs.
 //   - COST: one DNS resolution per proxied request (only when
-//     AllowPrivateIPs=false). Negligible next to the proxy round trip it
-//     precedes, and it is the cost of restoring the hostname→private-IP check
-//     the dialer cannot perform on this path.
+//     AllowPrivateIPs=false) unless Security.SSRFResolveCacheEnabled fronts
+//     this check with the opt-in TTL cache. Negligible next to the proxy
+//     round trip it precedes, and it is the cost of restoring the
+//     hostname→private-IP check the dialer cannot perform on this path.
 func (pm *PoolManager) ssrfGuardProxyFunc(proxyFunc func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
 	if proxyFunc == nil {
 		return nil
@@ -494,7 +512,7 @@ func (pm *PoolManager) ssrfGuardProxyFunc(proxyFunc func(*http.Request) (*url.UR
 			return u, nil
 		}
 
-		if err := validateProxiedTarget(req.Context(), req.URL, pm.config.ExemptNets, pm.config.DialTimeout, pm.DoHLookup()); err != nil {
+		if err := validateProxiedTarget(req.Context(), req.URL, pm.config.ExemptNets, pm.config.DialTimeout, pm.DoHLookup(), pm.SSRFResolveCache()); err != nil {
 			return nil, err
 		}
 		return u, nil
@@ -513,6 +531,17 @@ func (pm *PoolManager) DoHLookup() func(ctx context.Context, host string) ([]net
 		return nil
 	}
 	return pm.dohResolver.LookupIPAddr
+}
+
+// SSRFResolveCache returns the opt-in validation-layer resolve cache, or nil
+// when SSRFResolveCacheEnabled is false. Consumers pass it to
+// validateProxiedTarget and the fingerprint adapter's pre-flight; the dial
+// layers deliberately never receive it.
+func (pm *PoolManager) SSRFResolveCache() *validation.ResolveCache {
+	if pm == nil {
+		return nil
+	}
+	return pm.resolveCache
 }
 
 // ReportProxyFailure records a connection-level failure against the proxy at
@@ -724,7 +753,13 @@ func (pm *PoolManager) isProxyAddr(address string) bool {
 // path cannot disagree on what a hostname resolves to (DoH says public,
 // system DNS says private — or vice versa — and the guard rejected requests
 // the dial path would have allowed).
-func validateProxiedTarget(ctx context.Context, u *url.URL, exemptNets []*net.IPNet, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error)) error {
+//
+// The body is a thin composition of the two shared SSRF helpers
+// (validation.ValidateIPWithExemptions + validation.ResolveFilteredIPs) with
+// this call site's own "SSRF protection:" error prefixes — the RULES live in
+// internal/validation; only the sequence shape is local. Do not re-inline
+// the filter rule here.
+func validateProxiedTarget(ctx context.Context, u *url.URL, exemptNets []*net.IPNet, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error), cache *validation.ResolveCache) error {
 	host := u.Hostname()
 	if host == "" {
 		return fmt.Errorf("SSRF protection: empty request host")
@@ -741,8 +776,17 @@ func validateProxiedTarget(ctx context.Context, u *url.URL, exemptNets []*net.IP
 	// Resolve-and-filter via the shared SSRF rule (validation.ResolveFilteredIPs,
 	// the same helper the direct dial path and the fingerprint paths use): one
 	// implementation of the hostname→blocked-IP check, so the proxied path's
-	// policy can never drift from the direct path's.
-	allowed, err := validation.ResolveFilteredIPs(ctx, host, exemptNets, dialTimeout, lookup)
+	// policy can never drift from the direct path's. The opt-in cache (nil =
+	// always resolve fresh) fronts the rule without changing it.
+	var (
+		allowed []net.IP
+		err     error
+	)
+	if cache != nil {
+		allowed, err = cache.Filtered(ctx, host, exemptNets, dialTimeout, lookup)
+	} else {
+		allowed, err = validation.ResolveFilteredIPs(ctx, host, exemptNets, dialTimeout, lookup)
+	}
 	if err != nil {
 		return fmt.Errorf("SSRF protection: DNS resolution failed for %s: %w", host, err)
 	}

@@ -196,6 +196,7 @@ func newTransport(config *Config, pool *connection.PoolManager) (*transport, err
 			DisableSessionTickets: config.TLSFingerprintDisableSessionTickets,
 			Pool:                  pool,
 			DNSLookup:             pool.DoHLookup(),
+			ResolveCache:          pool.SSRFResolveCache(),
 		})
 		httpClient.Transport = t.fingerprintAdapter
 	}
@@ -305,11 +306,17 @@ func (t *transport) checkRedirect(req *http.Request, via []*http.Request) error 
 		}
 	}
 
-	// Redirect limit. WithMaxRedirects requires 1..50 and the config default is
-	// 10. Any value <= 0 — the "not explicitly set" sentinel, or a negative
-	// value handed in by an internal caller — falls back to the default cap
-	// of 10; there is no unlimited mode.
-	if limit := settings.maxRedirects; limit > 0 {
+	// Redirect limit. The engine client normalizes an unset config-level cap
+	// to the default 10 before the per-request override, so a zero here is
+	// always an explicit per-request WithMaxRedirects(0) — disable redirect
+	// following. CheckRedirect only runs when a redirect is about to be
+	// followed, so limit 0 stops on the first hop and net/http returns the
+	// redirect response with a "stopped after 0 redirects" error, identical
+	// in shape to WithMaxRedirects(1). executeRequest's normalization also
+	// rewrites non-positive config values, so negatives cannot arrive through
+	// the client either; the fallback branch below is defensive only. There
+	// is no unlimited mode.
+	if limit := settings.maxRedirects; limit >= 0 {
 		if len(via) >= limit {
 			return fmt.Errorf("stopped after %d redirects", limit)
 		}

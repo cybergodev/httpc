@@ -820,6 +820,13 @@ func TestNewValidatorWithConfig_ExemptNetsDeepCopy(t *testing.T) {
 		t.Fatalf("exempted 10/8 address rejected: %v", err)
 	}
 
+	// A blocked IP matching NONE of the non-nil nets must be rejected — not
+	// panic on the nil entry behind them (previously the nil slot survived
+	// the deep copy and net.IPNet.Contains dereferenced it).
+	if err := validator.validateURL("http://192.168.1.1/x", nil); err == nil {
+		t.Fatal("blocked 192.168.1.1 accepted despite nil exempt entry")
+	}
+
 	// Caller mutates its IPNet after construction — validator must be immune.
 	exemptNet.IP = net.ParseIP("192.0.2.0")
 	exemptNet.Mask = net.CIDRMask(32, 32)

@@ -14,7 +14,7 @@ func (a *Adapter) selectProxy(req *http.Request) (*url.URL, error) {
 	if a.cfg.Pool == nil {
 		return nil, nil
 	}
-	return a.cfg.Pool.SelectProxy(req.Context(), req.URL)
+	return a.cfg.Pool.SelectProxy(req)
 }
 
 // reportProxy feeds the proxy circuit breaker from the adapter path. addr is

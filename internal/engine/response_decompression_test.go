@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -10,8 +11,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
 	"time"
+
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 // ============================================================================
@@ -86,6 +89,66 @@ func TestResponseProcessor_Decompression(t *testing.T) {
 			wantErr:  false,
 		},
 
+		// Brotli cases
+		{
+			name:     "Brotli simple compressed text",
+			encoding: "br",
+			content:  "Hello, World! This is a test of brotli compression.",
+			wantBody: "Hello, World! This is a test of brotli compression.",
+			wantErr:  false,
+		},
+		{
+			name:     "Brotli compressed JSON",
+			encoding: "br",
+			content:  `{"message":"success","data":{"id":123,"name":"test user","active":true}}`,
+			wantBody: `{"message":"success","data":{"id":123,"name":"test user","active":true}}`,
+			wantErr:  false,
+		},
+		{
+			name:     "Brotli large compressed data",
+			encoding: "br",
+			content:  strings.Repeat("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 100),
+			wantBody: strings.Repeat("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 100),
+			wantErr:  false,
+		},
+		{
+			name:     "Brotli empty compressed data",
+			encoding: "br",
+			content:  "",
+			wantBody: "",
+			wantErr:  false,
+		},
+
+		// Zstd cases
+		{
+			name:     "Zstd simple compressed text",
+			encoding: "zstd",
+			content:  "Hello, World! This is a test of zstd compression.",
+			wantBody: "Hello, World! This is a test of zstd compression.",
+			wantErr:  false,
+		},
+		{
+			name:     "Zstd compressed JSON",
+			encoding: "zstd",
+			content:  `{"status":"ok","count":42,"items":["a","b","c"]}`,
+			wantBody: `{"status":"ok","count":42,"items":["a","b","c"]}`,
+			wantErr:  false,
+		},
+		{
+			name:     "Zstd large compressed data",
+			encoding: "zstd",
+			content:  strings.Repeat("The quick brown fox jumps over the lazy dog. ", 50),
+			wantBody: strings.Repeat("The quick brown fox jumps over the lazy dog. ", 50),
+			wantErr:  false,
+		},
+		{
+			name:     "Zstd empty compressed data",
+			encoding: "zstd",
+			content:  "",
+			wantBody: "",
+			wantErr:  false,
+		},
+
 		// No encoding / identity / unknown cases
 		{
 			name:     "No Content-Encoding header",
@@ -150,6 +213,29 @@ func TestResponseProcessor_Decompression(t *testing.T) {
 				}
 				if err := deflateWriter.Close(); err != nil {
 					t.Fatalf("Failed to close deflate writer: %v", err)
+				}
+				bodyReader = &buf
+			case "br":
+				var buf bytes.Buffer
+				brotliWriter := brotli.NewWriter(&buf)
+				if _, err := brotliWriter.Write([]byte(tt.content)); err != nil {
+					t.Fatalf("Failed to write brotli data: %v", err)
+				}
+				if err := brotliWriter.Close(); err != nil {
+					t.Fatalf("Failed to close brotli writer: %v", err)
+				}
+				bodyReader = &buf
+			case "zstd":
+				var buf bytes.Buffer
+				zstdWriter, err := zstd.NewWriter(&buf)
+				if err != nil {
+					t.Fatalf("Failed to create zstd writer: %v", err)
+				}
+				if _, err := zstdWriter.Write([]byte(tt.content)); err != nil {
+					t.Fatalf("Failed to write zstd data: %v", err)
+				}
+				if err := zstdWriter.Close(); err != nil {
+					t.Fatalf("Failed to close zstd writer: %v", err)
 				}
 				bodyReader = &buf
 			}
@@ -225,6 +311,16 @@ func TestResponseProcessor_InvalidCompressedData(t *testing.T) {
 			name:     "Invalid deflate data",
 			encoding: "deflate",
 			rawData:  "This is not valid deflate data",
+		},
+		{
+			name:     "Invalid brotli data",
+			encoding: "br",
+			rawData:  "This is not valid brotli data",
+		},
+		{
+			name:     "Invalid zstd data",
+			encoding: "zstd",
+			rawData:  "This is not valid zstd data",
 		},
 	}
 
@@ -510,17 +606,18 @@ func TestCreateDecompressor_UnsupportedEncodings(t *testing.T) {
 		wantErr     bool
 		errContains string
 	}{
-		{"brotli unsupported", "br", true, "brotli"},
+		{"brotli supported", "br", false, ""},
+		{"zstd supported", "zstd", false, ""},
 		{"compress rejected", "compress", true, "LZW"},
 		{"x-compress rejected", "x-compress", true, "LZW"},
 		{"identity pass-through", "identity", false, ""},
 		{"empty encoding pass-through", "", false, ""},
-		{"unknown encoding rejected", "zstd", true, `unsupported Content-Encoding "zstd"`},
+		{"unknown encoding rejected", "lz4", true, `unsupported Content-Encoding "lz4"`},
 		{"multi-token encoding rejected", "gzip, br", true, `unsupported Content-Encoding "gzip, br"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reader := strings.NewReader("test data")
+			reader := bufio.NewReader(strings.NewReader("test data"))
 			rc, err := proc.createDecompressor(reader, tt.encoding)
 			if tt.wantErr {
 				if err == nil {
@@ -539,6 +636,154 @@ func TestCreateDecompressor_UnsupportedEncodings(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCreateDecompressor_BrotliZstdPooledReuse decodes two payloads per
+// encoding back to back: the second pass exercises the pool's Put/Get cycle,
+// including the Close-side Reset(emptyReader) reference release that keeps a
+// pooled reader from pinning the previous response-body chain.
+func TestCreateDecompressor_BrotliZstdPooledReuse(t *testing.T) {
+	t.Parallel()
+	config := &Config{
+		Timeout:             30 * time.Second,
+		MaxResponseBodySize: 50 * 1024 * 1024,
+	}
+	proc := newResponseProcessor(config)
+
+	payload := []byte(strings.Repeat("pooled decode round-trip ", 64))
+
+	for _, encoding := range []string{"br", "zstd"} {
+		t.Run(encoding, func(t *testing.T) {
+			for round := 0; round < 2; round++ {
+				var buf bytes.Buffer
+				switch encoding {
+				case "br":
+					w := brotli.NewWriter(&buf)
+					if _, err := w.Write(payload); err != nil {
+						t.Fatalf("round %d: write brotli: %v", round, err)
+					}
+					if err := w.Close(); err != nil {
+						t.Fatalf("round %d: close brotli writer: %v", round, err)
+					}
+				case "zstd":
+					w, err := zstd.NewWriter(&buf)
+					if err != nil {
+						t.Fatalf("round %d: new zstd writer: %v", round, err)
+					}
+					if _, err := w.Write(payload); err != nil {
+						t.Fatalf("round %d: write zstd: %v", round, err)
+					}
+					if err := w.Close(); err != nil {
+						t.Fatalf("round %d: close zstd writer: %v", round, err)
+					}
+				}
+
+				rc, err := proc.createDecompressor(bufio.NewReader(&buf), encoding)
+				if err != nil {
+					t.Fatalf("round %d: createDecompressor: %v", round, err)
+				}
+				got, err := io.ReadAll(rc)
+				if err != nil {
+					t.Fatalf("round %d: read decoded: %v", round, err)
+				}
+				if err := rc.Close(); err != nil {
+					t.Fatalf("round %d: close decompressor: %v", round, err)
+				}
+				if !bytes.Equal(got, payload) {
+					t.Fatalf("round %d: decoded payload mismatch", round)
+				}
+			}
+		})
+	}
+}
+
+// TestResponseProcessor_BrotliZstdBodiesRespectDecompressedCap pins the
+// zip-bomb defense for the br/zstd branches: a highly compressible payload
+// whose inflated size exceeds MaxDecompressedBodySize must fail the response,
+// never buffer unbounded (the same contract the gzip path pins in
+// TestResponseProcessor_DecompressionWithSizeLimit).
+func TestResponseProcessor_BrotliZstdBodiesRespectDecompressedCap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		encoding string
+	}{
+		{name: "brotli", encoding: "br"},
+		{name: "zstd", encoding: "zstd"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			config := &Config{
+				Timeout:                 30 * time.Second,
+				MaxResponseBodySize:     1 * 1024 * 1024,
+				MaxDecompressedBodySize: 1 * 1024 * 1024,
+			}
+			proc := newResponseProcessor(config)
+
+			var buf bytes.Buffer
+			payload := []byte(strings.Repeat("A", 4*1024*1024)) // inflates past the 1MB cap
+			switch tt.encoding {
+			case "br":
+				w := brotli.NewWriter(&buf)
+				if _, err := w.Write(payload); err != nil {
+					t.Fatalf("write brotli: %v", err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("close brotli writer: %v", err)
+				}
+			case "zstd":
+				w, err := zstd.NewWriter(&buf)
+				if err != nil {
+					t.Fatalf("new zstd writer: %v", err)
+				}
+				if _, err := w.Write(payload); err != nil {
+					t.Fatalf("write zstd: %v", err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatalf("close zstd writer: %v", err)
+				}
+			}
+
+			httpResponse := &http.Response{
+				StatusCode: 200,
+				Status:     "200 OK",
+				Header: http.Header{
+					"Content-Type":     []string{"text/plain"},
+					"Content-Encoding": []string{tt.encoding},
+				},
+				Body:    io.NopCloser(&buf),
+				Request: &http.Request{},
+			}
+
+			_, err := proc.Process(httpResponse)
+			if err == nil {
+				t.Fatal("expected decompressed-size-cap error, got nil")
+			}
+			if !strings.Contains(err.Error(), "decompressed response body exceeds limit") {
+				t.Errorf("error = %q, want the decompressed-cap message", err.Error())
+			}
+		})
+	}
+}
+
+// TestBrotliZstdPoolNewUsable pins the br/zstd pool New contracts (see
+// TestGzipReaderPoolNewUsable): non-nil, Reset-able objects — in particular
+// zstd's option-less NewReader must not slip a typed-nil decoder past the
+// pool's type assertion.
+func TestBrotliZstdPoolNewUsable(t *testing.T) {
+	t.Parallel()
+
+	rawBr, ok := brotliReaderPool.New().(*brotli.Reader)
+	if !ok || rawBr == nil {
+		t.Fatalf("brotliReaderPool.New must return a non-nil *brotli.Reader, got %T (%v)", rawBr, rawBr)
+	}
+
+	rawZ, ok := zstdDecoderPool.New().(*zstd.Decoder)
+	if !ok || rawZ == nil {
+		t.Fatalf("zstdDecoderPool.New must return a non-nil *zstd.Decoder, got %T (%v)", rawZ, rawZ)
 	}
 }
 
@@ -627,7 +872,7 @@ func TestCreateDecompressor_FlateNonResetter(t *testing.T) {
 	_, _ = fw.Write([]byte("flate test"))
 	_ = fw.Close()
 
-	decompressor, err := processor.createDecompressor(bytes.NewReader(buf.Bytes()), "deflate")
+	decompressor, err := processor.createDecompressor(bufio.NewReader(bytes.NewReader(buf.Bytes())), "deflate")
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -657,7 +902,7 @@ func TestCreateDecompressor_GzipDirectNewReader(t *testing.T) {
 	_, _ = gw.Write([]byte("direct gzip"))
 	_ = gw.Close()
 
-	decompressor, err := processor.createDecompressor(bytes.NewReader(buf.Bytes()), "gzip")
+	decompressor, err := processor.createDecompressor(bufio.NewReader(bytes.NewReader(buf.Bytes())), "gzip")
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -712,7 +957,7 @@ func TestCreateDecompressor_PooledResetPaths(t *testing.T) {
 		clearResponsePools() // Get() now deterministically returns the pool-New reader
 
 		decompressor, err := processor.createDecompressor(
-			bytes.NewReader(gzipWire(t, "pooled gzip payload")), "gzip")
+			bufio.NewReader(bytes.NewReader(gzipWire(t, "pooled gzip payload"))), "gzip")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -733,7 +978,7 @@ func TestCreateDecompressor_PooledResetPaths(t *testing.T) {
 		clearResponsePools()
 
 		// Reset parses the gzip header immediately; garbage fails it.
-		_, err := processor.createDecompressor(strings.NewReader("definitely not gzip"), "gzip")
+		_, err := processor.createDecompressor(bufio.NewReader(strings.NewReader("definitely not gzip")), "gzip")
 		if err == nil {
 			t.Fatal("expected Reset failure for invalid gzip data, got nil")
 		}
@@ -746,7 +991,7 @@ func TestCreateDecompressor_PooledResetPaths(t *testing.T) {
 		clearResponsePools()
 
 		decompressor, err := processor.createDecompressor(
-			bytes.NewReader(flateWire(t, "pooled flate payload")), "deflate")
+			bufio.NewReader(bytes.NewReader(flateWire(t, "pooled flate payload"))), "deflate")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -773,7 +1018,7 @@ func TestCreateDecompressor_PooledResetPaths(t *testing.T) {
 
 		wire := flateWire(t, "fallback flate payload")
 
-		decompressor, err := processor.createDecompressor(bytes.NewReader(wire), "deflate")
+		decompressor, err := processor.createDecompressor(bufio.NewReader(bytes.NewReader(wire)), "deflate")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}

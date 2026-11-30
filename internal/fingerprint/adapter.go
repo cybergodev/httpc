@@ -60,15 +60,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 
 	ehttp "github.com/bogdanfinn/fhttp"
 
 	"github.com/cybergodev/httpc/internal/connection"
 	"github.com/cybergodev/httpc/internal/types"
+	"github.com/cybergodev/httpc/internal/validation"
 )
 
 // Config wires the adapter to the owning engine client.
@@ -115,6 +118,12 @@ type Config struct {
 	// resolver the standard dial path uses — otherwise DoH-enabled configs
 	// could have the fingerprint checks disagree with the dials.
 	DNSLookup func(ctx context.Context, host string) ([]net.IPAddr, error)
+
+	// ResolveCache, when set, fronts the pre-flight's resolve-and-filter with
+	// the opt-in TTL cache (PoolManager.SSRFResolveCache()). The validating
+	// direct dialer deliberately never uses it — dial-time resolution stays
+	// fresh per connection.
+	ResolveCache *validation.ResolveCache
 }
 
 // Adapter implements http.RoundTripper over the fingerprinted backend.
@@ -127,10 +136,12 @@ type Adapter struct {
 	base    *backend
 	baseErr error
 
-	// mu guards perProxy. Backends are keyed by the proxy URL string — one
-	// transport stack per proxy so connection pools never mix hops.
+	// perProxy holds one transport stack per proxy (keyed by the proxy URL
+	// string) so connection pools never mix hops. Read-mostly with rare
+	// inserts: readers take no lock (atomic COW snapshot), inserts serialize
+	// on mu and replace the map.
 	mu        sync.Mutex
-	perProxy  map[string]*backend
+	perProxy  atomic.Pointer[map[string]*backend]
 	closeOnce sync.Once
 }
 
@@ -138,10 +149,7 @@ type Adapter struct {
 // (ResolvePresetName ok); an invalid name fails the base build and the error
 // surfaces on first use — the public config layer is the gate.
 func NewAdapter(cfg Config) *Adapter {
-	a := &Adapter{
-		cfg:      cfg,
-		perProxy: make(map[string]*backend),
-	}
+	a := &Adapter{cfg: cfg}
 	a.base, a.baseErr = a.newBackend(nil)
 	return a
 }
@@ -166,6 +174,12 @@ func (a *Adapter) newBackend(proxyURL *url.URL) (*backend, error) {
 
 // RoundTrip executes one HTTP round trip through the fingerprinted backend.
 func (a *Adapter) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil {
+		// Mirrors perProxyRoundTripper.RoundTrip in internal/connection:
+		// net/http dereferences req before its own nil validation, and the
+		// fail closure below reads req.Body — wording mirrors the stdlib.
+		return nil, errors.New("http: nil Request passed to Transport.RoundTrip")
+	}
 	// fail closes req.Body before returning: the RoundTripper contract makes
 	// the transport own the body, and net/http does not close it when a
 	// custom RoundTripper errors — a caller-supplied io.ReadCloser (an
@@ -337,10 +351,24 @@ func toForkRequest(req *http.Request) *ehttp.Request {
 // the fork's *ehttp.Response.Header holds the RESPONSE headers, so the wire
 // request headers cannot be recovered from resp alone.
 func toStdResponse(resp *ehttp.Response, req *http.Request, wire ehttp.Header) *http.Response {
-	reportReq := req
+	// Shallow report request instead of a full req.Clone: the engine's readers
+	// of httpResp.Request touch Method/URL/Header/ContentLength only (metadata
+	// attach, HEAD checks, header capture), and Header must be its own map —
+	// wireHeaders copies — so Result.Request never aliases the fork's live map.
+	// Response carries the redirect chain link: redirectFactsFor walks
+	// req.Response.Request hops to classify the fetch chain, and a multi-hop
+	// chain would silently misclassify (GET table instead of the sticky POST
+	// table) if the link were dropped.
+	var reportReq *http.Request
 	if req != nil {
-		reportReq = req.Clone(req.Context())
-		reportReq.Header = wireHeaders(wire) // nil for empty
+		reportReq = &http.Request{
+			Method:        req.Method,
+			URL:           req.URL,
+			Host:          req.Host,
+			ContentLength: req.ContentLength,
+			Header:        wireHeaders(wire), // nil for empty
+			Response:      req.Response,
+		}
 	}
 	return &http.Response{
 		Status:           resp.Status,
@@ -361,27 +389,43 @@ func toStdResponse(resp *ehttp.Response, req *http.Request, wire ehttp.Header) *
 }
 
 // backendFor returns the backend for the selected proxy, creating it on
-// first use. After Close, perProxy is nil; rather than panic on the write
-// below, rebuild lazily — a racing post-Close request is a programming error
-// upstream, but must not crash the process.
+// first use. After Close, perProxy is nil; rather than panic, rebuild
+// lazily — a racing post-Close request is a programming error upstream, but
+// must not crash the process.
 func (a *Adapter) backendFor(proxy *url.URL) (*backend, error) {
 	if proxy == nil {
 		return a.base, nil
 	}
 	key := proxy.String()
+	if m := a.perProxy.Load(); m != nil {
+		if b, ok := (*m)[key]; ok {
+			return b, nil
+		}
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.perProxy == nil {
-		a.perProxy = make(map[string]*backend)
-	}
-	if b, ok := a.perProxy[key]; ok {
-		return b, nil
+	// Re-check under the insert lock: a concurrent miss for the same proxy
+	// may have finished the build between the unlocked check and here.
+	if m := a.perProxy.Load(); m != nil {
+		if b, ok := (*m)[key]; ok {
+			return b, nil
+		}
 	}
 	b, err := a.newBackend(proxy)
 	if err != nil {
 		return nil, err
 	}
-	a.perProxy[key] = b
+	// Copy-on-write insert: readers never lock, so the map is replaced,
+	// never mutated in place.
+	var m map[string]*backend
+	if cur := a.perProxy.Load(); cur != nil {
+		m = make(map[string]*backend, len(*cur)+1)
+		maps.Copy(m, *cur)
+	} else {
+		m = make(map[string]*backend, 1)
+	}
+	m[key] = b
+	a.perProxy.Store(&m)
 	return b, nil
 }
 
@@ -411,10 +455,11 @@ func isProxyLegFailure(err error) bool {
 // contract, and lets callers force fresh connections (for example to
 // exercise session resumption rather than idle reuse).
 func (a *Adapter) CloseIdleConnections() {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, b := range a.perProxy {
-		b.CloseIdleConnections()
+	// Snapshot iteration needs no lock: COW maps are never mutated in place.
+	if m := a.perProxy.Load(); m != nil {
+		for _, b := range *m {
+			b.CloseIdleConnections()
+		}
 	}
 	if a.base != nil {
 		a.base.CloseIdleConnections()
@@ -430,10 +475,11 @@ func (a *Adapter) Close() error {
 	a.closeOnce.Do(func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		for _, b := range a.perProxy {
-			b.CloseIdleConnections()
+		if m := a.perProxy.Swap(nil); m != nil {
+			for _, b := range *m {
+				b.CloseIdleConnections()
+			}
 		}
-		a.perProxy = nil
 		if a.base != nil {
 			a.base.CloseIdleConnections()
 		}

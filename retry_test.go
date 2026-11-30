@@ -210,7 +210,12 @@ func TestRetry_Backoff(t *testing.T) {
 	for i := 1; i < len(attemptTimes) && i <= len(expectedDelays); i++ {
 		delay := attemptTimes[i].Sub(attemptTimes[i-1])
 		expectedMin := time.Duration(float64(expectedDelays[i-1]) * 0.9) // Allow 10% tolerance
-		expectedMax := time.Duration(float64(expectedDelays[i-1]) * 1.1)
+		// Upper bound absorbs scheduler overshoot, not backoff error: Go timers
+		// never fire early, but under load a 100ms sleep measured +10..17ms
+		// (one Windows coarse-timer tick plus race-instrumentation overhead),
+		// tripping the previous ±10% band in full-suite runs only. The
+		// progression itself (100→200→400) stays distinguishable within ±25%.
+		expectedMax := time.Duration(float64(expectedDelays[i-1]) * 1.25)
 
 		if delay < expectedMin || delay > expectedMax {
 			t.Errorf("Delay %d: %v (expected ~%v)", i, delay, expectedDelays[i-1])

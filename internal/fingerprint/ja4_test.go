@@ -20,7 +20,11 @@ func TestJA4_OfflineDerivation(t *testing.T) {
 		spec utls.ClientHelloSpec
 		want string
 	}{
-		{"chrome 152-155 desktop", chrome152Spec, "t13d1517h2_8daaf6152771_cb7bf5808d99"},
+		// cloneSpec is DEFENSIVE here, not required: ja4OfSpec deep-clones the
+		// spec internally since the re-GREASE pass mutates extension structs
+		// through shared pointers. The table keeps visible private copies so
+		// the pinned inputs cannot alias anything package-level.
+		{"chrome 152-155 desktop", *cloneSpec(&chrome152Spec), "t13d1517h2_8daaf6152771_cb7bf5808d99"},
 		{"firefox 148/158 (HelloFirefox_148)", func() utls.ClientHelloSpec {
 			spec, err := utls.UTLSIdToSpec(utls.HelloFirefox_148)
 			if err != nil {

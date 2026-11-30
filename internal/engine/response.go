@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"fmt"
 	"io"
@@ -14,6 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/cybergodev/httpc/internal/compression"
 	"github.com/cybergodev/httpc/internal/types"
 )
 
@@ -175,12 +180,19 @@ func putLimitReader(lr *pooledLimitReader) {
 // consumers (e.g. Download) would silently truncate the body to the limit and
 // report success, writing a corrupted file with no error.
 type streamBodyReader struct {
+	// mu serializes Read against Close. Without it, a Read could pass the
+	// closed check while a concurrent Close pools the limit reader — and a
+	// third request could then reuse that reader mid-Read, handing this
+	// caller another response's bytes. The uncontended lock cost per Read is
+	// negligible next to the network I/O it wraps.
+	mu     sync.Mutex
 	reader *pooledLimitReader
 	source io.ReadCloser
 	// limit is the configured maximum body size in bytes; <= 0 means unlimited.
 	limit int64
 	// read counts bytes returned so far. Guarded by the caller's serial Read
-	// contract (io.Reader is not safe for concurrent use).
+	// contract (io.Reader is not safe for concurrent use); mu additionally
+	// covers the Close-vs-Read interleaving, not concurrent Reads.
 	read int64
 	// closed guards against double Close: the caller may close the body and
 	// ReleaseResponse will close it again via rawBodyReader — possibly from a
@@ -190,9 +202,13 @@ type streamBodyReader struct {
 }
 
 func (s *streamBodyReader) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	// Use-after-Close guard: Close returns the pooled limit reader to the pool
 	// (where its underlying reader is nil'd), so a Read racing through would
 	// nil-deref. Report an error like net/http's read-on-closed-body instead.
+	// The check and the read below are atomic under mu: a concurrent Close
+	// cannot pool the reader between them.
 	if s.closed.Load() {
 		return 0, fmt.Errorf("read on closed stream body")
 	}
@@ -217,6 +233,8 @@ func (s *streamBodyReader) Read(p []byte) (int, error) {
 }
 
 func (s *streamBodyReader) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
@@ -246,7 +264,9 @@ func putBuffer(buf *bytes.Buffer) {
 }
 
 // getResponse retrieves a Response object from the pool.
-// SECURITY: Resets all fields to zero values to prevent data leakage from previous requests.
+// SECURITY: Resets all fields to zero values to prevent data leakage from
+// previous requests — this is also the only place the released flag is
+// cleared, while the object is owned by a single goroutine (see ReleaseResponse).
 func getResponse() *Response {
 	resp, ok := responsePool.Get().(*Response)
 	if !ok || resp == nil {
@@ -267,27 +287,33 @@ func newResponseProcessor(config *Config) *responseProcessor {
 	}
 }
 
+// effectiveContentEncoding returns the response's Content-Encoding token with
+// "identity" normalized to absent (RFC 9110 §8.4.1) and whitespace trimmed —
+// an empty result means "no compression to undo". Normalizing identity here
+// keeps readBody, the size limits and the StrictContentLength check treating
+// an explicit identity exactly like a missing header. The single rule shared
+// by the buffered pipeline (Process) and the streaming guard
+// (executeRequest): the two previously hand-synced copies could split
+// behavior on the same server response.
+func effectiveContentEncoding(h http.Header) string {
+	// Direct map lookup with the pre-canonicalized key avoids the
+	// textproto.CanonicalMIMEHeaderKey overhead of Header.Get.
+	vals := h[hdrContentEncoding]
+	if len(vals) == 0 {
+		return ""
+	}
+	if v := strings.TrimSpace(vals[0]); v != "" && !strings.EqualFold(v, "identity") {
+		return v
+	}
+	return ""
+}
+
 func (p *responseProcessor) Process(httpResp *http.Response) (*Response, error) {
 	if httpResp == nil {
 		return nil, fmt.Errorf("HTTP response is nil")
 	}
 
-	// Direct map lookup with pre-canonicalized key avoids the
-	// textproto.CanonicalMIMEHeaderKey overhead of Header.Get on every
-	// response. The encoding string is passed to readBody so it doesn't
-	// need to repeat this lookup.
-	encoding := ""
-	if vals := httpResp.Header[hdrContentEncoding]; len(vals) > 0 {
-		// RFC 9110 §8.4.1: "identity" is the absence of compression. Normalize
-		// it here so readBody, the size limits and the StrictContentLength
-		// check treat an explicit identity exactly like a missing header —
-		// otherwise an identity response would be capped by the much larger
-		// MaxDecompressedBodySize and skip strict length validation. The
-		// streaming path (executeRequest) applies the same rule.
-		if v := strings.TrimSpace(vals[0]); v != "" && !strings.EqualFold(v, "identity") {
-			encoding = v
-		}
-	}
+	encoding := effectiveContentEncoding(httpResp.Header)
 	wasCompressed := encoding != ""
 
 	body, err := p.readBody(httpResp, encoding)
@@ -522,8 +548,11 @@ func (p *responseProcessor) readBody(httpResp *http.Response, encoding string) (
 }
 
 // createDecompressor creates an appropriate decompressor based on the encoding type.
-// Uses pooled readers for gzip and deflate to reduce allocations.
-func (p *responseProcessor) createDecompressor(reader io.Reader, encoding string) (io.ReadCloser, error) {
+// Uses pooled readers for gzip, deflate, brotli and zstd to reduce allocations.
+// br (the bufio.Reader parameter) is what readBody wrapped the limit-read body
+// in — the deflate branch sniffs its zlib header via Peek, which only stays
+// non-consuming on a buffered reader.
+func (p *responseProcessor) createDecompressor(br *bufio.Reader, encoding string) (io.ReadCloser, error) {
 	// EqualFold instead of ToLower: Content-Encoding tokens are ASCII, and
 	// the case-insensitive comparison avoids a per-response string allocation.
 	// TrimSpace tolerates servers that pad the header value (" gzip") without
@@ -533,7 +562,7 @@ func (p *responseProcessor) createDecompressor(reader io.Reader, encoding string
 	case strings.EqualFold(encoding, "gzip"):
 		// Try to get a pooled gzip reader
 		if pooled, ok := gzipReaderPool.Get().(*gzip.Reader); ok && pooled != nil {
-			if err := pooled.Reset(reader); err != nil {
+			if err := pooled.Reset(br); err != nil {
 				// SECURITY: Reset failed - discard the reader instead of returning to pool.
 				// A reader in error state may cause issues for subsequent users.
 				// The discarded reader will be garbage collected.
@@ -550,20 +579,31 @@ func (p *responseProcessor) createDecompressor(reader io.Reader, encoding string
 			wrapper.Reader = pooled
 			return wrapper, nil
 		}
-		return gzip.NewReader(reader)
+		return gzip.NewReader(br)
 	case strings.EqualFold(encoding, "deflate"):
+		// Sniff the zlib header without consuming: the RFC 9110 canonical
+		// "deflate" form is zlib-wrapped — decoding it as raw flate failed
+		// with "flate: corrupt input". Raw flate keeps the pooled path below.
+		// A zlib-shaped header the stdlib cannot open (FDICT / window > 32K)
+		// fails the response instead of decoding from mid-payload.
+		switch compression.ClassifyZlib(br) {
+		case compression.SniffZlib:
+			return zlib.NewReader(br)
+		case compression.SniffZlibUnsupported:
+			return nil, compression.ErrZlibUnsupported
+		}
 		// Try to get a pooled flate reader
 		if pooled, ok := flateReaderPool.Get().(io.ReadCloser); ok && pooled != nil {
 			// Check if it also implements flate.Resetter
 			if resetter, ok := pooled.(flate.Resetter); ok {
-				if err := resetter.Reset(reader, nil); err != nil {
+				if err := resetter.Reset(br, nil); err != nil {
 					// SECURITY: Reset failed - close and discard the reader instead of returning to pool.
 					// A reader in error state may cause issues for subsequent users.
 					// (Deliberate fallback rather than an error, unlike the
 					// gzip branch: pinned by TestCreateDecompressor_PooledResetPaths
 					// with an injected failing Resetter.)
 					_ = pooled.Close()
-					return flate.NewReader(reader), nil
+					return flate.NewReader(br), nil
 				}
 				wrapper, _ := flateReaderWrapperPool.Get().(*pooledFlateReader)
 				if wrapper == nil {
@@ -575,19 +615,36 @@ func (p *responseProcessor) createDecompressor(reader io.Reader, encoding string
 			// Doesn't implement Resetter, close and discard
 			_ = pooled.Close()
 		}
-		return flate.NewReader(reader), nil
+		return flate.NewReader(br), nil
 	case strings.EqualFold(encoding, "br"):
-		return nil, fmt.Errorf("brotli compression not supported")
+		// SECURITY: the decoded stream stays capped by the decompressed-size
+		// limit reader in readBody (MaxDecompressedBodySize), so a crafted
+		// stream cannot inflate unbounded.
+		pooled := brotliReaderPool.Get().(*brotli.Reader)
+		if err := pooled.Reset(br); err != nil {
+			// SECURITY: Reset failed - discard the reader instead of returning
+			// it to the pool; a reader in error state may corrupt the next
+			// response (matching the gzip branch).
+			return nil, fmt.Errorf("brotli reset: %w", err)
+		}
+		return &pooledBrotliReader{Reader: pooled}, nil
+	case strings.EqualFold(encoding, "zstd"):
+		// SECURITY: same decompressed-size cap as the br branch above.
+		pooled := zstdDecoderPool.Get().(*zstd.Decoder)
+		if err := pooled.Reset(br); err != nil {
+			return nil, fmt.Errorf("zstd reset: %w", err)
+		}
+		return &pooledZstdDecoder{dec: pooled}, nil
 	case strings.EqualFold(encoding, "compress"), strings.EqualFold(encoding, "x-compress"):
 		return nil, fmt.Errorf("LZW compression not supported")
 	case strings.EqualFold(encoding, "identity"), encoding == "":
-		return io.NopCloser(reader), nil
+		return io.NopCloser(br), nil
 	default:
-		// SECURITY: an unrecognized Content-Encoding (e.g. "zstd", "br", or a
-		// multi-token list like "gzip, br") must not silently pass raw
+		// SECURITY: an unrecognized Content-Encoding (e.g. a multi-token list
+		// like "gzip, br" or an unknown token) must not silently pass raw
 		// compressed bytes off as the response body. Fail loudly so the caller
 		// knows the payload is not the decoded representation.
-		return nil, fmt.Errorf("unsupported Content-Encoding %q: only gzip, deflate and identity are supported", encoding)
+		return nil, fmt.Errorf("unsupported Content-Encoding %q: only gzip, deflate, br, zstd and identity are supported", encoding)
 	}
 }
 
@@ -665,11 +722,90 @@ func (r *pooledFlateReader) Close() error {
 	return closeErr
 }
 
+// brotliReaderPool pools brotli.Reader objects for the br branch, mirroring
+// the gzip/flate pools above. New builds the reader without a source
+// (brotli.NewReader(nil)); acquire re-targets it with Reset.
+var brotliReaderPool = sync.Pool{
+	New: func() any {
+		return brotli.NewReader(nil)
+	},
+}
+
+// zstdDecoderPool pools zstd.Decoder objects for the zstd branch.
+// zstd.NewReader without options cannot fail (the discarded error is only
+// reachable via options like WithDecoderRaw): a typed-nil decoder would pass
+// the pool's type assertion and nil-deref at Reset, not fall through to a
+// fresh decoder.
+var zstdDecoderPool = sync.Pool{
+	New: func() any {
+		dec, _ := zstd.NewReader(nil)
+		return dec
+	},
+}
+
+// pooledBrotliReader wraps a pooled brotli.Reader and returns it to the pool on Close.
+type pooledBrotliReader struct {
+	*brotli.Reader
+}
+
+func (r *pooledBrotliReader) Close() error {
+	if r.Reader == nil {
+		return nil
+	}
+	// Reset cannot fail on the shared empty reader (it only swaps the input);
+	// re-pointing it drops the request-scoped bufio reference before pooling
+	// (same contract as pooledGzipReader.Close).
+	_ = r.Reset(emptyReader) // best-effort reference release
+	brotliReaderPool.Put(r.Reader)
+	r.Reader = nil
+	return nil
+}
+
+// pooledZstdDecoder wraps a pooled zstd.Decoder and returns it to the pool on Close.
+// The decoder's own Close is never called: it would release the decoder's
+// internal state and strand the pooled object.
+type pooledZstdDecoder struct {
+	dec *zstd.Decoder
+}
+
+func (r *pooledZstdDecoder) Read(p []byte) (int, error) {
+	if r.dec == nil {
+		return 0, io.EOF
+	}
+	return r.dec.Read(p)
+}
+
+func (r *pooledZstdDecoder) Close() error {
+	if r.dec == nil {
+		return nil
+	}
+	// Reset(emptyReader) releases the response-body reference; emptyReader
+	// returns EOF from every Read without mutating shared state, so Reset
+	// cannot fail on it for the swap reason. A failed Reset leaves the
+	// decoder unusable — drop it for GC instead of re-pooling.
+	if err := r.dec.Reset(emptyReader); err != nil {
+		r.dec = nil
+		return fmt.Errorf("zstd reset: %w", err)
+	}
+	zstdDecoderPool.Put(r.dec)
+	r.dec = nil
+	return nil
+}
+
 // ReleaseResponse returns a Response to the pool for reuse.
 // Call this when the Response data has been consumed and copied elsewhere.
-// After calling this, the Response must not be used.
+// After calling this, the Response must not be used. A second release of the
+// same object is a no-op: putting one pointer into the pool twice would hand
+// the identical object to two concurrent requests.
+//
+// The guard is windowless because released stays set from the winning CAS
+// all the way through the Put: zeroing the fields here would clear the flag
+// first and re-open the race (a second release slipping between the zeroing
+// and the re-arm would Put the same pointer twice). Field clearing therefore
+// happens on the take side — getResponse zeroes the object after popping it
+// off the pool, while it is owned by a single goroutine.
 func ReleaseResponse(r *Response) {
-	if r == nil {
+	if r == nil || !r.released.CompareAndSwap(false, true) {
 		return
 	}
 	// Read the stream fields under the same lock SetRawBodyReader writes
@@ -686,7 +822,9 @@ func ReleaseResponse(r *Response) {
 	if cancelFunc != nil {
 		cancelFunc()
 	}
-	*r = Response{}
+	// Do NOT zero the fields here (and do not Store(false)): the stale data
+	// rides the pool until getResponse clears it on take, so the released
+	// flag protects the object for its entire pooled lifetime.
 	responsePool.Put(r)
 }
 
@@ -718,6 +856,12 @@ type Response struct {
 	requestHeaders http.Header // Actual headers sent with the request
 	requestURL     string      // The actual URL that was requested (with query params)
 	requestMethod  string      // The HTTP method used
+	// released guards ReleaseResponse against a double Put: one object in two
+	// pool slots would hand the identical pointer to two concurrent requests.
+	// It stays set from the winning CAS through the pool handoff — ReleaseResponse
+	// never clears it (zeroing here would re-open the double-Put race) — and
+	// getResponse's *r = Response{} disarms it for the next user.
+	released atomic.Bool
 }
 
 // Compile-time interface check

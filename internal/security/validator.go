@@ -59,6 +59,13 @@ func newValidator() *Validator {
 }
 
 // NewValidatorWithConfig creates a new Validator with the given security configuration.
+//
+// The boolean fields use the struct's zero values as-is: a hand-built
+// Config{} runs with ValidateURL/ValidateHeaders OFF and AllowPrivateIPs
+// false — NOT the safe defaults newValidator() (nil config) selects. Start
+// from a fully-populated config (the facade seeds this from the public
+// DefaultConfig, which sets the validating booleans true) rather than a bare
+// struct literal.
 func NewValidatorWithConfig(config *Config) *Validator {
 	if config == nil {
 		return newValidator()
@@ -70,14 +77,15 @@ func NewValidatorWithConfig(config *Config) *Validator {
 		// caller free to mutate the shared *net.IPNet values concurrently
 		// with validation (CIDR.Contains reads IP and Mask), racing every
 		// in-flight request. Copy the pointed-to values so the validator
-		// owns its snapshot.
-		cfg.ExemptNets = make([]*net.IPNet, len(config.ExemptNets))
-		for i, n := range config.ExemptNets {
+		// owns its snapshot. nil entries are dropped, NOT positionally
+		// preserved — a nil slot would panic inside net.IPNet.Contains.
+		cfg.ExemptNets = make([]*net.IPNet, 0, len(config.ExemptNets))
+		for _, n := range config.ExemptNets {
 			if n == nil {
 				continue
 			}
 			cn := *n
-			cfg.ExemptNets[i] = &cn
+			cfg.ExemptNets = append(cfg.ExemptNets, &cn)
 		}
 	}
 
