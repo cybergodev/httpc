@@ -56,9 +56,15 @@ func NewSPKIHashPinner(hashes ...string) (CertificatePinner, error) {
 }
 
 // NewPublicKeyPinner creates a certificate pinner from one or more DER-encoded
-// PKIX public keys (as returned by x509.MarshalPKIXPublicKey). The pinner hashes
-// each key with SHA-256 internally; this is a convenience over NewSPKIHashPinner
-// when you already hold the raw public key bytes.
+// PKIX public keys. The pinner hashes each key with SHA-256 internally; this
+// is a convenience over NewSPKIHashPinner when you already hold the raw
+// public key bytes.
+//
+// PIN BASIS CAVEAT: verification hashes the certificate's raw
+// SubjectPublicKeyInfo bytes. Re-serializing a parsed key with
+// x509.MarshalPKIXPublicKey can produce different DER than the wire form and
+// falsely reject every handshake — prefer pins taken from the certificate's
+// RawSubjectPublicKeyInfo field directly.
 //
 // Returns an error if no valid public key is provided.
 func NewPublicKeyPinner(publicKeys ...[]byte) (CertificatePinner, error) {

@@ -309,6 +309,9 @@ func copyConfig(src Config) Config {
 		copy(dst.Security.SSRFExemptCIDRs, src.Security.SSRFExemptCIDRs)
 	}
 
+	// Defensive only: validatedCopy parses exempt CIDRs strictly AFTER this
+	// copy, so src.parsedCIDRs is empty on every production path (tests
+	// construct pre-parsed configs directly).
 	if len(src.parsedCIDRs) > 0 {
 		dst.parsedCIDRs = make([]*net.IPNet, len(src.parsedCIDRs))
 		copy(dst.parsedCIDRs, src.parsedCIDRs)
@@ -818,7 +821,9 @@ func withDefault(ctx context.Context, method, url string, options []RequestOptio
 
 // extractProxyOption returns the WithProxy option carried on options, or nil.
 // WithProxy is a routing option (see proxyOption): it is stripped before the
-// request executes and never reaches the engine.
+// request executes and never reaches the engine. Routing options are
+// FIRST-wins — unlike ordinary options' last-wins overwrite — so a composed
+// base option list cannot be overridden by a later WithProxy.
 func extractProxyOption(options []RequestOption) *proxyOption {
 	for _, opt := range options {
 		if po, ok := opt.(*proxyOption); ok {
@@ -830,7 +835,7 @@ func extractProxyOption(options []RequestOption) *proxyOption {
 
 // extractFingerprintOption returns the WithTLSFingerprint option carried on
 // options, or nil. Like WithProxy it is a routing option, stripped before the
-// request executes.
+// request executes, and FIRST-wins among its kind.
 func extractFingerprintOption(options []RequestOption) *fingerprintOption {
 	for _, opt := range options {
 		if fo, ok := opt.(*fingerprintOption); ok {
@@ -842,7 +847,7 @@ func extractFingerprintOption(options []RequestOption) *fingerprintOption {
 
 // extractSystemProxyOption reports whether a WithSystemProxy routing option is
 // carried on options. Like WithProxy and WithTLSFingerprint it is stripped
-// before the request executes.
+// before the request executes and is FIRST-wins among routing options.
 func extractSystemProxyOption(options []RequestOption) bool {
 	for _, opt := range options {
 		if _, ok := opt.(*systemProxyOption); ok {

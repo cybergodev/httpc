@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -16,9 +15,8 @@ import (
 // *bytes.Buffer — NOT strings.Builder: strings.Builder.Reset discards the
 // backing array (buf = nil), so a pooled strings.Builder retains nothing but
 // its ~32-byte header and every reuse regrows from zero; bytes.Buffer.Reset
-// keeps the backing slice, so reused buffers skip the regrow. The result is
-// COPIED out (string(b.Bytes())) before the Put — bytes.Buffer's String
-// aliases the live buffer, which the next pool user overwrites.
+// keeps the backing slice, so reused buffers skip the regrow. String()
+// itself returns an independent copy — only Bytes() aliases the live buffer.
 var resultBuilderPool = sync.Pool{
 	New: func() any {
 		return &bytes.Buffer{}
@@ -365,9 +363,7 @@ func (r *Result) String() string {
 
 	b.WriteByte('}')
 
-	// Clone before pooling: bytes.Buffer.String aliases the live buffer,
-	// which the next pool user overwrites.
-	result := strings.Clone(b.String())
+	result := b.String() // String() copies; nothing aliases the pooled buffer
 	// Guard against retaining an oversized backing array in the pool — matches
 	// the cap guards on formBuilderPool and the engine text-buffer pool.
 	if b.Cap() <= maxResultBuilderCap {

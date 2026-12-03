@@ -760,7 +760,10 @@ func (pm *PoolManager) isProxyAddr(address string) bool {
 // internal/validation; only the sequence shape is local. Do not re-inline
 // the filter rule here.
 func validateProxiedTarget(ctx context.Context, u *url.URL, exemptNets []*net.IPNet, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error), cache *validation.ResolveCache) error {
-	host := u.Hostname()
+	// Punycode-convert like net/http does at dial time (idnaASCIIFromURL):
+	// the system and DoH resolvers both reject non-ASCII labels, so a raw
+	// IDN host would fail HERE for a URL the transport would have served.
+	host := validation.ASCIIFromIDN(u.Hostname())
 	if host == "" {
 		return fmt.Errorf("SSRF protection: empty request host")
 	}

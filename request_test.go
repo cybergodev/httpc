@@ -1005,6 +1005,25 @@ func TestWithFile_MultipleFilesMerge(t *testing.T) {
 	}
 }
 
+// TestWithFile_TypedNilFormDataReplaced pins the typed-nil guard: a body set
+// to (*FormData)(nil) (reachable via a custom RequestOptionFunc) must be
+// REPLACED like any other non-form body, not dereferenced into a panic —
+// the same guard every sibling body path carries.
+func TestWithFile_TypedNilFormDataReplaced(t *testing.T) {
+	var r engine.Request
+	r.SetBody((*FormData)(nil))
+	if err := WithFile("file", "a.txt", []byte("content")).apply(&r); err != nil {
+		t.Fatalf("WithFile after typed-nil body: %v", err)
+	}
+	fd, ok := r.Body().(*FormData)
+	if !ok || fd == nil {
+		t.Fatalf("Body() = %T(%v), want non-nil *FormData", r.Body(), r.Body())
+	}
+	if fd.Files["file"] == nil || string(fd.Files["file"].Content) != "content" {
+		t.Errorf("WithFile must populate the replacement FormData, got %+v", fd.Files)
+	}
+}
+
 // TestWithHeader_ErrorsWrapSentinel verifies invalid-header errors from both
 // WithHeader and WithHeaderMap satisfy errors.Is(err, ErrInvalidHeader), as
 // documented.

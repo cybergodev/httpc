@@ -29,7 +29,10 @@ func (a *Adapter) preflightSSRF(req *http.Request) error {
 		return nil
 	}
 
-	host := req.URL.Hostname()
+	// Punycode-convert like net/http at dial time (see validateProxiedTarget):
+	// resolvers reject non-ASCII labels, so a raw IDN host would fail the
+	// pre-flight for a URL the transport itself would have served.
+	host := validation.ASCIIFromIDN(req.URL.Hostname())
 	if host == "" {
 		return fmt.Errorf("fingerprint: SSRF pre-flight: empty request host")
 	}

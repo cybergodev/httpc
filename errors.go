@@ -118,8 +118,10 @@ var (
 	// Check response.RawBody before calling Unmarshal() or other parsing methods.
 	ErrResponseBodyEmpty = errors.New("response body is empty")
 
-	// ErrResponseBodyTooLarge is returned when response body exceeds size limit.
-	// Increase MaxResponseBodySize in Config or reduce response size.
+	// ErrResponseBodyTooLarge is returned by Result.Unmarshal when the body
+	// exceeds the fixed 50MB JSON limit (maxJSONSize) — not governed by
+	// Config.MaxResponseBodySize. Stream such bodies via Download or read
+	// RawBody directly.
 	ErrResponseBodyTooLarge = errors.New("response body too large")
 
 	// ErrStreamBodyRequiresDownload is returned when WithStreamBody is used

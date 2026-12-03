@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
-	"strings"
 	"syscall"
 
 	"github.com/cybergodev/httpc/internal/connection"
@@ -160,9 +159,7 @@ func (e *ClientError) Error() string {
 		b.WriteByte(')')
 	}
 
-	// Clone before pooling: bytes.Buffer.String aliases the live buffer,
-	// which the next pool user overwrites.
-	result := strings.Clone(b.String())
+	result := b.String() // String() copies; nothing aliases the pooled buffer
 	putTextBuffer(b, maxErrorBufferCap)
 	return result
 }

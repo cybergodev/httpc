@@ -722,6 +722,52 @@ func TestClient_OnResponseErrorReleasesResponse(t *testing.T) {
 	}
 }
 
+// TestInvokeOnResponse_InnerClientErrorNotMisattributed pins the direct
+// callback-error construction: an OnResponse callback whose error wraps an
+// inner *ClientError (a callback making its own httpc call) must surface the
+// callback context — the copy branch of classifyErrorWithSanitizedURL used
+// to unwrap to the inner error, drop the wrapper text, and let the inner
+// Type/StatusCode read as this request's outcome.
+func TestInvokeOnResponse_InnerClientErrorNotMisattributed(t *testing.T) {
+	inner := &ClientError{
+		Type:       ErrorTypeHTTP,
+		Message:    "server returned error status",
+		StatusCode: 503,
+		URL:        "https://inner.example/x",
+		Method:     "POST",
+	}
+	reqCopy := &Request{}
+	reqCopy.SetMethod("GET")
+	reqCopy.SetOnResponse(func(*Response) error {
+		return fmt.Errorf("refresh failed: %w", inner)
+	})
+	once := func() string { return "https://outer.example/" }
+
+	err := invokeOnResponse(reqCopy, nil, once)
+	if err == nil {
+		t.Fatal("callback error must surface")
+	}
+	if msg := err.Error(); !strings.Contains(msg, "onResponse callback failed") {
+		t.Errorf("callback context dropped from %q", msg)
+	}
+	ce, ok := err.(*ClientError)
+	if !ok {
+		t.Fatalf("want *ClientError, got %T", err)
+	}
+	if ce.Type != ErrorTypeUnknown {
+		t.Errorf("Type = %v, want ErrorTypeUnknown (inner classification must not leak)", ce.Type)
+	}
+	if ce.StatusCode != 0 {
+		t.Errorf("StatusCode = %d, want 0 (inner status must not leak)", ce.StatusCode)
+	}
+	if ce.URL != "https://outer.example/" || ce.Method != "GET" {
+		t.Errorf("URL/Method = %q/%q, want the outer request's", ce.URL, ce.Method)
+	}
+	if !errors.Is(err, inner) {
+		t.Error("inner error must stay reachable via errors.Is through the cause chain")
+	}
+}
+
 func TestClient_SetRawBodyReader(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)

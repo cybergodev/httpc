@@ -108,10 +108,10 @@ var zeroStringSlice = []string{}
 // textBufferPool is the single *bytes.Buffer pool for wire-format and text
 // building (query strings, cookie headers, escaped multipart names, error
 // text). It replaces three identical per-file pools whose get/put discipline
-// previously lived as three hand-synced copies. Callers must extract the
-// result with strings.Clone before the Put — bytes.Buffer's String aliases
-// the live buffer, which the next pool user overwrites — and pass their own
-// cap guard so one call site's oversized buffer cannot bloat the shared pool.
+// previously lived as three hand-synced copies. Callers extract the result
+// with String() — which returns an independent copy (only Bytes() aliases
+// the live buffer) — and pass their own cap guard so one call site's
+// oversized buffer cannot bloat the shared pool.
 var textBufferPool = sync.Pool{
 	New: func() any {
 		return &bytes.Buffer{}
@@ -305,7 +305,7 @@ func appendQueryParams(existingQuery string, params map[string]any) string {
 			sb.WriteByte('=')
 			writeQueryParamValue(sb, value, numBuf[:0])
 		}
-		result := strings.Clone(sb.String()) // copy: the buffer is pooled and reused
+		result := sb.String() // String() copies; nothing aliases the pooled buffer
 		putTextBuffer(sb, maxTextBufferCap)
 		return result
 	}
@@ -337,7 +337,7 @@ func appendQueryParams(existingQuery string, params map[string]any) string {
 	}
 	putQueryKeys(kp)
 
-	result := strings.Clone(sb.String()) // copy: the buffer is pooled and reused
+	result := sb.String() // String() copies; nothing aliases the pooled buffer
 	putTextBuffer(sb, maxTextBufferCap)
 	return result
 }

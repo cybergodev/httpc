@@ -169,7 +169,7 @@ func redactSensitiveParams(rawQuery string) string {
 		}
 	}
 
-	result := strings.Clone(b.String()) // copy: the buffer is pooled and reused
+	result := b.String() // String() copies; nothing aliases the pooled buffer
 	putSanitizeBuilder(b)
 	return result
 }
@@ -270,7 +270,7 @@ func SanitizeURL(urlStr string) string {
 		b.WriteByte('?')
 		b.WriteString(parsedURL.RawQuery)
 	}
-	result := strings.Clone(b.String()) // copy: the buffer is pooled and reused
+	result := b.String() // String() copies; nothing aliases the pooled buffer
 	putSanitizeBuilder(b)
 	return result
 }
@@ -314,6 +314,17 @@ func redactUnparseableURL(s string) string {
 		regionEnd = cut
 	}
 	relAt := strings.IndexByte(region[:regionEnd], '@')
+	if relAt < 0 && regionEnd < len(region) && region[regionEnd] == '?' {
+		// The cut was a '?', likely inside a password (illegal in well-formed
+		// userinfo but routine in real ones). Re-scan up to the first '/':
+		// userinfo cannot contain '/', so a later '@' still reads as userinfo.
+		if slash := strings.IndexByte(region, '/'); slash >= 0 {
+			regionEnd = slash
+		} else {
+			regionEnd = len(region)
+		}
+		relAt = strings.IndexByte(region[:regionEnd], '@')
+	}
 	if relAt < 0 {
 		// No userinfo-shaped credential, but a query string may still carry
 		// sensitive parameters. SEC-001 M-1: url.Parse errors quote the raw
@@ -372,9 +383,8 @@ func RedactURLInMessage(msg, rawURL string) (string, bool) {
 // sanitizeBuilderPool reduces buffer allocations in SanitizeURL and
 // redactSensitiveParams. It pools *bytes.Buffer — NOT strings.Builder (whose
 // Reset discards the backing array, retaining only the ~32-byte header);
-// bytes.Buffer.Reset keeps the backing slice. The result is COPIED out
-// (strings.Clone) before the Put — bytes.Buffer's String aliases the live
-// buffer, which the next pool user overwrites.
+// bytes.Buffer.Reset keeps the backing slice. String() itself returns an
+// independent copy — only Bytes() aliases the live buffer.
 var sanitizeBuilderPool = sync.Pool{
 	New: func() any {
 		return &bytes.Buffer{}

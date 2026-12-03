@@ -356,16 +356,9 @@ func chromeIOSBaseHeaders(p *browserProfile, os osKey) []headerField {
 	return out
 }
 
-// chromeInsertGet adds the navigation (GET) header values.
-var chromeInsertGet = []headerField{
-	{Name: "Accept", Value: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"},
-	{Name: "Priority", Value: "u=0, i"},
-	{Name: "Sec-Fetch-Dest", Value: "document"},
-	{Name: "Sec-Fetch-Mode", Value: "navigate"},
-	{Name: "Sec-Fetch-Site", Value: "none"},
-	{Name: "Sec-Fetch-User", Value: "?1"},
-	{Name: "Upgrade-Insecure-Requests", Value: "1"},
-}
+// chromeInsertGet adds the navigation (GET) header values; the shared
+// navigation rows come from navigationInsertGet, only Accept is Chrome's.
+var chromeInsertGet = navigationInsertGet("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")
 
 // chromeInsertPost adds the XHR/fetch (POST) header values; content-type and
 // content-length stay empty placeholders filled by the actual request.

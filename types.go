@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http/cookiejar"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -1126,9 +1125,7 @@ func (c *Config) String() string {
 	b.WriteString(ua)
 
 	b.WriteString("}}")
-	// Clone before pooling: bytes.Buffer.String aliases the live buffer,
-	// which the next pool user overwrites.
-	result := strings.Clone(b.String())
+	result := b.String() // String() copies; nothing aliases the pooled buffer
 	// Guard against retaining an oversized backing array in the pool — matches
 	// the cap guards on resultBuilderPool, formBuilderPool, and the engine text-buffer pool.
 	if b.Cap() <= maxConfigBuilderCap {
@@ -1144,9 +1141,8 @@ const maxConfigBuilderCap = 1024
 // configBuilderPool reduces buffer allocations in Config.String(). It pools
 // *bytes.Buffer — NOT strings.Builder (whose Reset discards the backing
 // array, retaining only the ~32-byte header); bytes.Buffer.Reset keeps the
-// backing slice, so reused buffers skip the regrow. The result is COPIED
-// out (string(b.Bytes())) before the Put — bytes.Buffer's String aliases
-// the live buffer, which the next pool user overwrites.
+// backing slice, so reused buffers skip the regrow. String() itself returns
+// an independent copy — only Bytes() aliases the live buffer.
 var configBuilderPool = sync.Pool{
 	New: func() any {
 		return &bytes.Buffer{}

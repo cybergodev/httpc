@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -85,11 +86,30 @@ func TestPrepareFilePath_WindowsReserved(t *testing.T) {
 		`con.txt`,
 		filepath.Join(t.TempDir(), "COM1"),
 		filepath.Join(t.TempDir(), "report.pdf") + ":ads",
+		// Trailing dot/space: Win32 strips both at creation, so these alias
+		// the lock key of the plain name — two spellings of one physical file
+		// must not reach the download lock.
+		filepath.Join(t.TempDir(), "data.bin."),
+		filepath.Join(t.TempDir(), "data.bin. "),
+		filepath.Join(t.TempDir(), "trailing space "),
+		// Trailing separator spellings: the RAW final component is empty, so
+		// the first-pass checks are blind; Clean (and Abs) normalize these
+		// back onto the device/dotted name, and the clean-form re-run rejects.
+		filepath.Join(t.TempDir(), "CON") + "/",
+		filepath.Join(t.TempDir(), "con. ") + "/",
+		filepath.Join(t.TempDir(), "data.bin.") + "/",
 	}
 	for _, p := range cases {
 		_, err := prepareFilePath(p)
 		if err == nil {
 			t.Errorf("prepareFilePath(%q) = nil error, want rejection", p)
+		}
+	}
+
+	// "." and ".." are Clean-resolved path elements, not filename spellings.
+	for _, p := range []string{filepath.Join(t.TempDir(), "."), filepath.Join(t.TempDir(), "..", "x")} {
+		if _, err := prepareFilePath(p); err != nil && strings.Contains(err.Error(), "trailing dot") {
+			t.Errorf("prepareFilePath(%q) hit the dot/space rule; Clean should resolve it first", p)
 		}
 	}
 }

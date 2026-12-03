@@ -126,16 +126,9 @@ func firefoxBaseHeaders(p *browserProfile, os osKey) []headerField {
 	}
 }
 
-// firefoxInsertGet adds the navigation (GET) header values.
-var firefoxInsertGet = []headerField{
-	{Name: "Accept", Value: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
-	{Name: "Priority", Value: "u=0, i"},
-	{Name: "Sec-Fetch-Dest", Value: "document"},
-	{Name: "Sec-Fetch-Mode", Value: "navigate"},
-	{Name: "Sec-Fetch-Site", Value: "none"},
-	{Name: "Sec-Fetch-User", Value: "?1"},
-	{Name: "Upgrade-Insecure-Requests", Value: "1"},
-}
+// firefoxInsertGet adds the navigation (GET) header values; the shared
+// navigation rows come from navigationInsertGet, only Accept is Firefox's.
+var firefoxInsertGet = navigationInsertGet("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
 // firefox148InsertPost adds the XHR/fetch (POST) header values for the
 // retired 148 pin, frozen as captured. content-type and content-length stay

@@ -174,7 +174,8 @@ func (p *browserProfile) inserts(method string) []headerField {
 // name collisions (case-insensitively, so a base placeholder and an insert
 // entry naming the same field collapse into one).
 func (p *browserProfile) mergedHeaders(os osKey, method string) []headerField {
-	merged := make([]headerField, 0, len(p.baseHeaders(p, os))+len(p.inserts(method)))
+	base := p.baseHeaders(p, os)
+	merged := make([]headerField, 0, len(base)+len(p.inserts(method)))
 	index := make(map[string]int, cap(merged))
 
 	put := func(f headerField) {
@@ -187,7 +188,7 @@ func (p *browserProfile) mergedHeaders(os osKey, method string) []headerField {
 		merged = append(merged, f)
 	}
 
-	for _, f := range p.baseHeaders(p, os) {
+	for _, f := range base {
 		put(f)
 	}
 	for _, f := range p.inserts(method) {
@@ -267,6 +268,23 @@ func fetchStyleInsertPost(priority string) []headerField {
 		{Name: "Sec-Fetch-Dest", Value: "empty"},
 		{Name: "Sec-Fetch-Mode", Value: "cors"},
 		{Name: "Sec-Fetch-Site", Value: "same-origin"},
+	}
+}
+
+// navigationInsertGet builds the navigation (GET) header block shared by the
+// current browser captures: the universal fetch-metadata navigation set plus
+// priority "u=0, i" (identical across families); only the Accept line is
+// family-specific — the GET-side twin of fetchStyleInsertPost, collapsing
+// what previously lived in three hand-synced tables.
+func navigationInsertGet(accept string) []headerField {
+	return []headerField{
+		{Name: "Accept", Value: accept},
+		{Name: "Priority", Value: "u=0, i"},
+		{Name: "Sec-Fetch-Dest", Value: "document"},
+		{Name: "Sec-Fetch-Mode", Value: "navigate"},
+		{Name: "Sec-Fetch-Site", Value: "none"},
+		{Name: "Sec-Fetch-User", Value: "?1"},
+		{Name: "Upgrade-Insecure-Requests", Value: "1"},
 	}
 }
 

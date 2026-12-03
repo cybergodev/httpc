@@ -545,7 +545,7 @@ func (r *DoHResolver) lookupRecordType(ctx context.Context, provider *dohProvide
 }
 
 // readDoHBody reads a DoH response body under the shared size cap; the +1
-// detects oversize. Split out of queryProvider so the cap's boundary
+// detects oversize. Split out of lookupRecordType so the cap's boundary
 // behavior (oversize rejection, mid-read transport errors) is directly
 // testable. On error the partially-read body is still returned so callers
 // can account for the budget already consumed.
@@ -561,7 +561,7 @@ func readDoHBody(resp *http.Response) ([]byte, error) {
 }
 
 // parseResponseBody parses an already-read, size-checked DoH body. The size
-// cap and the body read live in the caller (queryProvider) so the read and
+// cap and the body read live in the caller (lookupRecordType) so the read and
 // the keep-alive drain share one budget.
 //
 // The parser is selected by the response Content-Type, not by provider name. Every
@@ -725,8 +725,8 @@ func (r *DoHResolver) parseWireFormatResponse(body []byte, host string) ([]net.I
 		}
 
 		// Type 1 = A record (IPv4), Type 28 = AAAA record (IPv6)
-		// Copy IP bytes to avoid aliasing the response body slice,
-		// which would corrupt IP data if the body is GC'd or reused.
+		// Copy IP bytes so cached IPs (4/16 bytes, TTL-lifetime) do not pin
+		// the up-to-64KiB response body behind them.
 		if recordType == 1 && rdLength == 4 {
 			ip := make(net.IP, 4)
 			copy(ip, body[offset:offset+4])

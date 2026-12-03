@@ -179,13 +179,58 @@ func (c *clientImpl) Download(ctx context.Context, url string, cfg *DownloadConf
 // not grow the map unboundedly.
 var downloadLocks sync.Map // map[string]*sync.Mutex
 
+// downloadHeldFiles records the identity (os.FileInfo for os.SameFile) of
+// each destination currently under a download lock, keyed by the same
+// normalized key acquireDownloadLock uses. It closes the cross-spelling
+// residual the path-keyed mutexes cannot see: two spellings of one EXISTING
+// physical file — its generated 8.3 short name ("DATA~1.BIN") or a hard
+// link — take different keys while os.Stat resolves to one identity, so
+// appending through both would interleave with no error to either writer.
+// Destinations that do not exist yet are skipped: a short-name spelling of
+// a nonexistent file creates a DISTINCT file, so no alias exists to
+// serialize.
+var downloadHeldFiles struct {
+	sync.Mutex
+	byKey map[string]os.FileInfo
+}
+
+// claimFileIdentity registers path's identity under key once the path locks
+// are held. ok is false when another live claim already holds the SAME
+// physical file under a different key — the caller must release its path
+// locks and report the slot taken. The returned func removes the
+// registration; for not-yet-existing destinations it is a no-op.
+func claimFileIdentity(key, path string) (remove func(), ok bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return func() {}, true // no existing file: no identity to clash on
+	}
+	downloadHeldFiles.Lock()
+	defer downloadHeldFiles.Unlock()
+	for k, held := range downloadHeldFiles.byKey {
+		if k != key && os.SameFile(fi, held) {
+			return nil, false
+		}
+	}
+	if downloadHeldFiles.byKey == nil {
+		downloadHeldFiles.byKey = make(map[string]os.FileInfo, 4)
+	}
+	downloadHeldFiles.byKey[key] = fi
+	return func() {
+		downloadHeldFiles.Lock()
+		delete(downloadHeldFiles.byKey, key)
+		downloadHeldFiles.Unlock()
+	}, true
+}
+
 // acquireDownloadLock tries to claim the download slot for path — and, for
 // fresh downloads' benefit, its predictable "<path>.httpc-tmp" sibling: a
 // download to file.bin WRITES file.bin.httpc-tmp, so a concurrent download
 // (or SaveToFile) whose destination is literally file.bin.httpc-tmp would
 // otherwise O_TRUNC/rename that same path under the first writer's feet
-// while holding a different lock key. ok is false when either slot is taken,
-// in which case no lock is held and release is nil.
+// while holding a different lock key. ok is false when either slot is taken
+// — or when the same-file identity check (8.3 alias / hard link, see
+// downloadHeldFiles) finds the destination already under a lock — in which
+// case no lock is held and release is nil.
 func acquireDownloadLock(path string) (release func(), ok bool) {
 	key, err := filepath.Abs(path)
 	if err != nil {
@@ -249,7 +294,16 @@ func acquireDownloadLock(path string) (release func(), ok bool) {
 	// entry, so the delete always succeeds; later acquirers see a map miss
 	// and mint a fresh, exclusively owned mutex. Releases run from deferred
 	// calls after all file I/O, so the brief map-miss window is unobservable.
+	removeID, idOK := claimFileIdentity(key, path)
+	if !idOK {
+		for i, mu := range held {
+			downloadLocks.CompareAndDelete(keys[i], mu)
+			mu.Unlock()
+		}
+		return nil, false
+	}
 	return func() {
+		removeID()
 		for i, mu := range held {
 			downloadLocks.CompareAndDelete(keys[i], mu)
 			mu.Unlock()
@@ -477,8 +531,9 @@ type downloadFields struct {
 
 // extractDownloadFields extracts download-relevant fields from an engine Response.
 // Transfers body reader and header ownership to the caller, avoiding Clone
-// allocations — ReleaseResponse will zero the Response afterward, so the
-// transferred maps are the sole surviving reference. The caller must call
+// allocations — TransferHeaders/TransferRequestHeaders nil the response's
+// references, and the pooled object is zeroed only on take (getResponse),
+// which never touches the transferred maps. The caller must call
 // engine.ReleaseResponse(engResp) after the body reader is no longer needed.
 func extractDownloadFields(engResp *engine.Response) downloadFields {
 	// Transfer body reader ownership; nil prevents ReleaseResponse from closing it.
@@ -524,7 +579,7 @@ func handleDownloadStatus(statusCode int, bodyReader io.Reader, resumeOffset int
 			// io.ReadAll handles short reads; a single Read may legally
 			// return fewer bytes than requested, which used to leave the
 			// preview empty on fragmented network bodies.
-			preview, _ := io.ReadAll(io.LimitReader(bodyReader, 512))
+			preview, _ := io.ReadAll(io.LimitReader(bodyReader, 512)) // best-effort preview: a read error just yields no preview
 			if len(preview) > 0 {
 				bodyPreview = string(preview)
 				if len(bodyPreview) > 200 {

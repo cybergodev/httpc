@@ -326,6 +326,19 @@ func TestParseCookieString_EmptyNameSegments(t *testing.T) {
 		}
 	}
 
+	// Segments with no '=' at all: the godoc promises an error ("missing '='
+	// separator") — the lenient sink would otherwise drop them silently.
+	for _, in := range []string{"csrftoken", "sid=1; csrftoken", "a=1;;bogus"} {
+		_, err := parseCookieString(in)
+		if err == nil {
+			t.Errorf("parseCookieString(%q) = nil error, want missing-separator error", in)
+			continue
+		}
+		if !strings.Contains(err.Error(), "missing '=' separator") {
+			t.Errorf("parseCookieString(%q) error = %v, want missing-separator message", in, err)
+		}
+	}
+
 	// Legal input is unaffected: stray separators and surrounding whitespace.
 	for _, in := range []string{"a=1", "a=1; b=2", "a=1; ; b=2", " sessionid=xyz "} {
 		cookies, err := parseCookieString(in)

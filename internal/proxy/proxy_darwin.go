@@ -102,12 +102,11 @@ func (d *Detector) getMacOSProxy(service, toolType string) *url.URL {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "networksetup", "-"+toolType, service)
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return nil
+		return nil // unrunnable/failed networksetup: no proxy to report
 	}
 
 	// Parse output

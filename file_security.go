@@ -117,12 +117,13 @@ func initNormalizedSystemPaths() {
 // prepareFilePath validates and prepares file paths with security checks.
 // Returns the validated absolute path that should be used for all file operations.
 // SECURITY: This function implements multiple layers of protection:
-// 1. UNC path blocking (prevents network resource access)
-// 2. Control character filtering
-// 3. Windows-only hazards: DOS device names and NTFS alternate data streams
-// 4. System path protection
-// 5. Path traversal detection
-// 6. Symlink attack prevention
+//  1. UNC path blocking (prevents network resource access)
+//  2. Control character filtering
+//  3. Windows-only hazards: DOS device names, NTFS alternate data streams,
+//     and trailing dot/space file names (Win32 aliases of a lock key)
+//  4. System path protection
+//  5. Path traversal detection
+//  6. Symlink attack prevention
 func prepareFilePath(filePath string) (string, error) {
 	filePathLen := len(filePath)
 	if filePathLen == 0 {
@@ -156,6 +157,20 @@ func prepareFilePath(filePath string) (string, error) {
 	}
 
 	cleanPath := filepath.Clean(filePath)
+	// Post-Clean UNC re-check: Clean canonicalizes leading separators to
+	// backslashes (mixed `\/` / `/\` included; runs of 3+ stay 3+), and a
+	// leading separator RUN is the UNC form the raw same-pair check misses.
+	if runtime.GOOS == "windows" && len(cleanPath) >= 2 &&
+		os.IsPathSeparator(cleanPath[0]) && os.IsPathSeparator(cleanPath[1]) {
+		return "", fmt.Errorf("UNC paths not allowed for security")
+	}
+	// Re-run the Windows reserved-path checks on the CLEAN form: a trailing
+	// separator ("…\CON\", "…\con. /") leaves the RAW final component empty,
+	// blinding the final-component checks above, while Clean (and Abs below)
+	// normalize the spelling back onto the device or dotted name.
+	if err := checkWindowsReservedPath(cleanPath); err != nil {
+		return "", err
+	}
 	absPath, err := filepath.Abs(cleanPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve path: %w", err)
@@ -343,7 +358,10 @@ func checkWindowsReservedPath(path string) error {
 	if err := rejectShortNameComponents(path); err != nil {
 		return err
 	}
-	return rejectReservedDeviceName(path)
+	if err := rejectReservedDeviceName(path); err != nil {
+		return err
+	}
+	return rejectTrailingDotOrSpace(path)
 }
 
 // rejectShortNameComponents rejects Windows 8.3 short-name aliases in the
@@ -395,10 +413,13 @@ func isShortNameComponent(comp string) bool {
 }
 
 // rejectAlternateDataStream rejects any colon that is not the drive-letter
-// separator of a local path. A valid local path has its first colon at index
-// 1 ("C:" or "C:\…" / "C:/…"); a UNC path would start with a separator and is
-// already rejected upstream. Everything else — "file.txt:ads", "dir:a\file",
-// a second colon after a drive spec — opens an NTFS alternate data stream.
+// separator of a rooted local path. Accepted spellings carry their first
+// colon at index 1 followed by a separator or end-of-string ("C:", "C:\…",
+// "C:/…"). Everything else is rejected: "file.txt:ads", "dir:a\file", and a
+// second colon after a drive spec open NTFS alternate data streams, while
+// the drive-RELATIVE form "C:file.txt" is not ADS but resolves against the
+// process's per-drive working directory — rejected deliberately (fail-closed
+// against CWD surprises), not as an ADS claim.
 func rejectAlternateDataStream(path string) error {
 	first := strings.IndexByte(path, ':')
 	switch {
@@ -431,6 +452,24 @@ func rejectReservedDeviceName(path string) error {
 	}
 	if windowsReservedDeviceNames[strings.ToUpper(base)] {
 		return fmt.Errorf("DOS device name %q not allowed for security", base)
+	}
+	return nil
+}
+
+// rejectTrailingDotOrSpace rejects a final component ending in '.' or SP:
+// Win32 strips both at creation, so "data.bin." and "data.bin" name the SAME
+// physical file while acquireDownloadLock keys them apart — two concurrent
+// writers could hold "different" locks on one file and interleave O_APPEND
+// writes. Such names are also uncreatable as spelled (Microsoft naming
+// rules). "." and ".." are path elements resolved by Clean, not filename
+// spellings, and pass.
+func rejectTrailingDotOrSpace(path string) error {
+	base := path[strings.LastIndexAny(path, `\/`)+1:]
+	if base == "." || base == ".." {
+		return nil
+	}
+	if strings.HasSuffix(base, ".") || strings.HasSuffix(base, " ") {
+		return fmt.Errorf("trailing dot or space in file name %q not allowed on windows", base)
 	}
 	return nil
 }

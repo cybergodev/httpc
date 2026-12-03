@@ -436,7 +436,10 @@ func ValidateProxyURL(rawURL string) (*url.URL, error) {
 		return nil, fmt.Errorf("unsupported proxy URL scheme %q (want http, https, socks5, or socks5h)", u.Scheme)
 	}
 
-	if u.Host == "" {
+	// Hostname(), not Host: "http://:3128" carries Host ":3128" past an
+	// emptiness check, and net.Dial(":3128") connects to loopback — the same
+	// shape ValidateAndParseURL rejects for request URLs.
+	if u.Hostname() == "" {
 		return nil, fmt.Errorf("invalid proxy URL %q: missing host", SanitizeURL(rawURL))
 	}
 
@@ -671,6 +674,18 @@ func ValidateSSRFHost(host string, exemptNets []*net.IPNet) error {
 	// every IP against the same exemption rules.
 	if !IsASCII(hostname) {
 		hostname = ASCIIFromIDN(hostname)
+	}
+
+	// Zoned IPv6 literals ("fe80::1%eth0") fail net.ParseIP, so without this
+	// unwrap they skip the literal branch and die only at dial time behind a
+	// DNS-shaped error — while their unzoned spelling is blocked up front.
+	// Split at the FIRST '%': the resolver path (LookupIPAddr) treats
+	// everything after it as the zone ("fe80::1%eth0%1" resolves as
+	// fe80::1/zone eth0%1), so first-% keeps the verdicts in agreement.
+	if z := strings.IndexByte(hostname, '%'); z > 0 {
+		if ip := net.ParseIP(hostname[:z]); ip != nil {
+			hostname = hostname[:z]
+		}
 	}
 
 	// IP literals go through the exemption-aware check FIRST, matching the

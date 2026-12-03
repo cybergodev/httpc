@@ -685,6 +685,23 @@ func TestPreflightSSRF(t *testing.T) {
 		}
 	})
 
+	t.Run("IDN hostname resolved via punycode form", func(t *testing.T) {
+		// Resolvers reject raw Unicode labels; the pre-flight must convert
+		// like net/http at dial time, or every IDN target fails here while
+		// the direct (non-fingerprint) path serves it.
+		a := newAdapter(false)
+		a.cfg.DNSLookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
+			if host != "xn--mnchen-3ya.example" {
+				return nil, fmt.Errorf("unexpected lookup host %q", host)
+			}
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		}
+		req := newReq("http://münchen.example/x")
+		if err := a.preflightSSRF(req); err != nil {
+			t.Errorf("punycode-converted IDN should resolve and pass: %v", err)
+		}
+	})
+
 	t.Run("opt-in resolve cache collapses repeat lookups", func(t *testing.T) {
 		a := newAdapter(false)
 		calls := 0

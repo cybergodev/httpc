@@ -595,6 +595,10 @@ func TestParseCookieHeader_BoundaryConditions(t *testing.T) {
 		{"tab as whitespace", "name=	val	ue", 1},
 		{"empty name", "=value", 0},
 		{"pair with spaces around equals", "name = value", 1},
+		{"quoted value", `session="a b"`, 1},
+		{"quoted value no inner space", `session="abc"`, 1},
+		{"lone quote kept as value", `session="abc`, 1},
+		{"single-char quoted body stripped", "s=\"x\"", 1},
 	}
 
 	for _, tt := range tests {
@@ -604,6 +608,34 @@ func TestParseCookieHeader_BoundaryConditions(t *testing.T) {
 				t.Errorf("parseCookieHeader(%q) returned %d cookies, want %d", tt.input, len(cookies), tt.wantN)
 			}
 		})
+	}
+}
+
+// TestParseCookieHeader_QuoteStripping pins the read side of the engine's
+// RFC 6265 quoted-string handling: sanitizeCookieValue wraps SP/comma values
+// in DQUOTEs on send, so the parser must strip exactly one wrapping pair —
+// the same net/http readCookies does — or values round-trip with literal
+// quote bytes and get re-quoted on the next send.
+func TestParseCookieHeader_QuoteStripping(t *testing.T) {
+	tests := []struct {
+		input     string
+		wantValue string
+	}{
+		{`session="a b"`, "a b"},
+		{`session="abc"`, "abc"},
+		{`s="x"`, "x"},
+		// No wrapping pair: a lone quote stays as value bytes.
+		{`session="abc`, `"abc`},
+		{`token=a%20b`, "a%20b"},
+	}
+	for _, tt := range tests {
+		cookies := parseCookieHeader(tt.input)
+		if len(cookies) != 1 {
+			t.Fatalf("parseCookieHeader(%q) = %d cookies, want 1", tt.input, len(cookies))
+		}
+		if cookies[0].Value != tt.wantValue {
+			t.Errorf("parseCookieHeader(%q).Value = %q, want %q", tt.input, cookies[0].Value, tt.wantValue)
+		}
 	}
 }
 

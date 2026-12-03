@@ -278,6 +278,21 @@ func TestSanitizeURL_FailClosed(t *testing.T) {
 			mustNotContain: []string{"SK123"},
 			mustContain:    []string{"token=[REDACTED]", "email=a@b.com"},
 		},
+		// AD-002: a '?' inside the password (before the '@') used to end the
+		// userinfo scan early, so the credential never registered and the raw
+		// URL was returned verbatim — the fail-closed contract inverted.
+		{
+			name:           "password containing '?' must still redact",
+			input:          "http://user:hunter2?x@example.com/",
+			mustNotContain: []string{"hunter2", "user"},
+			mustContain:    []string{"***@example.com"},
+		},
+		{
+			name:           "password '?' then port, no trailing slash",
+			input:          "http://user:pa$$w0rd?9@proxy:8080",
+			mustNotContain: []string{"pa$$w0rd", "user"},
+			mustContain:    []string{"***@proxy:8080"},
+		},
 	}
 
 	for _, tt := range tests {

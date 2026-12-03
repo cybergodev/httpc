@@ -509,6 +509,9 @@ func TestPrepareFilePath_Security(t *testing.T) {
 		uncPaths := []string{
 			"\\\\server\\share\\file.txt",
 			"//server/share/file.txt",
+			"\\/server/share/file.txt",               // mixed separators: Clean canonicalizes to \\server\share
+			"/\\server/share/file.txt",               // mixed separators, opposite order
+			"\\/localhost/c$/windows/system32/x.exe", // admin-share spelling
 		}
 
 		for _, path := range uncPaths {
@@ -1904,6 +1907,53 @@ func TestAcquireDownloadLockTempSibling(t *testing.T) {
 		t.Error("acquire(dest) succeeded while the sibling-holding download owns dest's temp sibling")
 	}
 	releaseB()
+}
+
+// TestAcquireDownloadLock_SameFileIdentity closes the cross-spelling
+// residual: a lock held under one path key must make an acquire under a
+// DIFFERENT spelling of the same physical file report busy. A hard link is
+// the deterministic stand-in for a Windows 8.3 short name (both are distinct
+// path spellings whose os.Stat resolves to one file identity).
+func TestAcquireDownloadLock_SameFileIdentity(t *testing.T) {
+	dir := t.TempDir()
+	primary := filepath.Join(dir, "data.bin")
+	if err := os.WriteFile(primary, []byte("seed"), 0o600); err != nil {
+		t.Fatalf("setup write: %v", err)
+	}
+	alias := filepath.Join(dir, "DATA~1.BIN")
+	if err := os.Link(primary, alias); err != nil {
+		t.Skipf("filesystem does not support hard links: %v", err)
+	}
+
+	release, ok := acquireDownloadLock(primary)
+	if !ok {
+		t.Fatal("first acquire(primary) failed")
+	}
+	if relAlias, ok := acquireDownloadLock(alias); ok {
+		relAlias()
+		t.Error("acquire(alias spelling of the held file) succeeded; same-file identity must report busy")
+	}
+
+	// A distinct file under its own key stays independent.
+	other := filepath.Join(dir, "other.bin")
+	if err := os.WriteFile(other, []byte("x"), 0o600); err != nil {
+		t.Fatalf("setup write other: %v", err)
+	}
+	relOther, ok := acquireDownloadLock(other)
+	if !ok {
+		t.Error("acquire(distinct file) failed while the alias held the lock")
+	} else {
+		relOther()
+	}
+	release()
+
+	// After release the alias spelling acquires again.
+	relAlias, ok := acquireDownloadLock(alias)
+	if !ok {
+		t.Error("acquire(alias) failed after release")
+	} else {
+		relAlias()
+	}
 }
 
 // TestAcquireDownloadLockReleaseRace hammers the acquire/release cycle and

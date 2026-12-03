@@ -1031,7 +1031,7 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 	// Invoke OnRequest callback before building the HTTP request
 	if reqCopy.onRequest != nil {
 		if err := reqCopy.onRequest(reqCopy); err != nil {
-			return nil, classifyErrorWithSanitizedURL(fmt.Errorf("onRequest callback failed: %w", err), sanitizeOnce(), req.Method(), 0)
+			return nil, callbackClientError("onRequest", err, sanitizeOnce(), req.Method())
 		}
 	}
 
@@ -1164,9 +1164,28 @@ func invokeOnResponse(reqCopy *Request, resp *Response, sanitizeOnce func() stri
 	}
 	if err := reqCopy.onResponse(resp); err != nil {
 		ReleaseResponse(resp)
-		return classifyErrorWithSanitizedURL(fmt.Errorf("onResponse callback failed: %w", err), sanitizeOnce(), reqCopy.Method(), 0)
+		return callbackClientError("onResponse", err, sanitizeOnce(), reqCopy.Method())
 	}
 	return nil
+}
+
+// callbackClientError builds the error for a failed user callback directly
+// instead of routing a "… callback failed: %w" wrapper through
+// classifyErrorWithSanitizedURL: when the callback's error wraps an inner
+// *ClientError (a callback making its own httpc call), the classifier's copy
+// branch unwraps to the inner error, drops the wrapper text, and would let
+// the inner request's Type/StatusCode read as this request's outcome.
+func callbackClientError(kind string, err error, sanitizedURL, method string) *ClientError {
+	ce := &ClientError{
+		Type:    ErrorTypeUnknown,
+		Message: kind + " callback failed",
+		Cause:   err,
+		URL:     sanitizedURL,
+		Method:  method,
+	}
+	ce.urlSanitized = true
+	ce.causeMsg = redactedCauseMessage(err)
+	return ce
 }
 
 // IsClosed returns true if the client has been closed.

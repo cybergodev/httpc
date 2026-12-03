@@ -199,17 +199,27 @@ func (dc *DomainClient) Request(ctx context.Context, method, path string, option
 }
 
 // targetsBaseHost reports whether the fully built URL points at the client's
-// base origin (host:port, case-insensitive). Session headers are
+// base origin (authority: host:port, case-insensitive). Session headers are
 // origin-scoped, so a different port on the same hostname must not receive
-// them either. Unparseable URLs are treated as base-origin: buildURL already
-// validated them, so this only guards against regressions without withholding
-// session state on false alarms.
+// them either. Scheme is compared only in the downgrade direction: an https
+// base must not replay session state (Authorization headers have no Secure
+// -cookie-style scheme check) over a cleartext http URL on the same host,
+// while an http→https upgrade stays matched — that direction only
+// strengthens transport security. Unparseable URLs are treated as
+// base-origin: buildURL already validated them, so this only guards against
+// regressions without withholding session state on false alarms.
 func (dc *DomainClient) targetsBaseHost(fullURL string) bool {
 	u, err := url.Parse(fullURL)
 	if err != nil || u.Host == "" {
 		return true
 	}
-	return strings.EqualFold(u.Host, dc.parsedURL.Host)
+	if !strings.EqualFold(u.Host, dc.parsedURL.Host) {
+		return false
+	}
+	if strings.EqualFold(dc.parsedURL.Scheme, "https") && strings.EqualFold(u.Scheme, "http") {
+		return false // https→http downgrade: session headers must not go out in cleartext
+	}
+	return true
 }
 
 // targetsFinalURL reports whether the response landed on the base origin.

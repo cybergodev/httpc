@@ -1285,13 +1285,12 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 	}
 	httpReq := tmpl.WithContext(ctx)
 	// SECURITY: WithContext is a shallow copy — tmpl.Header and the in-flight
-	// httpReq.Header are the same (pooled) map. Drop the template's references
-	// before the Put so the sensitive header values (Authorization, Cookie, …)
-	// held by that map are not retained via the global pool after the request
-	// headers are captured or the map is recycled — the same release-clears-
-	// references discipline every other pool in this package follows.
-	tmpl.Header = nil
-	tmpl.Body = nil
+	// httpReq.Header are the same (pooled) map. Reset the whole template
+	// before the Put so no request-scoped state (sensitive header values,
+	// the URL's query string, Host) is retained via the global pool — the
+	// same release-clears-references discipline every other pool here
+	// follows. Build re-populates every field on take.
+	*tmpl = http.Request{}
 	httpRequestPool.Put(tmpl)
 
 	// Set Content-Length from known body types
@@ -1472,7 +1471,7 @@ func buildCookieHeader(cookies []http.Cookie) string {
 		sb.WriteByte('=')
 		sb.WriteString(sanitizeCookieValue(cookies[i].Value))
 	}
-	result := strings.Clone(sb.String()) // copy: the buffer is pooled and reused
+	result := sb.String() // String() copies; nothing aliases the pooled buffer
 	putTextBuffer(sb, maxTextBufferCap)
 	return result
 }
@@ -1609,8 +1608,7 @@ func escapeQuotes(s string) string {
 		}
 	}
 
-	// Copy before pooling: bytes.Buffer's String aliases the live buffer.
-	result := strings.Clone(sb.String())
+	result := sb.String() // String() copies; nothing aliases the pooled buffer
 	// Discard oversized buffers so a malicious multipart filename (user-controlled,
 	// full of escape chars) can't grow the pooled backing array and bloat memory.
 	putTextBuffer(sb, maxTextBufferCap)

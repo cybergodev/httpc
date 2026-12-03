@@ -330,6 +330,17 @@ func TestValidateSSRFHost(t *testing.T) {
 		{"unspecified IPv4 blocked", "0.0.0.0", nil, true, "private/reserved"},
 		{"unspecified IPv6 blocked", "::", nil, true, "private/reserved"},
 		{"localhost name with exemption still blocked", "localhost", []string{"127.0.0.0/8"}, true, "localhost"},
+		// Zoned literals must reach the same verdict as their unzoned
+		// spelling: net.ParseIP rejects zones, so they previously skipped
+		// the literal branch entirely.
+		{"zoned link-local IPv6 blocked", "fe80::1%eth0", nil, true, "private/reserved"},
+		{"zoned loopback IPv6 blocked", "::1%eth0", nil, true, "private/reserved"},
+		{"zoned public IPv4 allowed", "8.8.8.8%eth0", nil, false, ""},
+		{"percent mid-name is not a zone", "a%b.example.com", nil, false, ""},
+		// Double-'%' spellings split at the FIRST '%', matching the
+		// resolver's zone handling (LookupIPAddr resolves the host part
+		// before the first '%' with the rest as the zone).
+		{"double-percent zone blocked at pre-check", "fe80::1%eth0%1", nil, true, "private/reserved"},
 		// Short-form inet_aton literals must be blocked: proxied requests
 		// resolve the host remotely where libc resolvers still accept them.
 		{"short-form two-part IP blocked", "10.1", nil, true, "legacy"},
@@ -571,6 +582,10 @@ func TestValidateProxyURL(t *testing.T) {
 		// NOT part of u.Host, so it must not leak into proxyAddrs.
 		{"keeps userinfo out of host", "http://user:pass@proxy.example.com:8080", false, "", "http", "proxy.example.com:8080"},
 		{"missing host", "http://", true, "missing host", "", ""},
+		// Empty-hostname spellings: u.Host is ":3128" (non-empty), but net.Dial
+		// connects to loopback — rejected via the Hostname() accessor.
+		{"port-only host", "http://:3128", true, "missing host", "", ""},
+		{"port-only socks5", "socks5://:1080", true, "missing host", "", ""},
 		{"missing scheme", "//proxy.example.com:8080", true, "missing scheme", "", ""},
 		{"bad scheme ftp", "ftp://proxy.com", true, "unsupported proxy URL scheme", "", ""},
 		// socks5 is supported; socks4 is not — guards the accepted scheme set.

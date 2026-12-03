@@ -530,7 +530,7 @@ func encodeExplicitBody(data any, encode func(any) ([]byte, error)) (any, error)
 // Under BodyAuto an EMPTY []byte (len 0) is also rejected ("binary data
 // cannot be empty") while an empty string is sent as a zero-length
 // text/plain body — for an intentionally empty request body, omit the body
-// option entirely or use an explicit BodyText.
+// option entirely or pass WithBody("").
 func WithBody(data any, kind ...BodyKind) RequestOption {
 	return RequestOptionFunc(func(r RequestMutator) error {
 		if data == nil {
@@ -605,15 +605,16 @@ func WithBody(data any, kind ...BodyKind) RequestOption {
 // formBuilderPool reduces buffer allocations for building form-encoded
 // strings. It pools *bytes.Buffer — NOT strings.Builder (whose Reset
 // discards the backing array, retaining only the ~32-byte header);
-// bytes.Buffer.Reset keeps the backing slice. The result is COPIED out
-// (string(sb.Bytes())) before the Put — bytes.Buffer's String aliases the
-// live buffer, which the next pool user overwrites.
+// bytes.Buffer.Reset keeps the backing slice. String() itself returns an
+// independent copy (the []byte→string conversion) — only Bytes() aliases
+// the live buffer.
 var formBuilderPool = sync.Pool{
 	New: func() any { return &bytes.Buffer{} },
 }
 
 // encodeFormFields encodes a map[string]string to url-encoded form string.
-// Uses a pooled strings.Builder to avoid the intermediate url.Values map allocation.
+// Uses a pooled *bytes.Buffer (formBuilderPool) to avoid the intermediate
+// url.Values map allocation.
 // Writes escaped keys/values straight into the builder via AppendQueryEscape,
 // avoiding the intermediate string allocations that QueryEscape would incur.
 //
@@ -648,9 +649,7 @@ func encodeFormFields(data map[string]string) string {
 		engine.AppendQueryEscape(sb, data[k])
 	}
 
-	// Clone before pooling: bytes.Buffer.String aliases the live buffer,
-	// which the next pool user overwrites.
-	result := strings.Clone(sb.String())
+	result := sb.String() // String() copies; nothing aliases the pooled buffer
 	if sb.Cap() <= 4096 {
 		formBuilderPool.Put(sb)
 	}
@@ -929,8 +928,11 @@ func WithFile(fieldName, filename string, content []byte) RequestOption {
 		cleanFilename := filename
 
 		// Merge into an existing FormData body so multiple WithFile options
-		// upload together; any other body type is replaced as before.
-		if existing, ok := r.Body().(*FormData); ok {
+		// upload together; any other body type is replaced as before. The
+		// nil guard treats a typed-nil *FormData (passable via a custom
+		// RequestOptionFunc) like any other replaceable body — every sibling
+		// body path carries the same guard.
+		if existing, ok := r.Body().(*FormData); ok && existing != nil {
 			if existing.Files == nil {
 				existing.Files = make(map[string]*FileData, 1)
 			}
@@ -994,7 +996,7 @@ func WithContext(ctx context.Context) RequestOption {
 //
 // Zero-value semantics across the numeric options differ by design: 0 here
 // DISABLES retries for the request (overriding the client default), while
-// WithMaxRedirects(0) is a silent no-op (the engine reads 0 as "unset") and
+// WithMaxRedirects(0) disables redirect following for the request and
 // WithTimeout(0) is an error — check each option's doc before relying on 0.
 //
 // Note: retrying follows the client's idempotency policy — non-idempotent
@@ -1285,19 +1287,19 @@ func parseCookieString(cookieString string) ([]http.Cookie, error) {
 	// An empty NAME in ANY segment is malformed. The leading-byte check this
 	// replaces only caught "=" as the first byte of the whole string, so
 	// " =a" / ";=a" parsed to an empty list — a silent no-op with no error,
-	// while "=a" errored. (The lenient parseCookieHeader below drops such
-	// segments silently, matching response-header tolerance; this public
-	// builder keeps its documented strictness.)
+	// while "=a" errored. A segment with NO '=' at all is likewise rejected:
+	// the lenient parseCookieHeader below would silently drop it, losing a
+	// mistyped cookie (e.g. a CSRF token) with no diagnostic.
 	for segment := range strings.SplitSeq(cookieString, ";") {
 		segment = strings.TrimSpace(segment)
 		if segment == "" {
 			continue // stray separator between pairs
 		}
-		name := segment
-		if idx := strings.IndexByte(segment, '='); idx >= 0 {
-			name = segment[:idx]
+		idx := strings.IndexByte(segment, '=')
+		if idx < 0 {
+			return nil, fmt.Errorf("malformed cookie: missing '=' separator in segment %q", segment)
 		}
-		if strings.TrimSpace(name) == "" {
+		if strings.TrimSpace(segment[:idx]) == "" {
 			return nil, fmt.Errorf("malformed cookie: empty name before '='")
 		}
 	}

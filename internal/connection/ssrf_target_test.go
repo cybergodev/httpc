@@ -80,6 +80,20 @@ func TestValidateProxiedTarget(t *testing.T) {
 			wantErr:    true,
 			wantSubstr: "DNS resolution failed",
 		},
+		{
+			// IDN labels are punycode-converted before resolving, matching
+			// net/http's dial-time conversion — resolvers reject the raw
+			// Unicode label outright.
+			name: "IDN hostname resolved via punycode form",
+			host: "münchen.example",
+			lookup: func(_ context.Context, host string) ([]net.IPAddr, error) {
+				if host != "xn--mnchen-3ya.example" {
+					return nil, fmt.Errorf("unexpected lookup host %q", host)
+				}
+				return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+			},
+			wantErr: false,
+		},
 	}
 
 	for _, tt := range tests {

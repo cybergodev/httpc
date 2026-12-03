@@ -41,6 +41,15 @@ func parseCookieHeader(cookieHeader string) []*http.Cookie {
 						valueStart, valueEnd := trimSpaceIndices(pair, idx+1, len(pair))
 
 						if nameStart < nameEnd {
+							// Strip one DQUOTE pair (mirrors net/http
+							// readCookies): the engine's writer quotes
+							// SP/comma values, so quotes must not survive
+							// as value bytes and re-quote on the next send.
+							if valueEnd-valueStart > 1 &&
+								pair[valueStart] == '"' && pair[valueEnd-1] == '"' {
+								valueStart++
+								valueEnd--
+							}
 							backing = append(backing, http.Cookie{
 								Name:  pair[nameStart:nameEnd],
 								Value: pair[valueStart:valueEnd],

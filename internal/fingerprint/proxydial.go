@@ -200,7 +200,7 @@ func (d *connectDialer) dialConnect(ctx context.Context, network, addr string) (
 	}
 
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
+		_ = conn.SetDeadline(deadline) // best-effort: ctx deadline bounds the tunnel exchange
 	}
 
 	if d.proxy.Scheme == "https" {
@@ -216,14 +216,14 @@ func (d *connectDialer) dialConnect(ctx context.Context, network, addr string) (
 			InsecureSkipVerify: d.insecureSkipVerify,
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			_ = conn.Close()
+			_ = conn.Close() // best-effort: the proxy leg failed; nothing to keep
 			return nil, fmt.Errorf("fingerprint: TLS to proxy: %w", err)
 		}
 		conn = tlsConn
 	}
 
 	if err := writeConnect(ctx, conn, &d.proxy, addr); err != nil {
-		_ = conn.Close()
+		_ = conn.Close() // best-effort: CONNECT failed; nothing to keep
 		return nil, err
 	}
 
