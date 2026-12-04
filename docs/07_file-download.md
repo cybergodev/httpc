@@ -258,7 +258,7 @@ result, err := client.Download(context.Background(), url, opts)
 **DownloadResult Fields:**
 - `FilePath` (string) - Path where the file was saved
 - `BytesWritten` (int64) - Total bytes written to disk
-- `Duration` (time.Duration) - Time taken for the download
+- `Duration` (time.Duration) - Time from response headers received through checksum comparison (connection setup, TTFB, the final progress callback, and the atomic rename are excluded)
 - `AverageSpeed` (float64) - Average download speed in bytes/second
 - `StatusCode` (int) - HTTP status code from the response
 - `ContentLength` (int64) - Content-Length from the response header
@@ -405,7 +405,7 @@ speed := httpc.FormatSpeed(1048576.0)  // "1.00 MB/s"
 
 ## Examples
 
-See the [17_file_operations.go](../examples/17_file_operations.go) example for complete working code.
+See the [17_file_operations](../examples/17_file_operations/main.go) example for complete working code.
 
 
 ---

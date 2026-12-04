@@ -8,8 +8,9 @@
 //
 // Hop detection rides on net/http: every redirect request it hands to the
 // RoundTripper carries Response set, whose Request is the previous hop.
-// A first-hop request (Response nil) or a synthetic Response without
-// Request leaves the profile's first-hop values untouched.
+// A request that is not a net/http redirect hop (Response nil, or a synthetic
+// Response without Request) keeps the profile's first-hop values — corrected
+// only by the initiator derivation when the request declares one.
 
 package fingerprint
 
@@ -87,8 +88,11 @@ type redirectFacts struct {
 	// Response on it).
 	hop bool
 
-	// site is the browser's sec-fetch-site value for this hop: the
-	// relationship between the previous hop's URL and this one.
+	// site is the browser's sec-fetch-site value for this request: on a
+	// redirect hop, the relationship between the previous hop's URL and this
+	// one; on the first hop, the relationship derived from the request's own
+	// initiator declaration (Origin/Referer — see initiatorSite), empty when
+	// the request declares no initiator.
 	site string
 
 	// fetchChain reports that the chain's first request was not GET, so
@@ -104,6 +108,7 @@ type redirectFacts struct {
 func redirectFactsFor(req *http.Request) redirectFacts {
 	var f redirectFacts
 	if req.Response == nil || req.Response.Request == nil || req.Response.Request.URL == nil || req.URL == nil {
+		f.site = initiatorSite(req)
 		return f
 	}
 
@@ -119,6 +124,38 @@ func redirectFactsFor(req *http.Request) redirectFacts {
 	return f
 }
 
+// initiatorSite derives a first-hop sec-fetch-site value from the request's
+// own initiator declaration, if it carries one. The static profile tables
+// model an initiator-less first hop ("none" for the navigation/GET tables,
+// "same-origin" for the fetch/POST tables) — correct for a top-level
+// navigation, incoherent the moment the caller declares where the request
+// really comes from: a POST to api.vendor.com carrying
+// Origin: https://shop.example.com would ship "Sec-Fetch-Site: same-origin"
+// next to it, a pair no browser emits and a standard bot-detection signal.
+// A browser computes the header from the initiator on every request, so the
+// declaration wins: Origin (fetch/XHR, CORS) or, absent that, Referer
+// (navigation from a page) is classified against the target URL. "Origin:
+// null" (opaque initiator, e.g. a sandboxed iframe) classifies cross-site,
+// matching browsers. No declaration — or an unparseable one — leaves the
+// profile's static value on the wire (site "").
+func initiatorSite(req *http.Request) string {
+	initiator := req.Header.Get("Origin")
+	if initiator == "" {
+		initiator = req.Header.Get("Referer")
+	}
+	if initiator == "" {
+		return ""
+	}
+	if strings.EqualFold(initiator, "null") {
+		return fetchSiteCrossSite
+	}
+	u, err := url.Parse(initiator)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return fetchSite(u, req.URL)
+}
+
 // tableMethodFor returns the profile-table method for a wire request: the
 // request's own method, except that a redirect hop which began as a non-GET
 // request keeps the fetch-style (POST) tables after a 301/302/303 downgraded
@@ -130,13 +167,19 @@ func tableMethodFor(req *http.Request, f redirectFacts) string {
 	return req.Method
 }
 
-// applyRedirectOverrides applies the hop corrections to the fork header map
-// after the profile pipeline: sec-fetch-site is recomputed against the
-// previous hop and sec-fetch-user is dropped. Names removed from the map
-// stay listed in HeaderOrderKey; the fork transports skip listed-but-absent
-// headers the same way they skip the profile's empty placeholders.
+// applyRedirectOverrides applies the hop and initiator corrections to the
+// fork header map after the profile pipeline: on a redirect hop,
+// sec-fetch-site is recomputed against the previous hop and sec-fetch-user
+// is dropped; on a first hop that declares its initiator (Origin/Referer),
+// sec-fetch-site is recomputed against the declaration instead of the fetch
+// table's static "same-origin" (see initiatorSite). Names removed from the
+// map stay listed in HeaderOrderKey; the fork transports skip listed-but-
+// absent headers the same way they skip the profile's empty placeholders.
 func applyRedirectOverrides(dst *ehttp.Header, f redirectFacts) {
 	if !f.hop {
+		if f.site != "" {
+			dst.Set("sec-fetch-site", f.site)
+		}
 		return
 	}
 	dst.Set("sec-fetch-site", f.site)

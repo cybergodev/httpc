@@ -134,6 +134,7 @@ func convertToEngineConfig(cfg *Config) (*engine.Config, error) {
 		MaxRetries:                calculateMaxRetries(cfg),
 		RetryDelay:                cfg.Retry.Delay,
 		MaxRetryDelay:             maxRetryDelay,
+		MaxRetryBodySize:          cfg.Retry.MaxRetryBodySize,
 		BackoffFactor:             cfg.Retry.BackoffFactor,
 		Jitter:                    cfg.Retry.EnableJitter,
 		RetryNonIdempotent:        cfg.Retry.RetryNonIdempotent,
@@ -146,6 +147,8 @@ func convertToEngineConfig(cfg *Config) (*engine.Config, error) {
 		Headers:         cfg.Defaults.Headers,
 		FollowRedirects: cfg.Security.FollowRedirects,
 		MaxRedirects:    cfg.Security.MaxRedirects,
+
+		DisablePerRequestSSRFOverride: cfg.Security.DisablePerRequestSSRFOverride,
 	}
 
 	if len(cfg.Security.RedirectWhitelist) > 0 {
@@ -215,6 +218,7 @@ func buildConnectionSubConfig(cfg *Config, jar http.CookieJar) connection.Config
 	conn.EnableProxyPoolHTTP2 = cfg.Connection.EnableProxyPoolHTTP2
 
 	conn.AllowPrivateIPs = cfg.Security.AllowPrivateIPs
+	conn.BlockBenchmarkRange = cfg.Security.BlockBenchmarkRange
 	conn.ExemptNets = cfg.parsedCIDRs
 
 	// Opt-in SSRF resolve cache: zero TTL/entries take the documented

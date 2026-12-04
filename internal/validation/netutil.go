@@ -13,13 +13,29 @@ import (
 	"golang.org/x/net/idna"
 )
 
+// IsBenchmarkIP reports whether ip falls inside 198.18.0.0/15 (RFC 2544
+// benchmarking range). Clash/Surge-style proxy tools allocate their fake-IP
+// pool there, which is why the SSRF filter allows it by default; hosts that
+// do not run such a tool should treat the range as reserved
+// (Security.BlockBenchmarkRange) — in enterprise networks 198.18.0.0/15 can
+// be real internal infrastructure that would otherwise bypass SSRF filtering.
+func IsBenchmarkIP(ip net.IP) bool {
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)
+	}
+	return false
+}
+
 // isPrivateOrReservedIP checks if an IP address is private, reserved, or
 // otherwise not suitable for public internet communication.
 // This is used for SSRF (Server-Side Request Forgery) protection.
 //
+// blockBenchmark additionally treats 198.18.0.0/15 (RFC 2544) as reserved —
+// see IsBenchmarkIP for when callers should set it.
+//
 // SECURITY: This function handles IPv4-mapped IPv6 addresses (::ffff:x.x.x.x)
 // to prevent bypass attempts using mixed notation.
-func isPrivateOrReservedIP(ip net.IP) bool {
+func isPrivateOrReservedIP(ip net.IP, blockBenchmark bool) bool {
 	// Normalize: handle IPv4-mapped IPv6 addresses (::ffff:127.0.0.1)
 	// This prevents SSRF bypass using mixed IPv4/IPv6 notation
 	if ip4 := ip.To4(); ip4 != nil {
@@ -41,12 +57,14 @@ func isPrivateOrReservedIP(ip net.IP) bool {
 			(ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 2) || // Documentation TEST-NET-1 (192.0.2.0/24)
 			(ip4[0] == 192 && ip4[1] == 88 && ip4[2] == 99) || // 6to4 Relay Anycast (192.88.99.0/24)
 			(ip4[0] == 198 && ip4[1] == 51 && ip4[2] == 100) || // Documentation TEST-NET-2 (198.51.100.0/24)
-			(ip4[0] == 203 && ip4[1] == 0 && ip4[2] == 113) { // Documentation TEST-NET-3 (203.0.113.0/24)
+			(ip4[0] == 203 && ip4[1] == 0 && ip4[2] == 113) || // Documentation TEST-NET-3 (203.0.113.0/24)
+			(blockBenchmark && IsBenchmarkIP(ip4)) { // RFC 2544 benchmarking, opt-in block (see IsBenchmarkIP)
 			return true
 		}
-		// NOTE: 198.18.0.0/15 (RFC 2544 benchmarking) is deliberately allowed:
-		// Clash/Surge-style proxy tools allocate their fake-IP pool there, and
-		// blocking it would break those setups (see netutil_test).
+		// NOTE: 198.18.0.0/15 (RFC 2544 benchmarking) is deliberately allowed
+		// by default: Clash/Surge-style proxy tools allocate their fake-IP pool
+		// there, and blocking it would break those setups (see netutil_test).
+		// Security.BlockBenchmarkRange opts into blocking it.
 		return false
 	}
 
@@ -76,7 +94,7 @@ func isPrivateOrReservedIP(ip net.IP) bool {
 			ip[4] == 0 && ip[5] == 0 && ip[6] == 0 && ip[7] == 0 &&
 			ip[8] == 0 && ip[9] == 0 && ip[10] == 0 && ip[11] == 0 {
 			embeddedIP := net.IPv4(ip[12], ip[13], ip[14], ip[15])
-			return isPrivateOrReservedIP(embeddedIP)
+			return isPrivateOrReservedIP(embeddedIP, blockBenchmark)
 		}
 		// Local-Use NAT64 prefix 64:ff9b:1::/48 (RFC 8215): unlike the
 		// well-known /96 above, this prefix is explicitly allowed to carry
@@ -94,7 +112,7 @@ func isPrivateOrReservedIP(ip net.IP) bool {
 		// embedded-IPv4 SSRF bypass the Teredo/NAT64 comments describe.
 		if ip[0] == 0x20 && ip[1] == 0x02 {
 			embeddedIP := net.IPv4(ip[2], ip[3], ip[4], ip[5])
-			return isPrivateOrReservedIP(embeddedIP)
+			return isPrivateOrReservedIP(embeddedIP, blockBenchmark)
 		}
 		// IPv4-compatible ::/96 (::a.b.c.d) and IPv4-translated
 		// ::ffff:0:0/96 (::ffff:0:a.b.c.d), both deprecated, embed an IPv4
@@ -105,10 +123,10 @@ func isPrivateOrReservedIP(ip net.IP) bool {
 		// re-validate the embedded IPv4. (::1 and the unspecified address
 		// were already caught by the checks above.)
 		if ip[10] == 0 && ip[11] == 0 && allZero(ip[0:10]) {
-			return isPrivateOrReservedIP(net.IPv4(ip[12], ip[13], ip[14], ip[15]))
+			return isPrivateOrReservedIP(net.IPv4(ip[12], ip[13], ip[14], ip[15]), blockBenchmark)
 		}
 		if ip[8] == 0xff && ip[9] == 0xff && ip[10] == 0 && ip[11] == 0 && allZero(ip[0:8]) {
-			return isPrivateOrReservedIP(net.IPv4(ip[12], ip[13], ip[14], ip[15]))
+			return isPrivateOrReservedIP(net.IPv4(ip[12], ip[13], ip[14], ip[15]), blockBenchmark)
 		}
 	}
 
@@ -141,8 +159,9 @@ func isIPExempted(ip net.IP, nets []*net.IPNet) bool {
 
 // ValidateIPWithExemptions checks if an IP is allowed, considering exempt CIDR ranges.
 // IPs that are private/reserved but match an exempt CIDR are allowed.
-func ValidateIPWithExemptions(ip net.IP, exemptNets []*net.IPNet) error {
-	if isPrivateOrReservedIP(ip) && !isIPExempted(ip, exemptNets) {
+// blockBenchmark additionally blocks 198.18.0.0/15 (see IsBenchmarkIP).
+func ValidateIPWithExemptions(ip net.IP, exemptNets []*net.IPNet, blockBenchmark bool) error {
+	if isPrivateOrReservedIP(ip, blockBenchmark) && !isIPExempted(ip, exemptNets) {
 		return fmt.Errorf("blocked IP address")
 	}
 	return nil
@@ -164,7 +183,7 @@ func ValidateIPWithExemptions(ip net.IP, exemptNets []*net.IPNet) error {
 // are returned unwrapped so each layer keeps its own error prefix; an empty
 // allowed set is NOT an error here (each layer reports it with its own
 // message, some after further processing the IPs).
-func ResolveFilteredIPs(ctx context.Context, host string, exemptNets []*net.IPNet, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error)) ([]net.IP, error) {
+func ResolveFilteredIPs(ctx context.Context, host string, exemptNets []*net.IPNet, blockBenchmark bool, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error)) ([]net.IP, error) {
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupIPAddr
 	}
@@ -185,7 +204,7 @@ func ResolveFilteredIPs(ctx context.Context, host string, exemptNets []*net.IPNe
 	for i, addr := range ipAddrs {
 		ips[i] = addr.IP
 	}
-	return FilterAllowedIPs(ips, exemptNets), nil
+	return FilterAllowedIPs(ips, exemptNets, blockBenchmark), nil
 }
 
 // ValidatedCandidates turns "host:port" into SSRF-validated "ip:port" dial
@@ -207,18 +226,18 @@ func ResolveFilteredIPs(ctx context.Context, host string, exemptNets []*net.IPNe
 // returns ValidateIPWithExemptions's error verbatim; a DNS failure is
 // wrapped as "DNS resolution failed for <host>"; an empty allowed set
 // reports the shared "resolves only to blocked addresses" message.
-func ValidatedCandidates(ctx context.Context, addr string, exemptNets []*net.IPNet, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error)) ([]string, error) {
+func ValidatedCandidates(ctx context.Context, addr string, exemptNets []*net.IPNet, blockBenchmark bool, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error)) ([]string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("SSRF dial validation: address %q must be host:port: %w", addr, err)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if err := ValidateIPWithExemptions(ip, exemptNets); err != nil {
+		if err := ValidateIPWithExemptions(ip, exemptNets, blockBenchmark); err != nil {
 			return nil, err
 		}
 		return []string{addr}, nil
 	}
-	allowed, err := ResolveFilteredIPs(ctx, host, exemptNets, dialTimeout, lookup)
+	allowed, err := ResolveFilteredIPs(ctx, host, exemptNets, blockBenchmark, dialTimeout, lookup)
 	if err != nil {
 		return nil, fmt.Errorf("DNS resolution failed for %s: %w", host, err)
 	}
@@ -234,13 +253,14 @@ func ValidatedCandidates(ctx context.Context, addr string, exemptNets []*net.IPN
 
 // FilterAllowedIPs filters a list of IPs to only those allowed under SSRF rules.
 // Private/reserved IPs are excluded unless they match an exempt CIDR range.
+// blockBenchmark additionally blocks 198.18.0.0/15 (see IsBenchmarkIP).
 // Returns an empty (non-nil) slice when no IPs are allowed — check len(), not nil.
 // This supports Split-Horizon DNS environments where a domain may resolve to
 // both public and private IPs — only public (or exempted) IPs are used for dialing.
-func FilterAllowedIPs(ips []net.IP, exemptNets []*net.IPNet) []net.IP {
+func FilterAllowedIPs(ips []net.IP, exemptNets []*net.IPNet, blockBenchmark bool) []net.IP {
 	allowed := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
-		if !isPrivateOrReservedIP(ip) || isIPExempted(ip, exemptNets) {
+		if !isPrivateOrReservedIP(ip, blockBenchmark) || isIPExempted(ip, exemptNets) {
 			allowed = append(allowed, ip)
 		}
 	}
@@ -634,7 +654,7 @@ func ASCIIFromIDN(s string) string {
 // connection pool dialer (internal/connection) resolves once, validates every
 // IP, and dials the validated IP directly, which also prevents DNS-rebinding
 // TOCTOU attacks a pre-check could not.
-func ValidateSSRFHost(host string, exemptNets []*net.IPNet) error {
+func ValidateSSRFHost(host string, exemptNets []*net.IPNet, blockBenchmark bool) error {
 	// Extract hostname from host:port format
 	hostname := host
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -696,7 +716,7 @@ func ValidateSSRFHost(host string, exemptNets []*net.IPNet) error {
 	// cover, and exempting the literal while blocking the name would keep the
 	// spelling-dependent inconsistency.
 	if ip := net.ParseIP(hostname); ip != nil {
-		if err := ValidateIPWithExemptions(ip, exemptNets); err != nil {
+		if err := ValidateIPWithExemptions(ip, exemptNets, blockBenchmark); err != nil {
 			return fmt.Errorf("private/reserved IP address blocked")
 		}
 		return nil

@@ -36,6 +36,11 @@ type Doer interface {
 
 // Client is the main interface for making HTTP requests.
 // It extends Doer with convenience methods and lifecycle management.
+//
+// All request methods share the same error semantics: a non-nil error is
+// returned when execution fails (network, timeout, TLS, HTTP transport) —
+// classified as a *ClientError, see ClientError — or when a request option
+// is rejected (e.g. ErrInvalidTimeout from WithTimeout).
 type Client interface {
 	Doer
 
@@ -67,7 +72,8 @@ type Client interface {
 	// truncation — see DownloadConfig.
 	Download(ctx context.Context, url string, cfg *DownloadConfig, options ...RequestOption) (*DownloadResult, error)
 
-	// Close releases resources held by the client
+	// Close releases resources held by the client. It returns an error if
+	// resource release fails.
 	Close() error
 }
 
@@ -82,9 +88,8 @@ type DomainClienter interface {
 	// URL returns the base URL this client was constructed with.
 	URL() string
 	// Domain returns the hostname of the base URL (without port). Origin
-	// scoping (host:port comparison) is enforced internally by
-	// targetsBaseHost — compare against url.URL.Host, not Domain(), when
-	// matching origins.
+	// scoping compares the full host:port — compare against url.URL.Host,
+	// not Domain(), when matching origins.
 	Domain() string
 
 	// Session header management
@@ -624,6 +629,8 @@ func getDefaultClient() (Client, error) {
 // Requests already resolved through the singleton when Close runs are not
 // waited on: an in-flight request observes the close as a transport error
 // (the same documented semantics as SetDefaultClient). It never blocks.
+// Returns the underlying client's Close error; nil when no default client
+// is set.
 func CloseDefaultClient() error {
 	defaultClientMu.Lock()
 	defer defaultClientMu.Unlock()
@@ -957,6 +964,8 @@ func Options(url string, options ...RequestOption) (*Result, error) {
 
 // Request executes an HTTP request with the given method using the default client.
 // The context parameter allows for timeout and cancellation control.
+// Returns an error when execution fails (classified as a *ClientError, see
+// ClientError) or when a request option is rejected (e.g. ErrInvalidTimeout).
 //
 // Example:
 //
@@ -977,7 +986,7 @@ func Request(ctx context.Context, method, url string, options ...RequestOption) 
 // flight on it — goroutines that already resolved the old client may observe
 // connection errors. Swap the default only at startup or during a quiescent
 // window, never under live traffic.
-// Only *clientImpl instances created by this package are supported.
+// Only clients created by this package (New, NewDefault, or a preset) are supported.
 // Returns an error if client is nil, not created by this package, or already closed.
 func SetDefaultClient(client Client) error {
 	if client == nil {

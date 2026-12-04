@@ -1,60 +1,60 @@
 package security
 
 import (
-	"fmt"
-	"sync"
-	"sync/atomic"
 	"testing"
 )
 
+// TestNewDomainWhitelist pins construction semantics through the matcher
+// surface: normalization (whitespace, case), empty-entry skipping, and the
+// exact-vs-wildcard split (strict subdomains only, apex denied).
 func TestNewDomainWhitelist(t *testing.T) {
 	tests := []struct {
-		name      string
-		domains   []string
-		wantLen   int
-		wantWCLen int
+		name    string
+		domains []string
+		allowed []string
+		denied  []string
 	}{
 		{
-			name:      "empty whitelist",
-			domains:   nil,
-			wantLen:   0,
-			wantWCLen: 0,
+			name:    "empty whitelist",
+			domains: nil,
+			allowed: nil,
+			denied:  []string{"example.com", "sub.example.com"},
 		},
 		{
-			name:      "single exact domain",
-			domains:   []string{"example.com"},
-			wantLen:   1,
-			wantWCLen: 0,
+			name:    "single exact domain",
+			domains: []string{"example.com"},
+			allowed: []string{"example.com", "EXAMPLE.com"},
+			denied:  []string{"other.com", "sub.example.com"},
 		},
 		{
-			name:      "single wildcard domain",
-			domains:   []string{"*.example.com"},
-			wantLen:   0,
-			wantWCLen: 1,
+			name:    "single wildcard domain",
+			domains: []string{"*.example.com"},
+			allowed: []string{"a.example.com", "deep.a.example.com"},
+			denied:  []string{"example.com"},
 		},
 		{
-			name:      "mixed domains",
-			domains:   []string{"example.com", "*.test.org", "api.example.com", "*.example.com"},
-			wantLen:   2,
-			wantWCLen: 2,
+			name:    "mixed domains",
+			domains: []string{"example.com", "*.test.org", "api.example.com", "*.example.com"},
+			allowed: []string{"example.com", "api.example.com", "sub.test.org", "x.example.com"},
+			denied:  []string{"test.org", "example.net", "notexample.com"},
 		},
 		{
-			name:      "domains with whitespace",
-			domains:   []string{"  example.com  ", "  *.test.org  "},
-			wantLen:   1,
-			wantWCLen: 1,
+			name:    "domains with whitespace",
+			domains: []string{"  example.com  ", "  *.test.org  "},
+			allowed: []string{"example.com", "a.test.org"},
+			denied:  []string{"other.com"},
 		},
 		{
-			name:      "case insensitive",
-			domains:   []string{"EXAMPLE.com", "*.TEST.org"},
-			wantLen:   1,
-			wantWCLen: 1,
+			name:    "case insensitive",
+			domains: []string{"EXAMPLE.com", "*.TEST.org"},
+			allowed: []string{"example.com", "sub.test.org"},
+			denied:  []string{"test.org"},
 		},
 		{
-			name:      "empty strings are ignored",
-			domains:   []string{"", "example.com", ""},
-			wantLen:   1,
-			wantWCLen: 0,
+			name:    "empty strings are ignored",
+			domains: []string{"", "example.com", ""},
+			allowed: []string{"example.com"},
+			denied:  []string{""},
 		},
 	}
 
@@ -65,12 +65,15 @@ func TestNewDomainWhitelist(t *testing.T) {
 				t.Fatal("expected non-nil whitelist")
 			}
 
-			exact, wildcards := wl.domains()
-			if len(exact) != tt.wantLen {
-				t.Errorf("exact matches = %d, want %d", len(exact), tt.wantLen)
+			for _, host := range tt.allowed {
+				if !wl.IsAllowed(host) {
+					t.Errorf("IsAllowed(%q) = false, want true", host)
+				}
 			}
-			if len(wildcards) != tt.wantWCLen {
-				t.Errorf("wildcards = %d, want %d", len(wildcards), tt.wantWCLen)
+			for _, host := range tt.denied {
+				if wl.IsAllowed(host) {
+					t.Errorf("IsAllowed(%q) = true, want false", host)
+				}
 			}
 		})
 	}
@@ -129,83 +132,6 @@ func TestDomainWhitelist_Nil(t *testing.T) {
 	// Nil whitelist allows all domains
 	if !wl.IsAllowed("example.com") {
 		t.Error("nil whitelist should allow all domains")
-	}
-}
-
-func TestDomainWhitelist_Add(t *testing.T) {
-	wl := NewDomainWhitelist("example.com")
-
-	// Add exact domain
-	wl.add("newdomain.com")
-	if !wl.IsAllowed("newdomain.com") {
-		t.Error("expected newdomain.com to be allowed after Add")
-	}
-
-	// Add wildcard domain
-	wl.add("*.wildcard.org")
-	if !wl.IsAllowed("sub.wildcard.org") {
-		t.Error("expected sub.wildcard.org to be allowed after Add")
-	}
-
-	// Add empty string (should be ignored)
-	wl.add("")
-	if wl.IsAllowed("") {
-		t.Error("empty string should not be allowed")
-	}
-}
-
-func TestDomainWhitelist_Remove(t *testing.T) {
-	wl := NewDomainWhitelist("example.com", "*.test.org")
-
-	// Remove exact domain
-	wl.remove("example.com")
-	if wl.IsAllowed("example.com") {
-		t.Error("expected example.com to be removed")
-	}
-
-	// Remove wildcard domain
-	wl.remove("*.test.org")
-	if wl.IsAllowed("sub.test.org") {
-		t.Error("expected sub.test.org to be removed")
-	}
-
-	// Verify other domains still work
-	wl.add("other.com")
-	wl.remove("nonexistent.com")
-	if !wl.IsAllowed("other.com") {
-		t.Error("expected other.com to still be allowed")
-	}
-}
-
-func TestDomainWhitelist_Concurrency(t *testing.T) {
-	wl := NewDomainWhitelist("example.com")
-
-	// Concurrent reads and writes
-	done := make(chan bool)
-
-	// Writer goroutine
-	go func() {
-		for i := 0; i < 100; i++ {
-			wl.add("test.com")
-			wl.remove("test.com")
-		}
-		done <- true
-	}()
-
-	// Reader goroutines
-	for i := 0; i < 10; i++ {
-		go func() {
-			for j := 0; j < 100; j++ {
-				_ = wl.IsAllowed("example.com")
-				_ = wl.IsAllowed("test.com")
-			}
-			done <- true
-		}()
-	}
-
-	// Wait for all goroutines
-	for i := 0; i < 11; i++ {
-		<-done
 	}
 }
 
@@ -309,33 +235,6 @@ func BenchmarkDomainWhitelist_IsAllowed_Parallel(b *testing.B) {
 	})
 }
 
-func BenchmarkDomainWhitelist_Add(b *testing.B) {
-	wl := NewDomainWhitelist()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		wl.add("newdomain.com")
-	}
-}
-
-func BenchmarkDomainWhitelist_Remove(b *testing.B) {
-	// Pre-populate with many domains
-	domains := make([]string, 1000)
-	for i := 0; i < 1000; i++ {
-		domains[i] = "domain" + string(rune('0'+i%10)) + ".com"
-	}
-	wl := NewDomainWhitelist(domains...)
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		wl.remove(domains[i%len(domains)])
-	}
-}
-
 func BenchmarkNormalizeDomain(b *testing.B) {
 	testCases := []struct {
 		name   string
@@ -393,113 +292,43 @@ func TestDomainWhitelist_BoundaryConditions(t *testing.T) {
 	})
 }
 
-// TestDomainWhitelist_AddRemoveEdges covers the guard clauses and wildcard
-// arms of Add/Remove: nil receiver, empty/whitespace domain, wildcard
-// deduplication, and wildcard removal.
-func TestDomainWhitelist_AddRemoveEdges(t *testing.T) {
-	t.Run("nil receiver is a no-op", func(t *testing.T) {
-		var w *DomainWhitelist
-		w.add("example.com")    // must not panic
-		w.remove("example.com") // must not panic
-	})
+// ============================================================================
+// WHITELIST IDNA / PUNYCODE MATCHING (from the former domain_whitelist_idna_test.go)
+// ============================================================================
 
-	t.Run("empty and whitespace domains are ignored", func(t *testing.T) {
-		w := NewDomainWhitelist()
-		w.add("")
-		w.add("   ")
-		exact, _ := w.domains()
-		if len(exact) != 0 {
-			t.Errorf("empty/whitespace Add stored something: %v", exact)
-		}
-		w.remove("") // must not panic
-	})
+// A Unicode whitelist entry must match the punycode (xn--) form servers emit
+// in Location headers; before IDNA normalization the two spellings never
+// matched and allowed redirects were denied with no hint why.
+func TestDomainWhitelist_IDNAMatching(t *testing.T) {
+	// münchen.de ⇄ xn--mnchen-3ya.de (a well-known punycode pair).
+	w := NewDomainWhitelist("münchen.de")
 
-	t.Run("wildcard add is deduplicated", func(t *testing.T) {
-		w := NewDomainWhitelist()
-		w.add("*.example.com")
-		w.add("*.example.com") // second add must be a no-op
-		_, wildcards := w.domains()
-		if len(wildcards) != 1 || wildcards[0] != ".example.com" {
-			t.Errorf("wildcards = %v, want single [.example.com]", wildcards)
-		}
-	})
-
-	t.Run("bare dot wildcard is ignored", func(t *testing.T) {
-		w := NewDomainWhitelist()
-		w.add("*.") // pattern "." has len 1 → not stored
-		_, wildcards := w.domains()
-		if len(wildcards) != 0 {
-			t.Errorf("degenerate wildcard stored: %v", wildcards)
-		}
-	})
-
-	t.Run("wildcard remove", func(t *testing.T) {
-		w := NewDomainWhitelist()
-		w.add("*.example.com")
-		w.add("*.other.com")
-		w.remove("*.example.com")
-		_, wildcards := w.domains()
-		if len(wildcards) != 1 || wildcards[0] != ".other.com" {
-			t.Errorf("wildcards after remove = %v, want [.other.com]", wildcards)
-		}
-	})
-
-	t.Run("exact remove of absent domain is a no-op", func(t *testing.T) {
-		w := NewDomainWhitelist()
-		w.add("example.com")
-		w.remove("absent.com")
-		exact, _ := w.domains()
-		if len(exact) != 1 {
-			t.Errorf("exact = %v, want [example.com]", exact)
-		}
-	})
-}
-
-// TestConcurrentDomainWhitelist hammers add/remove/domains/IsAllowed
-// concurrently (run with -race): the whitelist's mutex discipline must keep
-// the sets consistent and every operation race-free. Migrated from the root
-// package's concurrency_test.go together with the unexporting of the
-// test-only mutators.
-func TestConcurrentDomainWhitelist(t *testing.T) {
-	dw := NewDomainWhitelist("example.com", "*.trusted.org")
-
-	const numGoroutines = 50
-	const opsPerGoroutine = 100
-
-	var wg sync.WaitGroup
-	wg.Add(numGoroutines)
-
-	var allowedCount int64
-	var deniedCount int64
-
-	for i := 0; i < numGoroutines; i++ {
-		go func(id int) {
-			defer wg.Done()
-			for j := 0; j < opsPerGoroutine; j++ {
-				// Concurrent add operations
-				domain := fmt.Sprintf("domain-%d-%d.com", id, j)
-				dw.add(domain)
-
-				// Concurrent IsAllowed checks
-				if dw.IsAllowed(domain) {
-					atomic.AddInt64(&allowedCount, 1)
-				} else {
-					atomic.AddInt64(&deniedCount, 1)
-				}
-
-				// Concurrent domains read
-				exact, wildcards := dw.domains()
-				_ = exact
-				_ = wildcards
-
-				// Concurrent remove operations
-				if j%10 == 0 {
-					dw.remove(domain)
-				}
-			}
-		}(i)
+	if !w.IsAllowed("xn--mnchen-3ya.de") {
+		t.Error("punycode form of a Unicode entry must be allowed")
 	}
-	wg.Wait()
+	if !w.IsAllowed("münchen.de") {
+		t.Error("Unicode form of its own entry must be allowed")
+	}
+	if w.IsAllowed("other.de") {
+		t.Error("unrelated domain must stay denied")
+	}
 
-	t.Logf("Domain whitelist test: %d allowed, %d denied", allowedCount, deniedCount)
+	// Wildcards normalize their label too: *.bücher.example matches
+	// subdomains of xn--bcher-kva.example, but not the apex.
+	ww := NewDomainWhitelist("*.bücher.example")
+	if !ww.IsAllowed("shop.xn--bcher-kva.example") {
+		t.Error("punycode subdomain of Unicode wildcard entry must be allowed")
+	}
+	if ww.IsAllowed("xn--bcher-kva.example") {
+		t.Error("apex must not match a *.wildcard (unchanged semantics)")
+	}
+
+	// All-ASCII behavior is byte-identical to before.
+	aw := NewDomainWhitelist("example.com", "*.trusted.org")
+	if !aw.IsAllowed("example.com") || !aw.IsAllowed("a.trusted.org") {
+		t.Error("ASCII entries must keep matching")
+	}
+	if aw.IsAllowed("trusted.org") || aw.IsAllowed("evil.com") {
+		t.Error("ASCII denials must keep denying")
+	}
 }

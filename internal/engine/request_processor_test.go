@@ -405,7 +405,7 @@ func TestRequestProcessor_BuildErrors(t *testing.T) {
 			expectError: true,
 		},
 		{
-			// Build normalizes an empty method to "GET" (request.go:633-635) —
+			// Build normalizes an empty method to "GET" (request.go:534-536) —
 			// this is intentional defaulting, not a validation gap.
 			name: "Empty method defaults to GET",
 			request: testRequestBuilder().
@@ -417,7 +417,7 @@ func TestRequestProcessor_BuildErrors(t *testing.T) {
 			wantMethod:  "GET",
 		},
 		{
-			// Build defaults a nil context to context.Background (request.go:637-639).
+			// Build defaults a nil context to context.Background (request.go:538-540).
 			name: "Nil context defaults to background",
 			request: testRequestBuilder().
 				Method("GET").

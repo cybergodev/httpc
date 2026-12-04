@@ -220,8 +220,10 @@ func isLoopbackRequest(req *http.Request) bool {
 // matches host. Shared by the platform detectors (Windows ProxyOverride,
 // macOS bypass domains): "<local>" matches dotless intranet hostnames (the
 // Windows default rule), "*.suffix" matches strict subdomains (the apex
-// itself is not included — list it separately), and any other entry matches
-// the host exactly. Comparison is case-insensitive.
+// itself is not included — list it separately), an entry containing any other
+// '*' matches the whole host as an anchored wildcard (the WinINET exception
+// forms "192.168.*" / "proxy-*.corp"), and a '*' free entry matches the host
+// exactly. Comparison is case-insensitive.
 //
 // A bare entry is EXACT-only — stricter than shouldUseProxyList's NO_PROXY
 // branch (bare = apex + subdomains, net/http convention) and matching the
@@ -238,9 +240,40 @@ func matchProxyBypassEntry(host, entry string) bool {
 		return !strings.Contains(host, ".")
 	case strings.HasPrefix(entry, "*."):
 		return strings.HasSuffix(host, entry[1:])
+	case strings.Contains(entry, "*"):
+		return matchBypassGlob(host, entry)
 	default:
 		return host == entry
 	}
+}
+
+// matchBypassGlob reports whether host matches pattern as an anchored
+// wildcard: each '*' matches any (possibly empty) run of characters and every
+// other byte matches literally. Covers bypass entries whose wildcard is not
+// name-leading — the WinINET LAN-exception spellings like "192.168.*" or
+// "10.*" — which the exact-match arm silently never matched, routing
+// explicitly excluded intranet hosts through the proxy.
+func matchBypassGlob(host, pattern string) bool {
+	parts := strings.Split(pattern, "*")
+	if !strings.HasPrefix(host, parts[0]) {
+		return false
+	}
+	pos := len(parts[0])
+	last := len(parts) - 1
+	for i := 1; i < last; i++ {
+		idx := strings.Index(host[pos:], parts[i])
+		if idx < 0 {
+			return false
+		}
+		pos += idx + len(parts[i])
+	}
+	// The final segment must be a suffix starting at or after the position
+	// the middle segments already consumed (stars may match empty).
+	tail := parts[last]
+	if len(host)-len(tail) < pos {
+		return false
+	}
+	return strings.HasSuffix(host, tail)
 }
 
 // matchBypassCIDR (IP/CIDR bypass entries) lives in proxy_darwin.go: only

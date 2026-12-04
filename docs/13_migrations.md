@@ -9,8 +9,8 @@ catches every rename in this guide.
 ## Upgrading from v1.6.x to v1.7.x
 
 No breaking changes — v1.7.x is additive (package-level routing options,
-`PresetNames()`, proxied-target SSRF guard, fingerprint-path SSRF parity).
-If you skipped the v1.6.x config restructure, do that migration first (below).
+proxied-target SSRF guard, fingerprint-path SSRF parity). If you skipped the
+v1.6.x config restructure, do that migration first (below).
 
 ## Upgrading from v1.5.x to v1.6.x
 
@@ -43,8 +43,8 @@ cfg := httpc.Config{
 client, err := httpc.New(cfg)          // New(cfg Config)
 ```
 
-`NewDomain(baseURL, config ...*Config)` → `NewDomain(baseURL, config ...Config)`
-for the same reason.
+`NewDomain(baseURL string, cfg *Config)` → `NewDomain(baseURL string, cfg Config)`
+for the same reason — a single required value parameter, not a variadic.
 
 ### Request defaults moved to `Config.Defaults` (v1.6.1)
 
@@ -71,10 +71,10 @@ POST/PATCH are no longer retried by default. Opt in per call with
 `cfg.Retry.RetryNonIdempotent = true`. Idempotent methods (GET/PUT/DELETE/...)
 keep retrying.
 
-### Go minimum raised (v1.6.3: 1.26)
+### Go minimum raised (v1.6.3: 1.26; v1.7.x: 1.27)
 
 `golang.org/x/sys` requires it; the `go` directive in `go.mod` is the source
-of truth for your toolchain.
+of truth for your toolchain (currently `go 1.27`).
 
 ## Upgrading within v1.5.x
 

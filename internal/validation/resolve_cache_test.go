@@ -27,10 +27,10 @@ func newStubbedCache(t *testing.T, ttl time.Duration, max int) (*ResolveCache, *
 func TestResolveCache_TTLAndHits(t *testing.T) {
 	c, calls, setNow, lookup := newStubbedCache(t, time.Minute, 16)
 
-	if _, err := c.Filtered(context.Background(), "Host.Example.com", nil, 0, lookup); err != nil {
+	if _, err := c.Filtered(context.Background(), "Host.Example.com", nil, false, 0, lookup); err != nil {
 		t.Fatalf("first lookup: %v", err)
 	}
-	allowed, err := c.Filtered(context.Background(), "Host.Example.com", nil, 0, lookup)
+	allowed, err := c.Filtered(context.Background(), "Host.Example.com", nil, false, 0, lookup)
 	if err != nil {
 		t.Fatalf("hit lookup: %v", err)
 	}
@@ -40,7 +40,7 @@ func TestResolveCache_TTLAndHits(t *testing.T) {
 	// A different spelling of the same DNS name is a DIFFERENT key: keys must
 	// never be case-folded (Unicode ToLower aliases distinct DNS names —
 	// e.g. "İ.example" onto "i.example" — sharing a security verdict).
-	if _, err := c.Filtered(context.Background(), "host.example.com", nil, 0, lookup); err != nil {
+	if _, err := c.Filtered(context.Background(), "host.example.com", nil, false, 0, lookup); err != nil {
 		t.Fatalf("second spelling: %v", err)
 	}
 	if *calls != 2 {
@@ -53,14 +53,14 @@ func TestResolveCache_TTLAndHits(t *testing.T) {
 	// Expiry re-resolves.
 	base := time.Now()
 	setNow(base)
-	if _, err := c.Filtered(context.Background(), "host.example.com", nil, 0, lookup); err != nil {
+	if _, err := c.Filtered(context.Background(), "host.example.com", nil, false, 0, lookup); err != nil {
 		t.Fatalf("within TTL: %v", err)
 	}
 	if *calls != 2 {
 		t.Errorf("lookups within TTL = %d, want 2", *calls)
 	}
 	setNow(base.Add(2 * time.Minute))
-	if _, err := c.Filtered(context.Background(), "host.example.com", nil, 0, lookup); err != nil {
+	if _, err := c.Filtered(context.Background(), "host.example.com", nil, false, 0, lookup); err != nil {
 		t.Fatalf("after TTL: %v", err)
 	}
 	if *calls != 3 {
@@ -76,7 +76,7 @@ func TestResolveCache_ErrorNotCached(t *testing.T) {
 	failing := func(context.Context, string) ([]net.IPAddr, error) {
 		return nil, errors.New("resolver down")
 	}
-	if _, err := c.Filtered(context.Background(), "flaky.example.com", nil, 0, failing); err == nil {
+	if _, err := c.Filtered(context.Background(), "flaky.example.com", nil, false, 0, failing); err == nil {
 		t.Fatal("resolver error must surface")
 	}
 	if len(c.entries) != 0 {
@@ -85,7 +85,7 @@ func TestResolveCache_ErrorNotCached(t *testing.T) {
 	ok := func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
 	}
-	if _, err := c.Filtered(context.Background(), "flaky.example.com", nil, 0, ok); err != nil {
+	if _, err := c.Filtered(context.Background(), "flaky.example.com", nil, false, 0, ok); err != nil {
 		t.Fatalf("recovery lookup: %v", err)
 	}
 }
@@ -102,7 +102,7 @@ func TestResolveCache_BlockedVerdictCached(t *testing.T) {
 		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
 	}
 	for range 2 {
-		allowed, err := c.Filtered(context.Background(), "blocked.example.com", nil, 0, loopback)
+		allowed, err := c.Filtered(context.Background(), "blocked.example.com", nil, false, 0, loopback)
 		if err != nil {
 			t.Fatalf("blocked lookup: %v", err)
 		}
@@ -124,7 +124,7 @@ func TestResolveCache_CapacityRefusesNew(t *testing.T) {
 	base := time.Now()
 	setNow(base)
 	for _, host := range []string{"a.example.com", "b.example.com"} {
-		if _, err := c.Filtered(context.Background(), host, nil, 0, lookup); err != nil {
+		if _, err := c.Filtered(context.Background(), host, nil, false, 0, lookup); err != nil {
 			t.Fatalf("%s: %v", host, err)
 		}
 	}
@@ -133,7 +133,7 @@ func TestResolveCache_CapacityRefusesNew(t *testing.T) {
 	// dropped rather than blocking admission.
 	setNow(base.Add(2 * time.Minute))
 	for _, host := range []string{"c.example.com", "d.example.com"} {
-		if _, err := c.Filtered(context.Background(), host, nil, 0, lookup); err != nil {
+		if _, err := c.Filtered(context.Background(), host, nil, false, 0, lookup); err != nil {
 			t.Fatalf("%s: %v", host, err)
 		}
 	}
@@ -143,7 +143,7 @@ func TestResolveCache_CapacityRefusesNew(t *testing.T) {
 
 	// At capacity with live entries: a new host resolves but is not stored.
 	before := *calls
-	if _, err := c.Filtered(context.Background(), "e.example.com", nil, 0, lookup); err != nil {
+	if _, err := c.Filtered(context.Background(), "e.example.com", nil, false, 0, lookup); err != nil {
 		t.Fatalf("overflow lookup: %v", err)
 	}
 	if *calls != before+1 {
@@ -161,13 +161,13 @@ func TestResolveCache_CapacityRefusesNew(t *testing.T) {
 // why.
 func TestResolveCache_SharedSliceReadOnly(t *testing.T) {
 	c, _, _, lookup := newStubbedCache(t, time.Minute, 16)
-	first, err := c.Filtered(context.Background(), "shared.example.com", nil, 0, lookup)
+	first, err := c.Filtered(context.Background(), "shared.example.com", nil, false, 0, lookup)
 	if err != nil {
 		t.Fatalf("first lookup: %v", err)
 	}
 	first[0] = net.ParseIP("10.0.0.1") // a misbehaving caller
 
-	second, err := c.Filtered(context.Background(), "shared.example.com", nil, 0, lookup)
+	second, err := c.Filtered(context.Background(), "shared.example.com", nil, false, 0, lookup)
 	if err != nil {
 		t.Fatalf("hit lookup: %v", err)
 	}

@@ -100,6 +100,15 @@ type ConnectionConfig struct {
 
 	// EnableSystemProxy enables automatic detection of system proxy settings.
 	// Default: false.
+	//
+	// Detection reads a STATIC system proxy: environment variables
+	// (HTTP_PROXY/HTTPS_PROXY/NO_PROXY), the Windows registry's
+	// ProxyEnable/ProxyServer, or macOS's per-service Web/Secure Web Proxy.
+	// PAC scripts ("Use automatic configuration script", AutoConfigURL) and
+	// WPAD ("Automatically detect settings") are NOT evaluated — when only
+	// those are configured, no proxy is detected and requests connect
+	// directly. Set ProxyURL (or the environment variables) explicitly on
+	// PAC-only networks.
 	EnableSystemProxy bool
 
 	// ProxyPool specifies a list of proxy servers for rotation. When set,
@@ -161,10 +170,9 @@ type ConnectionConfig struct {
 	// proxy — blocks are often target-specific (a proxy blocked on one site may
 	// work fine on another). Requires Retry.MaxRetries > 0 to take effect,
 	// except that a ProxyPool larger than 1 raises the budget to
-	// len(ProxyPool)-1 even from an explicit 0 (see calculateMaxRetries in
-	// config_convert.go). Note: the codes become retryable regardless of
-	// whether a proxy is configured — with no proxy pool each retry re-hits
-	// the same server.
+	// len(ProxyPool)-1 even from an explicit 0. Note: the codes become
+	// retryable regardless of whether a proxy is configured — with no proxy
+	// pool each retry re-hits the same server.
 	// Default: nil.
 	ProxyRotateOnStatus []int
 
@@ -184,9 +192,11 @@ type ConnectionConfig struct {
 	//     ProxyRotatePerRequest alone does NOT prevent the sharing: rotation
 	//     indexes repeat every pool-size requests, and its idle-connection
 	//     drain only reaches connections that are no longer in flight.
-	//   - Connection limits (MaxConnsPerHost, MaxIdleConnsPerHost) apply per
-	//     proxy transport; the process-wide ceiling becomes limit × pool
-	//     size. MaxTotalConns still caps all dials globally.
+	//   - The public connection limit (MaxConnsPerHost) applies per proxy
+	//     transport, and per-host idle connections are derived from it; the
+	//     process-wide ceiling becomes limit × pool size. An internal
+	//     process-wide dial ceiling (default 1000) caps all connections
+	//     regardless.
 	//
 	// Requires EnableHTTP2 (the combination is rejected by ValidateConfig)
 	// and a ProxyPool with more than one entry and no ProxyURL; it has no
@@ -367,6 +377,28 @@ type SecurityConfig struct {
 	// not just private IP blocking. Use SSRFExemptCIDRs for selective allowlisting instead.
 	AllowPrivateIPs bool
 
+	// DisablePerRequestSSRFOverride locks the client's SSRF posture: per-request
+	// WithAllowPrivateIPs overrides are ignored entirely, in BOTH directions —
+	// WithAllowPrivateIPs(true) no longer permits private targets, and
+	// WithAllowPrivateIPs(false) on an AllowPrivateIPs=true client no longer
+	// tightens it. Default: false (the per-request override is honored). Set
+	// true in security-sensitive services so request handlers cannot relax the
+	// configured SSRF policy for a single call.
+	DisablePerRequestSSRFOverride bool
+
+	// BlockBenchmarkRange additionally treats 198.18.0.0/15 (the RFC 2544
+	// benchmarking range) as blocked in every SSRF layer (URL validation,
+	// dial validation, proxied-target guard, TLS-fingerprint pre-flight).
+	//
+	// Default: false — Clash/Surge-style proxy tools allocate their fake-IP
+	// pool in that range, and blocking it by default would break those
+	// setups. Enable it when the runtime does NOT run such a tool: in
+	// enterprise networks 198.18.0.0/15 can be real internal infrastructure
+	// that would otherwise bypass SSRF filtering entirely. The range stays
+	// exemptable via SSRFExemptCIDRs when individual hosts must remain
+	// reachable with this flag set.
+	BlockBenchmarkRange bool
+
 	// SSRFExemptCIDRs specifies CIDR ranges exempted from SSRF blocking.
 	// When AllowPrivateIPs is false, IPs matching these CIDRs are still allowed.
 	// Useful for VPN/Tailscale (100.64.0.0/10) or VPC (10.0.0.0/8) access.
@@ -462,7 +494,7 @@ type RetryConfig struct {
 	// disable — except when ProxyRotateOnStatus or ProxyRotatePerRequest is
 	// configured with a ProxyPool larger than 1: the budget is then raised to
 	// len(ProxyPool)-1 so every proxy is tried at least once, even from an
-	// explicit 0 (see calculateMaxRetries in config_convert.go).
+	// explicit 0.
 	MaxRetries int
 
 	// Delay is the initial retry delay. Default: 1s.
@@ -479,6 +511,12 @@ type RetryConfig struct {
 	// disabled through this field (the config conversion replaces 0 with the
 	// default before the engine sees it).
 	MaxRetryDelay time.Duration
+
+	// MaxRetryBodySize caps the retry pre-buffer of io.Reader bodies in
+	// bytes: the engine buffers such bodies once (up to this cap) so retries
+	// can replay them. Default: 0 (100MB). Negative values are rejected by
+	// ValidateConfig.
+	MaxRetryBodySize int64
 
 	// RetryNonIdempotent allows retrying non-idempotent methods (POST, PATCH,
 	// and custom methods). Default: false — such requests execute exactly
@@ -685,6 +723,11 @@ type FormData = types.FormData
 // Alias for types.FileData to avoid importing the internal package.
 type FileData = types.FileData
 
+// StreamFileData is one streamed multipart file upload (an io.Reader or a
+// file path as the content source). Alias for types.StreamFileData; see that
+// type's doc for the retry/redirect semantics of each source kind.
+type StreamFileData = types.StreamFileData
+
 // RequestReader provides read-only access to request data.
 // Alias for types.RequestReader to avoid importing the internal package.
 type RequestReader = types.RequestReader
@@ -777,18 +820,19 @@ func DefaultConfig() Config {
 			DoHCacheTTL:       5 * time.Minute,
 		},
 		Security: SecurityConfig{
-			TLSConfig:               nil,
-			MinTLSVersion:           tls.VersionTLS12,
-			MaxTLSVersion:           tls.VersionTLS13,
-			InsecureSkipVerify:      false,
-			MaxResponseBodySize:     10 * 1024 * 1024,  // 10MB
-			MaxDecompressedBodySize: 100 * 1024 * 1024, // 100MB
-			AllowPrivateIPs:         false,
-			ValidateURL:             true,
-			ValidateHeaders:         true,
-			StrictContentLength:     true,
-			FollowRedirects:         true,
-			MaxRedirects:            10,
+			TLSConfig:                     nil,
+			MinTLSVersion:                 tls.VersionTLS12,
+			MaxTLSVersion:                 tls.VersionTLS13,
+			InsecureSkipVerify:            false,
+			MaxResponseBodySize:           10 * 1024 * 1024,  // 10MB
+			MaxDecompressedBodySize:       100 * 1024 * 1024, // 100MB
+			AllowPrivateIPs:               false,
+			DisablePerRequestSSRFOverride: false,
+			ValidateURL:                   true,
+			ValidateHeaders:               true,
+			StrictContentLength:           true,
+			FollowRedirects:               true,
+			MaxRedirects:                  10,
 		},
 		Retry: RetryConfig{
 			MaxRetries:         3,
@@ -796,6 +840,7 @@ func DefaultConfig() Config {
 			BackoffFactor:      2.0,
 			EnableJitter:       true,
 			MaxRetryDelay:      30 * time.Second,
+			MaxRetryBodySize:   100 * 1024 * 1024,
 			RetryNonIdempotent: false,
 			CustomPolicy:       nil,
 		},
@@ -943,6 +988,11 @@ func ValidateConfig(cfg *Config) error {
 			return fmt.Errorf("%w: %s must be a tls.VersionTLS* constant (TLS 1.0-1.3), got %d", ErrInvalidSecurity, v.name, v.value)
 		}
 	}
+	// TLS 1.0/1.1 are deprecated (RFC 8996): reject an explicit floor below
+	// TLS 1.2 at construction instead of surfacing handshake-time weaknesses.
+	if cfg.Security.MinTLSVersion != 0 && cfg.Security.MinTLSVersion < tls.VersionTLS12 {
+		return fmt.Errorf("%w: Security.MinTLSVersion (%s) is below the supported floor (TLS 1.2); TLS 1.0/1.1 are deprecated (RFC 8996)", ErrInvalidSecurity, tls.VersionName(cfg.Security.MinTLSVersion))
+	}
 	// Parse each CIDR solely to validate it here; parseSSRFExemptCIDRs
 	// re-parses after copyConfig to build the engine-side cache. The double
 	// parse is accepted: ValidateConfig must work standalone, and this runs
@@ -1007,6 +1057,9 @@ func ValidateConfig(cfg *Config) error {
 	}
 	if cfg.Retry.MaxRetryDelay < 0 || cfg.Retry.MaxRetryDelay > maxTimeout {
 		return fmt.Errorf("%w: Retry.MaxRetryDelay must be 0-%v, got %v", ErrInvalidRetry, maxTimeout, cfg.Retry.MaxRetryDelay)
+	}
+	if cfg.Retry.MaxRetryBodySize < 0 {
+		return fmt.Errorf("%w: Retry.MaxRetryBodySize must be >= 0, got %d", ErrInvalidRetry, cfg.Retry.MaxRetryBodySize)
 	}
 
 	// Validate request defaults
@@ -1098,6 +1151,8 @@ func (c *Config) String() string {
 	}
 	b.WriteString(", AllowPrivateIPs: ")
 	b.WriteString(strconv.FormatBool(c.Security.AllowPrivateIPs))
+	b.WriteString(", DisablePerRequestSSRFOverride: ")
+	b.WriteString(strconv.FormatBool(c.Security.DisablePerRequestSSRFOverride))
 	b.WriteString(", CertPinning: ")
 	if c.Security.CertificatePinner != nil {
 		b.WriteString("<configured>")

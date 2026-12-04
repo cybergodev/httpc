@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -833,6 +834,12 @@ func TestRequestApply(t *testing.T) {
 	src.SetMaxRedirects(&mr)
 	src.SetAllowPrivateIPs(&ap)
 	src.SetStreamBody(true)
+	// The dynamic auth hook uses the interface-facing Mutator bridge pair —
+	// exercise both it and the concrete accessor Apply forwards.
+	src.SetAuthFuncMutator(func(m types.RequestMutator) error {
+		m.SetHeader("Authorization", "Bearer apply-test")
+		return nil
+	})
 
 	dst := &Request{}
 	dst.Apply(src)
@@ -863,6 +870,17 @@ func TestRequestApply(t *testing.T) {
 	}
 	if !dst.StreamBody() {
 		t.Error("streamBody not forwarded")
+	}
+	if dst.AuthFunc() == nil {
+		t.Fatal("authFunc not forwarded by Apply (middleware forwarding would silently drop it)")
+	}
+	if bridge := dst.AuthFuncMutator(); bridge == nil {
+		t.Fatal("AuthFuncMutator bridge must return a callable for a set hook")
+	} else if err := bridge(dst); err != nil {
+		t.Fatalf("bridge invoke: %v", err)
+	}
+	if dst.Headers()["Authorization"] != "Bearer apply-test" {
+		t.Errorf("auth hook did not write its header: %v", dst.Headers())
 	}
 
 	// Ownership transfer: pooled maps must be detached from src so a later
@@ -1782,6 +1800,43 @@ func TestExecuteWithRetry_StreamingBodyOverRetryBufferLimit(t *testing.T) {
 	}
 }
 
+// TestExecuteWithRetry_RetryBodyCapConfigurable pins Config.MaxRetryBodySize:
+// a configured cap replaces the 100MB default and is reflected in the error
+// message.
+func TestExecuteWithRetry_RetryBodyCapConfigurable(t *testing.T) {
+	mock := newMockTransport(200, "never reached")
+
+	client, err := NewClient(&Config{
+		Timeout:          30 * time.Second,
+		MaxRetries:       1,
+		RetryDelay:       time.Millisecond,
+		BackoffFactor:    1.0,
+		UserAgent:        "test/1.0",
+		MaxRetryBodySize: 1024,
+		Connection:       connection.Config{AllowPrivateIPs: true},
+	}, withMockTransport(mock))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	bodyOption := func(r types.RequestMutator) error {
+		r.SetBody(infiniteReader{})
+		return nil
+	}
+
+	_, err = client.Request(backgroundCtx, "GET", "https://example.com", bodyOption)
+	if err == nil {
+		t.Fatal("expected error for body over the configured cap, got nil")
+	}
+	if !strings.Contains(err.Error(), "exceeding 1024 bytes") {
+		t.Errorf("error should reflect the configured cap, got: %v", err)
+	}
+	if got := mock.GetCallCount(); got != 0 {
+		t.Errorf("transport calls = %d, want 0 (fail before the first attempt)", got)
+	}
+}
+
 // readSpyReader records whether the retry loop touched the body reader.
 type readSpyReader struct {
 	reads int
@@ -2219,4 +2274,408 @@ func TestClient_MockTransportRetry(t *testing.T) {
 			t.Errorf("Expected 1 attempt, got %d", resp.Attempts())
 		}
 	})
+}
+
+// ============================================================================
+// REQUEST BODY CONTENT-LENGTH & READER REPLAY
+// (from the former request_contentlength_test.go)
+// ============================================================================
+
+// TestClient_ReaderBodyContentLength pins net/http (http.NewRequest) parity
+// for io.Reader bodies: the three concrete replayable reader types carry a
+// knowable length, so the request goes out with Content-Length instead of
+// Transfer-Encoding: chunked — servers, proxies, and request-signing schemes
+// that reject (or sign over) chunked uploads expect the stdlib wire shape.
+// The MaxRequestBodySize limit-reader wrap hides the concrete type and with
+// it the authoritative length, so those requests stay chunked.
+func TestClient_ReaderBodyContentLength(t *testing.T) {
+	const payload = "reader-body-payload"
+	tests := []struct {
+		name             string
+		body             func() io.Reader
+		maxRequestBodySz int64
+		wantLen          int64
+		wantChunked      bool
+	}{
+		{
+			name:        "strings.Reader sends Content-Length",
+			body:        func() io.Reader { return strings.NewReader(payload) },
+			wantLen:     int64(len(payload)),
+			wantChunked: false,
+		},
+		{
+			name:        "bytes.Reader sends Content-Length",
+			body:        func() io.Reader { return bytes.NewReader([]byte(payload)) },
+			wantLen:     int64(len(payload)),
+			wantChunked: false,
+		},
+		{
+			name:        "bytes.Buffer sends Content-Length",
+			body:        func() io.Reader { return bytes.NewBufferString(payload) },
+			wantLen:     int64(len(payload)),
+			wantChunked: false,
+		},
+		{
+			name: "limit-reader wrap stays chunked",
+			body: func() io.Reader { return strings.NewReader(payload) },
+			// Above the payload size: the limit reader wraps but never trips;
+			// its presence alone must switch the wire to chunked.
+			maxRequestBodySz: int64(len(payload)) + 8,
+			wantLen:          -1,
+			wantChunked:      true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotChunked := len(r.TransferEncoding) > 0 && r.TransferEncoding[0] == "chunked"
+				if r.ContentLength != tt.wantLen {
+					t.Errorf("server saw Content-Length = %d, want %d", r.ContentLength, tt.wantLen)
+				}
+				if gotChunked != tt.wantChunked {
+					t.Errorf("server saw Transfer-Encoding = %v, wantChunked = %t", r.TransferEncoding, tt.wantChunked)
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			config := &Config{
+				Timeout:            30 * time.Second,
+				MaxRetries:         0, // fast path: the raw reader reaches Build unwrapped
+				UserAgent:          "test-client/1.0",
+				MaxRequestBodySize: tt.maxRequestBodySz,
+				Connection:         connection.Config{AllowPrivateIPs: true},
+			}
+			client, err := NewClient(config)
+			if err != nil {
+				t.Fatalf("NewClient failed: %v", err)
+			}
+			defer func() { _ = client.Close() }()
+
+			body := tt.body()
+			resp, err := client.Request(context.Background(), http.MethodPost, server.URL,
+				func(r types.RequestMutator) error {
+					r.SetBody(body)
+					return nil
+				})
+			if err != nil {
+				t.Fatalf("Request failed: %v", err)
+			}
+			if resp.StatusCode() != http.StatusOK {
+				t.Errorf("status = %d, want 200", resp.StatusCode())
+			}
+		})
+	}
+}
+
+// TestClient_RetryBufferedReaderKeepsContentType: enabling retries buffers a
+// raw-reader body to []byte, which used to flip the wire Content-Type from
+// none to application/octet-stream (Build's []byte auto-detection). The
+// buffered body keeps the raw-reader contract — no automatic Content-Type —
+// so the wire is identical with retries on or off.
+func TestClient_RetryBufferedReaderKeepsContentType(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			t.Errorf("server saw Content-Type = %q, want none (raw-reader contract)", ct)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	config := &Config{
+		Timeout:    30 * time.Second,
+		MaxRetries: 1, // slow path: the reader is buffered to []byte before the loop
+		UserAgent:  "test-client/1.0",
+		Connection: connection.Config{AllowPrivateIPs: true},
+	}
+	client, err := NewClient(config)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	resp, err := client.Request(context.Background(), http.MethodPost, server.URL,
+		func(r types.RequestMutator) error {
+			r.SetBody(strings.NewReader("payload"))
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("Request failed: %v", err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		t.Errorf("status = %d, want 200", resp.StatusCode())
+	}
+}
+
+// TestClient_NilReaderBodyRejected: a typed-nil io.Reader body
+// ((*bytes.Reader)(nil)) must surface as a request error on BOTH paths —
+// the fast path previously dereferenced it inside net/http's writeLoop
+// goroutine (process crash), and the retry path panicked in io.ReadAll on
+// the caller's stack.
+func TestClient_NilReaderBodyRejected(t *testing.T) {
+	for _, retries := range []int{0, 1} {
+		config := &Config{
+			Timeout:    30 * time.Second,
+			MaxRetries: retries,
+			UserAgent:  "test-client/1.0",
+			Connection: connection.Config{AllowPrivateIPs: true},
+		}
+		client, err := NewClient(config)
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		_, err = client.Request(context.Background(), http.MethodPost, "http://127.0.0.1:1/x",
+			func(r types.RequestMutator) error {
+				r.SetBody((*bytes.Reader)(nil))
+				return nil
+			})
+		if err == nil {
+			t.Errorf("MaxRetries=%d: expected nil-reader rejection, got nil", retries)
+		} else if !strings.Contains(err.Error(), "nil io.Reader") {
+			t.Errorf("MaxRetries=%d: error should name the nil reader, got: %v", retries, err)
+		}
+		_ = client.Close()
+	}
+}
+
+// TestTransferCancelOwnership_ChainsOntoExistingCancel pins the defensive
+// chain branch (B2): when the streaming path already stored a per-attempt
+// cancelFunc, ownership transfer must chain inner+outer instead of
+// overwriting — overwriting would orphan the inner cancel and pin its timer.
+// The branch is unreachable through the public flow (the retry budget makes
+// the per-attempt streamCancel nil), so it is exercised by direct
+// construction, mirroring response_body_lifecycle_test.go's pattern.
+func TestTransferCancelOwnership_ChainsOntoExistingCancel(t *testing.T) {
+	resp := getResponse()
+	resp.rawBodyReader = io.NopCloser(strings.NewReader("stream"))
+
+	var innerCalled, outerCalled bool
+	inner := func() { innerCalled = true }
+	outer := func() { outerCalled = true }
+	resp.cancelFunc = inner // the per-attempt cancel the chain branch must preserve
+	overallCancel := context.CancelFunc(outer)
+
+	transferCancelOwnership(resp, &overallCancel)
+
+	if overallCancel != nil {
+		t.Error("*overallCancel must be nil after ownership transfer (retry defer must not fire)")
+	}
+	if resp.cancelFunc == nil {
+		t.Fatal("cancelFunc must be set after transfer")
+	}
+	resp.cancelFunc()
+	if !innerCalled || !outerCalled {
+		t.Errorf("chained cancel must call both: inner=%v outer=%v", innerCalled, outerCalled)
+	}
+	ReleaseResponse(resp)
+}
+
+// TestTransferCancelOwnership_PlainAssignmentOnStreamingRetry pins branch B3
+// through the public path: a streaming response under a retry budget gets the
+// overall cancel MOVED into resp.cancelFunc (not nil), so the deferred
+// cancel in executeWithRetry cannot kill the stream before ReleaseResponse.
+func TestTransferCancelOwnership_PlainAssignmentOnStreamingRetry(t *testing.T) {
+	client, err := NewClient(&Config{
+		Timeout:    5 * time.Second,
+		MaxRetries: 1, // GET is idempotent: retry slow path runs
+		RetryDelay: time.Millisecond,
+		Connection: connection.Config{AllowPrivateIPs: true},
+	}, withMockTransport(newMockTransport(200, "streamed body")))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	streamOption := func(r types.RequestMutator) error {
+		r.SetStreamBody(true)
+		return nil
+	}
+	resp, err := client.Request(backgroundCtx, "GET", "https://example.com", streamOption)
+	if err != nil {
+		t.Fatalf("streaming request failed: %v", err)
+	}
+	if resp.RawBodyReader() == nil {
+		ReleaseResponse(resp)
+		t.Fatal("streaming response must expose a raw body reader")
+	}
+	if resp.cancelFunc == nil {
+		ReleaseResponse(resp)
+		t.Fatal("cancelFunc must be non-nil: overall cancel ownership transferred on the retry path (B3)")
+	}
+	ReleaseResponse(resp) // must invoke the transferred cancel without panic
+}
+
+// TestAttachProxyContext_Branches covers every branch of the proxy-context
+// assembly point: no-pool passthrough (rec nil, ctx untouched), nil-ctx
+// normalization, recorder attachment + rotation seeding with a pool,
+// ProxyURL-without-pool (seed.ok=false), and rotate=false skipping the seed.
+// Mock-transport clients cannot reach these branches (their pool is nil), so
+// attachProxyContext is driven directly on real-pool clients.
+func TestAttachProxyContext_Branches(t *testing.T) {
+	poolCfg := &Config{
+		Timeout:               time.Second,
+		ProxyRotatePerRequest: true,
+		Connection:            connection.Config{ProxyPool: []string{"http://127.0.0.1:1", "http://127.0.0.1:2"}},
+	}
+	cPool, err := NewClient(poolCfg)
+	if err != nil {
+		t.Fatalf("NewClient(pool): %v", err)
+	}
+	defer func() { _ = cPool.Close() }()
+
+	t.Run("no pool passes ctx through untouched", func(t *testing.T) {
+		cDirect, err := NewClient(&Config{Timeout: time.Second}, withMockTransport(newMockTransport(200, "ok")))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = cDirect.Close() }()
+		var nilCtx context.Context // typed nil: the passthrough must leave it untouched
+		ctx, rec, seed := cDirect.attachProxyContext(nilCtx, true)
+		if ctx != nil || rec != nil || seed.ok || seed.baseIdx != 0 {
+			t.Errorf("no-pool passthrough: ctx=%v rec=%v seed=%+v, want nil/nil/zero", ctx, rec, seed)
+		}
+	})
+
+	t.Run("nil ctx normalized and recorder attached", func(t *testing.T) {
+		var nilCtx context.Context // typed nil: exercises the backgroundCtx normalization branch
+		ctx, rec, seed := cPool.attachProxyContext(nilCtx, true)
+		if ctx == nil {
+			t.Fatal("nil ctx must be normalized to backgroundCtx")
+		}
+		if rec == nil {
+			t.Fatal("recorder must be attached when a proxy is configured")
+		}
+		if !seed.ok {
+			t.Error("pool rotation seed must reserve (ok=true)")
+		}
+		if seed.baseIdx < 0 || seed.baseIdx > 1 {
+			t.Errorf("baseIdx = %d, want within pool bounds [0,1]", seed.baseIdx)
+		}
+	})
+
+	t.Run("ProxyURL without pool seeds ok=false", func(t *testing.T) {
+		cURL, err := NewClient(&Config{
+			Timeout:    time.Second,
+			Connection: connection.Config{ProxyURL: "http://127.0.0.1:1"},
+		})
+		if err != nil {
+			t.Fatalf("NewClient(url): %v", err)
+		}
+		defer func() { _ = cURL.Close() }()
+		_, rec, seed := cURL.attachProxyContext(context.Background(), true)
+		if rec == nil {
+			t.Fatal("recorder must be attached for a manual ProxyURL")
+		}
+		if seed.ok {
+			t.Error("NextProxyIndex without a pool must return ok=false")
+		}
+	})
+
+	t.Run("rotate=false skips seed reservation", func(t *testing.T) {
+		_, rec, seed := cPool.attachProxyContext(context.Background(), false)
+		if rec == nil {
+			t.Fatal("recorder must be attached regardless of rotation")
+		}
+		if seed.ok || seed.baseIdx != 0 {
+			t.Errorf("rotate=false must not reserve: seed=%+v", seed)
+		}
+	})
+}
+
+// TestNewClient_ConnectionPoolConstructionError pins the pool-construction
+// failure branch: an invalid Connection.ProxyURL reaches NewPoolManager's
+// ValidateProxyURL (engine NewClient deliberately does not pre-validate) and
+// must surface wrapped, not silently degrade to a pool-less client.
+func TestNewClient_ConnectionPoolConstructionError(t *testing.T) {
+	cfg := &Config{Connection: connection.Config{ProxyURL: "ftp://proxy.example.com:8080"}}
+	client, err := NewClient(cfg)
+	if err == nil {
+		if client != nil {
+			_ = client.Close() // best-effort: unexpected success
+		}
+		t.Fatal("invalid ProxyURL must fail pool construction")
+	}
+	if !strings.Contains(err.Error(), "failed to create connection pool") {
+		t.Errorf("error = %v, want wrapping \"failed to create connection pool\"", err)
+	}
+}
+
+// TestCaptureRequestHeaders_Boundaries covers the nil-request return, the
+// nil-Header materialization (ownership transfer leaves req.Header nil), and
+// the Content-Length synthesis for a positive body length.
+func TestCaptureRequestHeaders_Boundaries(t *testing.T) {
+	if got := captureRequestHeaders(nil); got != nil {
+		t.Errorf("captureRequestHeaders(nil) = %v, want nil", got)
+	}
+
+	req := &http.Request{} // Header nil
+	h := captureRequestHeaders(req)
+	if h == nil {
+		t.Fatal("nil Header must be materialized, got nil")
+	}
+	if req.Header != nil {
+		t.Error("ownership transfer must leave req.Header nil")
+	}
+
+	req = &http.Request{Header: http.Header{}, ContentLength: 42}
+	h = captureRequestHeaders(req)
+	if got := h.Get("Content-Length"); got != "42" {
+		t.Errorf("Content-Length = %q, want \"42\"", got)
+	}
+}
+
+// TestDrainAndCloseBody_Boundaries pins the drain clamp: a nil body is a
+// no-op, and MaxResponseBodySize below defaultMaxDrain tightens the drain cap
+// while the body is still closed exactly once.
+func TestDrainAndCloseBody_Boundaries(t *testing.T) {
+	c := &Client{config: &Config{}} // no MaxResponseBodySize: default drain cap
+
+	c.drainAndCloseBody(nil) // must not panic
+
+	closed := false
+	body := io.NopCloser(strings.NewReader(strings.Repeat("x", 100)))
+	tracking := struct {
+		io.Reader
+		io.Closer
+	}{body, closerFunc(func() error { closed = true; return nil })}
+	c.drainAndCloseBody(tracking)
+	if !closed {
+		t.Error("body must be closed after drain")
+	}
+
+	c.config = &Config{MaxResponseBodySize: 4}
+	closed = false
+	body2 := io.NopCloser(strings.NewReader(strings.Repeat("y", 100)))
+	tracking2 := struct {
+		io.Reader
+		io.Closer
+	}{body2, closerFunc(func() error { closed = true; return nil })}
+	c.drainAndCloseBody(tracking2)
+	if !closed {
+		t.Error("clamped drain must still close the body")
+	}
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }
+
+// TestClient_Close_TransportError pins the Close error-join path and the
+// close-once guard: a transport whose Close fails surfaces wrapped, and a
+// second Close is a no-op returning nil.
+func TestClient_Close_TransportError(t *testing.T) {
+	mt := newMockTransport(200, "ok")
+	mt.SetCloseError(errors.New("boom"))
+	client, err := NewClient(&Config{}, withMockTransport(mt))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := client.Close(); err == nil || !strings.Contains(err.Error(), "failed to close transport") {
+		t.Errorf("Close() = %v, want wrapping \"failed to close transport\"", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Errorf("second Close() = %v, want nil (close-once)", err)
+	}
 }

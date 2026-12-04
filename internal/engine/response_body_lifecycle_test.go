@@ -61,8 +61,8 @@ func TestReadBody_TruncatedBodyIsError(t *testing.T) {
 		t.Fatal("expected error for truncated response body, got nil")
 	}
 
-	// A declared length above maxBufferSize (512KB) exercises the buffered
-	// slow path and must keep failing as before.
+	// A declared length above the old 512KB fast-path ceiling (now covered by
+	// the direct pre-sized read) must keep failing as before when truncated.
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "1048576")
 		w.WriteHeader(http.StatusOK)

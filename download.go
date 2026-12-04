@@ -2,7 +2,10 @@ package httpc
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"hash"
@@ -32,6 +35,18 @@ type ChecksumAlgorithm string
 const (
 	// ChecksumSHA256 uses SHA-256 for integrity verification.
 	ChecksumSHA256 ChecksumAlgorithm = "sha256"
+
+	// ChecksumSHA1 uses SHA-1 for integrity verification. Intended for legacy
+	// feeds that only publish SHA-1 manifests; SHA-256 is preferred.
+	ChecksumSHA1 ChecksumAlgorithm = "sha1"
+
+	// ChecksumSHA512 uses SHA-512 for integrity verification.
+	ChecksumSHA512 ChecksumAlgorithm = "sha512"
+
+	// ChecksumMD5 uses MD5 for integrity verification. MD5 is collision-broken
+	// and detects accidental corruption only — never use it to detect a
+	// malicious attacker; it exists for legacy mirror manifests.
+	ChecksumMD5 ChecksumAlgorithm = "md5"
 
 	// maxDrainBodySize caps how many response-body bytes are read and discarded
 	// on error paths to allow connection reuse. Bounded to avoid spending
@@ -74,8 +89,9 @@ type DownloadConfig struct {
 	// truncated back to the offset the session started at — preserving the
 	// previously downloaded prefix for the next resume attempt.
 	Checksum string
-	// ChecksumAlgorithm specifies the hash algorithm for verification.
-	// Currently only "sha256" is supported. Default: "sha256".
+	// ChecksumAlgorithm specifies the hash algorithm for verification:
+	// "sha256" (default, also when empty), "sha1", "sha512", or "md5".
+	// See the Checksum* constants.
 	ChecksumAlgorithm ChecksumAlgorithm
 }
 
@@ -106,7 +122,11 @@ type DownloadResult struct {
 	// the resumed prefix plus BytesWritten (the final ProgressCallback
 	// invocation reports that total).
 	BytesWritten int64
-	// Duration is the total time taken for the download.
+	// Duration is the time spent streaming and verifying the body — from the
+	// response headers being received through the checksum comparison.
+	// Connection setup (DNS/TCP/TLS), time-to-first-byte, the final
+	// ProgressCallback, and the atomic rename run outside this window;
+	// measure around the Download call yourself for end-to-end timing.
 	Duration time.Duration
 	// AverageSpeed is the average download speed in bytes/second.
 	AverageSpeed float64
@@ -137,9 +157,9 @@ type DownloadResult struct {
 // default client with the given context and request options.
 //
 // Download is the single canonical download entry point across the package,
-// the Client interface, and DomainClient: one signature collapses the former
-// {config} × {context} variant matrix. Callers that already hold a client or
-// DomainClient use the Download method of the same signature.
+// the Client interface, and DomainClient, all sharing this one signature.
+// Callers that already hold a client or DomainClient use the Download
+// method instead.
 //
 // cfg must be non-nil; cfg.FilePath must be set (ErrEmptyFilePath otherwise).
 // Use context.Background() when no cancellation or timeout is required. Pass
@@ -149,10 +169,9 @@ type DownloadResult struct {
 //
 // NOTE on unsolicited 206 responses: a server that answers a plain (no-Range)
 // download with "206 Partial Content" is taken at face value — the partial
-// body is saved and reported as a successful download (deliberate, pinned by
-// TestDownloadUnsolicited206Accepted). A non-conforming or malicious server
-// can therefore silently truncate content; supply DownloadConfig.Checksum to
-// detect it.
+// body is saved and reported as a successful download (deliberate). A
+// non-conforming or malicious server can therefore silently truncate
+// content; supply DownloadConfig.Checksum to detect it.
 func Download(ctx context.Context, url string, cfg *DownloadConfig, options ...RequestOption) (*DownloadResult, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("download config cannot be nil")
@@ -316,10 +335,27 @@ func acquireDownloadLock(path string) (release func(), ok bool) {
 // writeDownloadBody (before touching the destination file — a configuration
 // error must not truncate an existing one).
 func validateChecksumAlgorithm(opts *DownloadConfig) error {
-	if opts.ChecksumAlgorithm != "" && opts.ChecksumAlgorithm != ChecksumSHA256 {
+	switch opts.ChecksumAlgorithm {
+	case "", ChecksumSHA256, ChecksumSHA1, ChecksumSHA512, ChecksumMD5:
+		return nil
+	default:
 		return fmt.Errorf("unsupported checksum algorithm: %s", opts.ChecksumAlgorithm)
 	}
-	return nil
+}
+
+// newChecksumHasher returns the hasher for a pre-validated algorithm.
+// The empty value maps to SHA-256, matching DefaultDownloadConfig.
+func newChecksumHasher(alg ChecksumAlgorithm) hash.Hash {
+	switch alg {
+	case ChecksumSHA1:
+		return sha1.New()
+	case ChecksumSHA512:
+		return sha512.New()
+	case ChecksumMD5:
+		return md5.New()
+	default:
+		return sha256.New()
+	}
 }
 
 func (c *clientImpl) downloadFile(ctx context.Context, url string, opts *DownloadConfig, options ...RequestOption) (result *DownloadResult, err error) {
@@ -705,9 +741,8 @@ func writeDownloadBody(p downloadWriteParams) (*DownloadResult, error) {
 	// handle (which locks the file on Windows until the GC finalizer runs).
 	var hasher hash.Hash
 	if opts.Checksum != "" {
-		// Algorithm already validated above; both SHA-256 and the empty
-		// default map to SHA-256.
-		hasher = sha256.New()
+		// Algorithm already validated above; the empty default maps to SHA-256.
+		hasher = newChecksumHasher(opts.ChecksumAlgorithm)
 		// When resuming, seed the hasher with the already-downloaded prefix so
 		// the final sum covers the complete file — opts.Checksum is by
 		// convention the hash of the whole content, while the response body
@@ -732,6 +767,13 @@ func writeDownloadBody(p downloadWriteParams) (*DownloadResult, error) {
 	var file *os.File
 	var err error
 	if resumed {
+		// Re-check immediately before open: prepareFilePath validated this
+		// path before the network transfer, so a symlink swapped in during
+		// that window is rejected here rather than appended through. The
+		// check-then-open pair is not atomic; see file_security.go.
+		if err := rejectSymlink(writePath); err != nil {
+			return nil, err
+		}
 		file, err = os.OpenFile(writePath, os.O_WRONLY|os.O_APPEND, filePermissions)
 	} else {
 		// Shared ladder with Result.SaveToFile (symlink defense + open
@@ -811,8 +853,15 @@ func writeDownloadBody(p downloadWriteParams) (*DownloadResult, error) {
 		} else {
 			_ = os.Remove(writePath)
 		}
-		return nil, fmt.Errorf("server sent %d bytes; Content-Range declared %d total — download truncated",
-			resumeOffset+bytesWritten, contentRangeTotal)
+		// The mismatch goes both ways (a short body AND a server that
+		// over-sends or misdeclares the total); "truncated" would point the
+		// operator at the wrong half of that.
+		mismatch := "truncated"
+		if resumeOffset+bytesWritten > contentRangeTotal {
+			mismatch = "exceeds declared total"
+		}
+		return nil, fmt.Errorf("server sent %d bytes; Content-Range declared %d total — download %s",
+			resumeOffset+bytesWritten, contentRangeTotal, mismatch)
 	}
 
 	// Compute actual checksum if hashing was enabled

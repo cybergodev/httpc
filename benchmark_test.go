@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -923,5 +924,140 @@ func BenchmarkResultString(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = r.String()
+	}
+}
+
+// BenchmarkClient_MemoryAllocation_LargeResponse_KnownContentLength measures
+// the buffered-read path for a response whose size is declared up front
+// (explicit Content-Length, above the old 512KB fast-path ceiling): the
+// direct pre-sized read replaces the buffered slow path's doubling growth
+// and terminal right-size copy.
+func BenchmarkClient_MemoryAllocation_LargeResponse_KnownContentLength(b *testing.B) {
+	// 1MB body: large enough to exceed the old 512KB ceiling, small enough
+	// to keep the benchmark's total allocation volume manageable.
+	knownBody := make([]byte, 1024*1024)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(knownBody)))
+		_, _ = w.Write(knownBody)
+	}))
+	defer server.Close()
+
+	client, _ := newBenchmarkClient()
+	defer func() { _ = client.Close() }()
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for b.Loop() {
+		resp, err := client.Get(server.URL)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = resp.RawBody
+	}
+}
+
+// BenchmarkClient_RedirectChain measures a same-origin 5-hop redirect chain.
+// checkRedirect renders each hop's URL once (stored in the redirect chain)
+// instead of re-rendering every visited URL on every hop — this benchmark
+// covers the O(n) path, including the cycle-detection comparisons that read
+// the stored chain.
+func BenchmarkClient_RedirectChain(b *testing.B) {
+	// Same-origin chain /start → /hop1 … /hop4 → /final (5 redirect hops), so
+	// checkRedirect runs its cycle-detection loop over a growing via list.
+	paths := []string{"/start", "/hop1", "/hop2", "/hop3", "/hop4", "/final"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := 1; i < len(paths); i++ {
+			if r.URL.Path == paths[i-1] {
+				http.Redirect(w, r, paths[i], http.StatusFound)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer server.Close()
+
+	client, _ := newBenchmarkClient()
+	defer func() { _ = client.Close() }()
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for b.Loop() {
+		_, err := client.Get(server.URL + "/start")
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkClient_FormPost measures the form-encoded POST path: the pooled
+// scratch key slice and single-field fast path in encodeFormFields plus the
+// pooled builder buffer.
+func BenchmarkClient_FormPost(b *testing.B) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer server.Close()
+
+	client, _ := newBenchmarkClient()
+	defer func() { _ = client.Close() }()
+
+	form := map[string]string{
+		"username":     "benchmark_user",
+		"password":     "benchmark_pass",
+		"remember":     "true",
+		"redirect_uri": "/dashboard",
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for b.Loop() {
+		_, err := client.Post(server.URL, WithForm(form))
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkClient_WithCookies_Jar exercises the cookie-overlay path: manual
+// cookies layered over a configured cookie jar force the per-round-trip
+// overlay construction in transport.RoundTrip (without a jar, WithCookies
+// writes the Cookie header directly and never builds the overlay).
+func BenchmarkClient_WithCookies_Jar(b *testing.B) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer server.Close()
+
+	cfg := DefaultConfig()
+	cfg.Security.AllowPrivateIPs = true
+	cfg.Connection.EnableCookies = true
+	client, err := New(cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+
+	b.ResetTimer()
+	b.ReportAllocs()
+
+	for b.Loop() {
+		_, err := client.Get(server.URL,
+			WithCookies([]http.Cookie{
+				{Name: "session_id", Value: "abc123def456"},
+				{Name: "csrf_token", Value: "xyz789"},
+				{Name: "user_pref", Value: "dark_mode"},
+			}),
+		)
+		if err != nil {
+			b.Fatal(err)
+		}
 	}
 }

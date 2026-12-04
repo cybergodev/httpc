@@ -145,6 +145,15 @@ func (br *brotliReadCloser) Close() error {
 }
 
 // acquireGzipReader gets a gzip.Reader from the pool and resets it onto r.
+//
+// POLICY NOTE — Reset-failure handling differs from the engine's twin pool
+// (internal/engine/response.go createDecompressor), which DISCARDS a
+// Reset-failed gzip reader. Both are safe: stdlib gzip.Reader.Reset assigns
+// the fresh struct fields BEFORE reading the header, so a failed Reset
+// leaves no sticky per-stream state — re-pooling here cannot corrupt the
+// next user, and discarding there only costs one allocation. The two pools
+// are deliberately separate implementations (different input wrapping); keep
+// this note in sync on both sides if either policy changes.
 func acquireGzipReader(r io.Reader) (io.ReadCloser, error) {
 	gr := gzipReaderPool.Get().(*gzip.Reader)
 	if err := gr.Reset(r); err != nil {
@@ -155,6 +164,7 @@ func acquireGzipReader(r io.Reader) (io.ReadCloser, error) {
 }
 
 // acquireBrotliReader gets a brotli.Reader from the pool and resets it onto r.
+// See acquireGzipReader for the Reset-failure policy note.
 func acquireBrotliReader(r io.Reader) (io.ReadCloser, error) {
 	br := brotliReaderPool.Get().(*brotli.Reader)
 	if err := br.Reset(r); err != nil {
@@ -165,6 +175,7 @@ func acquireBrotliReader(r io.Reader) (io.ReadCloser, error) {
 }
 
 // acquireZstdReader gets a zstd.Decoder from the pool and resets it onto r.
+// See acquireGzipReader for the Reset-failure policy note.
 func acquireZstdReader(r io.Reader) (io.ReadCloser, error) {
 	dec := zstdDecoderPool.Get().(*zstd.Decoder)
 	if err := dec.Reset(r); err != nil {

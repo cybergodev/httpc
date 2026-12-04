@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,24 @@ func (d *Detector) detectPlatform() func(*http.Request) (*url.URL, error) {
 	// Resolve the network service once: each getMacOSProxy call previously
 	// re-ran -listallnetworkservices, doubling the exec round-trips (and the
 	// windows of opportunity for the 2s timeout to fire) on every detection.
-	service := d.getPrimaryNetworkService()
+	//
+	// Candidates are tried in order until one YIELDS a proxy. A single pick
+	// (the former behavior) silently missed the proxy whenever the preferred
+	// service was enabled but not the one carrying it — the classic docked
+	// Mac: the Wi-Fi service exists and is enabled but unconnected, while the
+	// corporate proxy lives on the Ethernet service; querying Wi-Fi alone
+	// returned nil for both schemes and every request went direct.
+	candidates := d.listNetworkServiceCandidates()
+	var service string
+	var httpURL, httpsURL *url.URL
+	for _, name := range candidates {
+		httpURL = d.getMacOSProxy(name, "getwebproxy")
+		httpsURL = d.getMacOSProxy(name, "getsecurewebproxy")
+		if httpURL != nil || httpsURL != nil {
+			service = name
+			break
+		}
+	}
 	if service == "" {
 		return nil
 	}
@@ -35,11 +53,6 @@ func (d *Detector) detectPlatform() func(*http.Request) (*url.URL, error) {
 	// scheme, sending https:// traffic through the plaintext HTTP proxy
 	// whenever both were configured (net/http's env path is per-scheme as
 	// well).
-	httpURL := d.getMacOSProxy(service, "getwebproxy")
-	httpsURL := d.getMacOSProxy(service, "getsecurewebproxy")
-	if httpURL == nil && httpsURL == nil {
-		return nil
-	}
 
 	bypass := d.getMacOSBypassDomains(service)
 
@@ -147,8 +160,12 @@ func (d *Detector) getMacOSBypassDomains(service string) []string {
 	return entries
 }
 
-// getPrimaryNetworkService returns the primary network service name
-func (d *Detector) getPrimaryNetworkService() string {
+// listNetworkServiceCandidates returns enabled network service names to probe
+// for proxy settings, most promising first. The list keeps the historical
+// name preference (Wi-Fi before Ethernet before the adapter spellings) and
+// appends every other enabled service in networksetup's listed order, so the
+// probe order is stable and the common single-service case is unchanged.
+func (d *Detector) listNetworkServiceCandidates() []string {
 	// Get list of network services. Bounded by a timeout — see getMacOSProxy.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -160,16 +177,29 @@ func (d *Detector) getPrimaryNetworkService() string {
 		// No service list → no detection: platform proxy discovery is
 		// disabled entirely for this call (there is no fallback list; the
 		// environment-variable path still applies upstream).
-		return ""
+		return nil
 	}
 
 	lines := strings.Split(stdout.String(), "\n")
 	if len(lines) < 2 {
-		return ""
+		return nil
 	}
 
-	// First line is a header, skip it
-	// Look for common network services in order of preference
+	// First line is a header, skip it. Lines starting with "*" are disabled
+	// services (networksetup marks them); they never carry an active proxy.
+	var enabled []string
+	for _, line := range lines[1:] {
+		name := strings.TrimSpace(line)
+		if name == "" || strings.Contains(name, "*") {
+			continue
+		}
+		enabled = append(enabled, name)
+	}
+	if len(enabled) == 0 {
+		return nil
+	}
+
+	// Historical name preference first …
 	preferredServices := []string{
 		"Wi-Fi",
 		"Ethernet",
@@ -177,31 +207,21 @@ func (d *Detector) getPrimaryNetworkService() string {
 		"Thunderbolt Ethernet",
 		"Bluetooth PAN",
 	}
-
-	availableServices := lines[1:]
-
-	// Find first preferred service that exists
+	var candidates []string
 	for _, preferred := range preferredServices {
-		for _, available := range availableServices {
-			available = strings.TrimSpace(available)
-			if available == "" || strings.Contains(available, "*") {
-				continue // Skip disabled services (marked with *)
-			}
-			if strings.EqualFold(available, preferred) {
-				return available
+		for _, name := range enabled {
+			if strings.EqualFold(name, preferred) {
+				candidates = append(candidates, name)
 			}
 		}
 	}
-
-	// If no preferred service found, use first available one
-	for _, available := range availableServices {
-		available = strings.TrimSpace(available)
-		if available != "" && !strings.Contains(available, "*") {
-			return available
+	// … then every remaining enabled service in listed order.
+	for _, name := range enabled {
+		if !slices.Contains(candidates, name) {
+			candidates = append(candidates, name)
 		}
 	}
-
-	return ""
+	return candidates
 }
 
 // parseNetworkSetupOutput parses networksetup command output

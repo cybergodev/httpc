@@ -210,10 +210,10 @@ func prepareFilePath(filePath string) (string, error) {
 
 	// SECURITY: Check parent directory for symlinks as well, complementing the
 	// write-to-temp-then-rename strategy in writeDownloadBody: the destination
-	// file is only created via rename of a pre-validated temp sibling, so a
-	// symlink swapped in after this check is never opened for writing (the
-	// residual TOCTOU window affects resumed downloads, which must append to
-	// the destination itself).
+	// file is only created via rename of a pre-validated temp sibling, and the
+	// resumed-download append re-checks the destination immediately before
+	// opening (writeDownloadBody), narrowing that residual TOCTOU window to
+	// the check-then-open gap — still not atomic.
 	dir := filepath.Dir(absPath)
 	if dir != absPath { // Avoid infinite recursion at root
 		if err := checkParentDirSymlinks(dir, 0); err != nil {

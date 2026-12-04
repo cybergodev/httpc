@@ -266,3 +266,31 @@ func TestValidatingDialer_ConfigDNSLookupSeeded(t *testing.T) {
 		t.Errorf("Config.DNSLookup was not used (calls = %d, want 1): the dialer must resolve through the injected lookup", calls)
 	}
 }
+
+// TestValidatingDialer_DialCoversContextlessShim pins the proxy.Dialer half
+// of the ContextDialer interface: Dial must delegate to DialContext with the
+// same validation, so the legacy context-less tls-client dial path cannot
+// bypass SSRF checks.
+func TestValidatingDialer_DialCoversContextlessShim(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+
+	t.Run("validation still applies", func(t *testing.T) {
+		d := newValidatingDialer(Config{}, nil)
+		if _, err := d.Dial("tcp", "127.0.0.1:"+port); err == nil {
+			t.Fatal("Dial without exemption must reject the loopback literal")
+		} else if !strings.Contains(err.Error(), "SSRF") {
+			t.Errorf("Dial error = %v, want an SSRF-protection error", err)
+		}
+	})
+
+	t.Run("exempt dial reaches the listener", func(t *testing.T) {
+		d := newValidatingDialer(Config{ExemptNets: []*net.IPNet{loopbackNet(t)}}, nil)
+		conn, err := d.Dial("tcp", "127.0.0.1:"+port)
+		if err != nil {
+			t.Fatalf("Dial via exempt literal: %v", err)
+		}
+		_ = conn.Close() // best-effort test cleanup
+	})
+}

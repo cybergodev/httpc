@@ -31,6 +31,15 @@ var sensitiveQueryParamNames = map[string]bool{
 	// concise forms above miss (accessToken lowercased, OIDC code, client id).
 	"accesstoken": true, "auth_token": true, "authtoken": true,
 	"client_id": true, "clientid": true, "code": true,
+	// Concatenated spellings of the families above — separator-neutral
+	// coverage (refreshtoken/secretkey join accesstoken/apikey/...).
+	"refreshtoken": true, "secretkey": true,
+	// Hyphen spellings of the families above ("access-token", "client-id"):
+	// api-key/private-key already had theirs; the redaction must not hinge on
+	// which separator a given API chose.
+	"access-token": true, "refresh-token": true, "id-token": true,
+	"auth-token": true, "client-id": true, "session-id": true,
+	"secret-key": true,
 }
 
 // ASCIILower converts ASCII uppercase letters to lowercase in-place using a
@@ -88,22 +97,14 @@ func isSensitiveQueryParamDecoded(name string) bool {
 	return isSensitiveQueryParamCI(decoded)
 }
 
-// isSensitiveQueryParam reports whether the given query parameter name is
-// considered sensitive and should be redacted from logs and cache keys.
-//
-// Unexported and exercised only by tests; the production redaction paths use
-// the case-insensitive and percent-decoding variants directly.
-func isSensitiveQueryParam(name string) bool {
-	return isSensitiveQueryParamCI(name)
-}
-
 // redactSensitiveParams replaces values of sensitive query parameters with
 // [REDACTED]. Operates directly on the raw query string to avoid url.Values
 // allocation. ';' is treated as a parameter separator alongside '&': legacy
 // PHP/servlet configurations parse it as one, and a redaction filter that
 // only splits on '&' lets sensitive values ride in ;-separated parameters
-// past it ("?a=1;password=hunter2" stayed verbatim). Separators are preserved
-// as written so non-sensitive values are byte-identical after redaction.
+// past it ("?a=1;password=hunter2" stayed verbatim). &-delimited segments
+// without any sensitive key are emitted byte-identical; see the body comment
+// for why a segment CONTAINING a sensitive key may drop a ;-delimited tail.
 func redactSensitiveParams(rawQuery string) string {
 	b := getSanitizeBuilder()
 	b.Grow(len(rawQuery) + 64)

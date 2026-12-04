@@ -64,4 +64,34 @@ func TestWireHeaders(t *testing.T) {
 			t.Errorf("empty value slice should report as nil slice, got %v (ok=%v)", vs, ok)
 		}
 	})
+
+	t.Run("value windows are capped so append cannot clobber neighbors", func(t *testing.T) {
+		// All cloned values share one backing array; the 3-index windows are
+		// what keeps an append to one header from writing into the next
+		// header's values. cap==len for every entry is the direct, map-order-
+		// independent statement of that invariant.
+		in := ehttp.Header{
+			"X-A": {"one", "two"},
+			"X-B": {"three"},
+			"X-C": {"four", "five", "six"},
+		}
+		out := wireHeaders(in)
+		for k, vs := range out {
+			if cap(vs) != len(vs) {
+				t.Errorf("header %q: cap=%d len=%d; window must be capped so append reallocates", k, cap(vs), len(vs))
+			}
+		}
+	})
+
+	t.Run("appending to one header leaves others intact", func(t *testing.T) {
+		in := ehttp.Header{"X-A": {"one", "two"}, "X-B": {"three"}}
+		out := wireHeaders(in)
+		out.Add("X-A", "extra")
+		if got := out.Get("X-B"); got != "three" {
+			t.Errorf("X-B = %q after appending to X-A, want %q", got, "three")
+		}
+		if len(out["X-A"]) != 3 || out["X-A"][2] != "extra" {
+			t.Errorf("X-A = %v; want the appended value present", out["X-A"])
+		}
+	})
 }

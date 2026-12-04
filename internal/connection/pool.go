@@ -142,6 +142,12 @@ type Config struct {
 
 	AllowPrivateIPs bool
 
+	// BlockBenchmarkRange additionally treats 198.18.0.0/15 (RFC 2544) as
+	// blocked in every SSRF predicate this package applies (dial validation,
+	// proxied-target guard, resolve cache). Mirrors the public
+	// Security.BlockBenchmarkRange field; see validation.IsBenchmarkIP.
+	BlockBenchmarkRange bool
+
 	ExemptNets []*net.IPNet
 
 	// Note: there is deliberately no DisableCompression field — the transport
@@ -344,7 +350,14 @@ func NewPoolManager(config *Config) (*PoolManager, error) {
 			// Connection.ProxyURL explicitly (always exempted) or AllowPrivateIPs.
 			pm.proxyFunc = proxyFunc
 			for _, scheme := range []string{"http", "https"} {
-				testURL, _ := url.Parse(scheme + "://example.com") // literal URL; Parse cannot fail
+				// RFC 2606 ".invalid" TLD: guaranteed never to be a real (or
+				// legitimately exempted) destination. A probe against a real
+				// name (the former "example.com") can be neutralized by a
+				// NO_PROXY / ProxyOverride entry matching that name — the
+				// probe then sees no proxy, proxyAddrs is never seeded, and
+				// every real request dials the proxy unexempted, where SSRF
+				// blocking kills it.
+				testURL, _ := url.Parse(scheme + "://httpc-proxy-probe.invalid") // literal URL; Parse cannot fail
 				if pu, err := proxyFunc(&http.Request{URL: testURL}); err == nil && pu != nil {
 					// Canonical dial address (see the ProxyURL branch above):
 					// the dial callback compares against what net/http dials,
@@ -464,9 +477,10 @@ func (pm *PoolManager) SelectProxy(req *http.Request) (*url.URL, error) {
 // net/http invokes Proxy only when dialing a NEW connection (a request
 // reusing an idle connection skips the callback), so this hook enforces the
 // policy exactly when a proxy is about to carry a request over a fresh
-// connection, and it short-circuits to a direct connection
-// (nil proxy) when SSRF would allow it, leaving the direct path's
-// dialer-level validation to enforce the same policy as before.
+// connection. Verdicts: an allowed target keeps the proxy; a blocked target
+// fails the request (nil, err) — there is no direct-connection downgrade,
+// because the caller asked for a proxy and silently going direct would
+// change the route.
 //
 // Returns the proxy unchanged (and does no DNS work) when AllowPrivateIPs is
 // true or a per-request override is present: private-IP blocking is disabled,
@@ -512,7 +526,7 @@ func (pm *PoolManager) ssrfGuardProxyFunc(proxyFunc func(*http.Request) (*url.UR
 			return u, nil
 		}
 
-		if err := validateProxiedTarget(req.Context(), req.URL, pm.config.ExemptNets, pm.config.DialTimeout, pm.DoHLookup(), pm.SSRFResolveCache()); err != nil {
+		if err := validateProxiedTarget(req.Context(), req.URL, pm.config.ExemptNets, pm.config.BlockBenchmarkRange, pm.config.DialTimeout, pm.DoHLookup(), pm.SSRFResolveCache()); err != nil {
 			return nil, err
 		}
 		return u, nil
@@ -644,7 +658,7 @@ func (pm *PoolManager) createDialer() func(context.Context, string, string) (net
 			// path below and the fingerprint dialer (validation.
 			// ValidatedCandidates). The "DoH %w" wrap keeps resolution
 			// failures identifiable as DoH-sourced.
-			candidates, err := validation.ValidatedCandidates(ctx, address, pm.config.ExemptNets, pm.config.DialTimeout, pm.dohResolver.LookupIPAddr)
+			candidates, err := validation.ValidatedCandidates(ctx, address, pm.config.ExemptNets, pm.config.BlockBenchmarkRange, pm.config.DialTimeout, pm.dohResolver.LookupIPAddr)
 			if err != nil {
 				pm.releaseConnSlot()
 				return nil, fmt.Errorf("DoH %w", err)
@@ -728,7 +742,7 @@ func (pm *PoolManager) dialCandidates(ctx context.Context, dialer *net.Dialer, n
 // the second resolution. Note the shared helper's fail-closed port rule: a
 // portless address errors instead of silently assuming 443.
 func (pm *PoolManager) resolveAndValidateAddress(ctx context.Context, address string) ([]string, error) {
-	return validation.ValidatedCandidates(ctx, address, pm.config.ExemptNets, pm.config.DialTimeout, nil)
+	return validation.ValidatedCandidates(ctx, address, pm.config.ExemptNets, pm.config.BlockBenchmarkRange, pm.config.DialTimeout, nil)
 }
 
 func (pm *PoolManager) isProxyAddr(address string) bool {
@@ -759,7 +773,7 @@ func (pm *PoolManager) isProxyAddr(address string) bool {
 // this call site's own "SSRF protection:" error prefixes — the RULES live in
 // internal/validation; only the sequence shape is local. Do not re-inline
 // the filter rule here.
-func validateProxiedTarget(ctx context.Context, u *url.URL, exemptNets []*net.IPNet, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error), cache *validation.ResolveCache) error {
+func validateProxiedTarget(ctx context.Context, u *url.URL, exemptNets []*net.IPNet, blockBenchmark bool, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error), cache *validation.ResolveCache) error {
 	// Punycode-convert like net/http does at dial time (idnaASCIIFromURL):
 	// the system and DoH resolvers both reject non-ASCII labels, so a raw
 	// IDN host would fail HERE for a URL the transport would have served.
@@ -770,7 +784,7 @@ func validateProxiedTarget(ctx context.Context, u *url.URL, exemptNets []*net.IP
 
 	// IP-literal targets validate without DNS, exactly like the direct path.
 	if ip := net.ParseIP(host); ip != nil {
-		if err := validation.ValidateIPWithExemptions(ip, exemptNets); err != nil {
+		if err := validation.ValidateIPWithExemptions(ip, exemptNets, blockBenchmark); err != nil {
 			return fmt.Errorf("SSRF protection: %w", err)
 		}
 		return nil
@@ -786,9 +800,9 @@ func validateProxiedTarget(ctx context.Context, u *url.URL, exemptNets []*net.IP
 		err     error
 	)
 	if cache != nil {
-		allowed, err = cache.Filtered(ctx, host, exemptNets, dialTimeout, lookup)
+		allowed, err = cache.Filtered(ctx, host, exemptNets, blockBenchmark, dialTimeout, lookup)
 	} else {
-		allowed, err = validation.ResolveFilteredIPs(ctx, host, exemptNets, dialTimeout, lookup)
+		allowed, err = validation.ResolveFilteredIPs(ctx, host, exemptNets, blockBenchmark, dialTimeout, lookup)
 	}
 	if err != nil {
 		return fmt.Errorf("SSRF protection: DNS resolution failed for %s: %w", host, err)

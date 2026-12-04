@@ -290,7 +290,7 @@ go func() {
     client.Close()  // May close while other goroutines are using it
 }()
 
-client.Get(url)  // May fail if closed during request
+client.Get(url)  // Fails with ErrClientClosed if the client was closed first
 ```
 
 ### 3. Not Using Context for Timeout

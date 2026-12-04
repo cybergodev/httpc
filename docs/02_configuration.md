@@ -250,7 +250,8 @@ defer client.Close()
 - Security.ValidateHeaders: true
 - Connection.EnableHTTP2: true
 - Security.FollowRedirects: false
-- Connection.EnableCookies: false
+- Connection.EnableCookies: true (jar wired with `publicsuffix.List`)
+- Security.BlockBenchmarkRange: true
 
 **Use Cases:**
 - Financial services (PCI DSS compliance)
@@ -425,16 +426,16 @@ client, err := httpc.New(config)
 | `Connection.MaxIdleConns`          | `int`           | 50      | Max idle connections (all hosts)             |
 | `Connection.MaxConnsPerHost`       | `int`           | 10      | Max connections per host                     |
 | `Connection.ProxyURL`              | `string`        | ""      | Proxy server URL                             |
-| `Connection.EnableSystemProxy`     | `bool`          | false   | Use system proxy settings                    |
+| `Connection.EnableSystemProxy`     | `bool`          | false   | Use system proxy settings (static proxy only — no PAC/WPAD; see [Proxy](12_proxy.md)) |
 | `Connection.ProxyPool`             | `[]string`      | nil     | Proxy server URLs for rotation (priority: lower than ProxyURL, higher than EnableSystemProxy) |
 | `Connection.ProxyPoolStrategy`     | `ProxyStrategy` | RoundRobin | Strategy for selecting proxies from pool |
 | `Connection.ProxyFailureThreshold` | `int`           | 0 (defaults to 3) | Consecutive connection failures before circuit-breaking a proxy |
 | `Connection.ProxyCooldown`         | `time.Duration` | 0 (defaults to 30s) | How long a circuit-broken proxy stays out of rotation |
-| `Connection.ProxyRotateOnStatus`   | `[]int`         | nil     | HTTP status codes that trigger proxy rotation (effective only when `Retry.MaxRetries > 0`; status-based rotation does not circuit-break the proxy, unlike connection failures) |
+| `Connection.ProxyRotateOnStatus`   | `[]int`         | nil     | HTTP status codes that trigger proxy rotation (with a pool longer than 1 and no `ProxyURL`, the retry budget is raised to `len(ProxyPool)-1` even from an explicit `Retry.MaxRetries = 0`; status-based rotation does not circuit-break the proxy, unlike connection failures) |
 | `Connection.ProxyRotatePerRequest` | `bool`          | false   | Close idle connections before each request so the transport re-evaluates the proxy pool, guaranteeing per-request rotation (adds overhead: no connection reuse). Requires ProxyPool; no effect with ProxyURL |
 | `Connection.EnableHTTP2`           | `bool`          | true    | Enable HTTP/2                                |
 | `Connection.EnableCookies`         | `bool`          | false   | Enable automatic cookie jar                  |
-| `Connection.PublicSuffixList`      | `cookiejar.PublicSuffixList` | nil | Public-suffix database for the cookie jar (recommended: `golang.org/x/net/publicsuffix.List`); without one the jar accepts cookies on public suffixes (supercookies). Zero-dependency field — the type is the stdlib interface |
+| `Connection.PublicSuffixList`      | `cookiejar.PublicSuffixList` | nil | Public-suffix database for the cookie jar (recommended: `golang.org/x/net/publicsuffix.List`); without one the jar accepts cookies on public suffixes (supercookies). Zero-dependency field — the type is the stdlib interface. `SecureConfig()` wires `publicsuffix.List` for you (and enables cookies) |
 | `Connection.EnableDoH`             | `bool`          | false   | Enable DNS-over-HTTPS resolution             |
 | `Connection.DoHCacheTTL`           | `time.Duration` | 5m      | DoH DNS cache TTL                            |
 | `Connection.MaxResponseHeaderBytes`| `int64`         | 0       | Max server response header size (0 = Go stdlib default 1MB) |
@@ -443,13 +444,15 @@ client, err := httpc.New(config)
 
 | Field                           | Type          | Default | Description                        |
 |---------------------------------|---------------|---------|------------------------------------|
-| `Security.MinTLSVersion`        | `uint16`      | TLS 1.2 | Minimum TLS version                |
+| `Security.MinTLSVersion`        | `uint16`      | TLS 1.2 | Minimum TLS version (floor TLS 1.2 — explicit 1.0/1.1 rejected; deprecated by RFC 8996) |
 | `Security.MaxTLSVersion`        | `uint16`      | TLS 1.3 | Maximum TLS version                |
 | `Security.InsecureSkipVerify`   | `bool`        | false   | Skip TLS verification (dangerous)  |
 | `Security.MaxResponseBodySize`  | `int64`       | 10 MB   | Max response body size             |
 | `Security.MaxRequestBodySize`   | `int64`       | 0 (no limit; no fallback) | Max request body size. Known body types are sized before sending; `io.Reader` bodies are enforced at send time by a counting reader that aborts the transfer once the limit is crossed |
 | `Security.MaxDecompressedBodySize` | `int64`    | 100 MB  | Max decompressed response body size for gzip/deflate/br/zstd responses (decompression bomb protection) |
 | `Security.AllowPrivateIPs`      | `bool`        | false   | Allow private IP addresses (SSRF protection) |
+| `Security.DisablePerRequestSSRFOverride` | `bool` | false | Ignore per-request `WithAllowPrivateIPs` overrides entirely (both directions) — locks the client's configured SSRF stance (`SecureConfig` sets this) |
+| `Security.BlockBenchmarkRange`  | `bool`        | false   | Also block 198.18.0.0/15 (RFC 2544 benchmarking range) in every SSRF layer. Default false because Clash/Surge-style proxy tools allocate their fake-IP pool there; enable it when the runtime does not run such a tool — in enterprise networks the range can be real internal infrastructure. Set to true by `SecureConfig()`; still exemptable via `SSRFExemptCIDRs` |
 | `Security.SSRFExemptCIDRs`      | `[]string`    | nil     | CIDR ranges exempt from private IP blocking |
 | `Security.SSRFResolveCacheEnabled` | `bool`     | false   | Cache SSRF resolve-and-filter verdicts for the per-request validation layers (proxied-target guard, fingerprint pre-flight) so repeat hostnames do not each pay a DNS resolution. Residual, accepted by opting in: a verdict is trusted for the TTL, so DNS rebinding within the window is not caught by these layers; the enforcing dial layers always resolve fresh. No effect when `AllowPrivateIPs` is true or for IP-literal targets; DNS errors are never cached |
 | `Security.SSRFResolveCacheTTL`  | `time.Duration` | 60s (when enabled) | Trust window for cached verdicts (0 = default; range [1s, 10m]) |
@@ -468,7 +471,7 @@ client, err := httpc.New(config)
 
 **Note:** URL and header validation are enabled by default for security.
 
-**SSRF and proxies:** when a proxy (`Connection.ProxyURL`, `ProxyPool`, or system proxy) is active, httpc resolves and validates the target hostname locally before the proxy carries the request, rejecting it when every resolved address is blocked — the same private/reserved/link-local rules as the direct path. This runs only while `AllowPrivateIPs` is `false` (the default) and honors the per-request `WithAllowPrivateIPs` override. Two caveats: the check is **fail-closed on local DNS** (a hostname this process cannot resolve is rejected even if the proxy could resolve it — reach intranet hosts via `Security.SSRFExemptCIDRs` or opt out with `AllowPrivateIPs: true`), and the direct path's **DNS-rebinding guarantee does not extend** to proxied requests (the proxy still performs its own second resolution). See `SECURITY.md` §2.
+**SSRF and proxies:** when a proxy (`Connection.ProxyURL`, `ProxyPool`, or system proxy) is active, httpc resolves and validates the target hostname locally before the proxy carries the request, rejecting it when every resolved address is blocked — the same private/reserved/link-local rules as the direct path. This runs only while `AllowPrivateIPs` is `false` (the default) and honors the per-request `WithAllowPrivateIPs` override — unless `Security.DisablePerRequestSSRFOverride` is set, which locks the client's configured SSRF stance. Two caveats: the check is **fail-closed on local DNS** (a hostname this process cannot resolve is rejected even if the proxy could resolve it — reach intranet hosts via `Security.SSRFExemptCIDRs` or opt out with `AllowPrivateIPs: true`), and the direct path's **DNS-rebinding guarantee does not extend** to proxied requests (the proxy still performs its own second resolution). See `SECURITY.md` §2.
 
 ### Retry
 
@@ -479,6 +482,7 @@ client, err := httpc.New(config)
 | `Retry.BackoffFactor`    | `float64`       | 2.0     | Exponential backoff factor |
 | `Retry.EnableJitter`     | `bool`          | true    | Enable jitter in retry delay |
 | `Retry.MaxRetryDelay`    | `time.Duration` | 30s     | Cap on maximum delay between retries |
+| `Retry.MaxRetryBodySize` | `int64`         | 100 MB  | Cap on the retry pre-buffer of `io.Reader` bodies in bytes (0 = 100MB default); a body exceeding the cap fails before the first attempt |
 | `Retry.RetryNonIdempotent` | `bool`        | false   | Retry non-idempotent methods (POST/PATCH/custom) — see note below |
 | `Retry.CustomPolicy`     | `RetryPolicy`   | nil     | Custom retry logic override |
 

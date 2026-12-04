@@ -1,13 +1,12 @@
-// Package httpc provides a high-performance HTTP client library with secure
-// defaults.
+// Package httpc provides an HTTP client library with secure defaults.
 //
 // # Key Features
 //
 //   - Secure by default with TLS 1.2+, CRLF injection prevention, header validation
-//   - High performance with connection pooling, HTTP/2, and goroutine-safe operations
-//   - Built-in resilience with smart retry and exponential backoff;
+//   - Connection pooling, HTTP/2, and goroutine-safe operations
+//   - Automatic retry with exponential backoff;
 //     non-idempotent requests (POST/PATCH) execute exactly once by default
-//   - Clean API with simplified request options
+//   - Config-struct instance configuration with per-request options
 //
 // # Quick Start
 //

@@ -66,6 +66,34 @@ func TestSessionManager_SetCookie_DefensiveCopy(t *testing.T) {
 	})
 }
 
+// TestSessionManager_SetCookie_SameNameOverwrites pins the name-keyed flat
+// store: a same-name cookie with a different Path replaces the earlier one
+// (no path/domain partitioning — see SessionManager docs).
+func TestSessionManager_SetCookie_SameNameOverwrites(t *testing.T) {
+	sm, err := NewSessionManager(DefaultSessionConfig())
+	if err != nil {
+		t.Fatalf("NewSessionManager error: %v", err)
+	}
+
+	if err := sm.SetCookie(&http.Cookie{Name: "sid", Value: "root", Path: "/"}); err != nil {
+		t.Fatalf("SetCookie error: %v", err)
+	}
+	if err := sm.SetCookie(&http.Cookie{Name: "sid", Value: "scoped", Path: "/api"}); err != nil {
+		t.Fatalf("SetCookie error: %v", err)
+	}
+
+	got := sm.GetCookie("sid")
+	if got == nil {
+		t.Fatal("GetCookie returned nil")
+	}
+	if got.Value != "scoped" {
+		t.Errorf("same-name cookie should overwrite by name: got %q (Path %q), want %q", got.Value, got.Path, "scoped")
+	}
+	if n := len(sm.GetCookies()); n != 1 {
+		t.Errorf("expected 1 stored cookie after overwrite, got %d", n)
+	}
+}
+
 func TestNewSessionManagerDefault(t *testing.T) {
 	t.Run("default config", func(t *testing.T) {
 		// NewSessionManagerDefault is a shortcut for NewSessionManager(DefaultSessionConfig()).
@@ -838,5 +866,133 @@ func TestSessionManager_ExpiredCookiesNotReplayed(t *testing.T) {
 	}
 	if !sent["live"] || !sent["future"] {
 		t.Errorf("prepareOptions() missing non-expired cookies: %v", sent)
+	}
+}
+
+// ============================================================================
+// COOKIE EXPIRY & SCOPING BOUNDARIES — Max-Age normalization, storeCookies
+// skip ladder, RFC 6265 replay-scoping rules
+// ============================================================================
+
+// TestSessionManager_MaxAgeExpiryNormalization pins applyMaxAgeExpiry through
+// the public surface (RFC 6265 §5.2.2): a stored cookie's positive Max-Age is
+// normalized into an Expires moment (and MaxAge zeroed, so the stored form
+// never replays a stale Max-Age attribute), while the cookie stays live until
+// that moment. Without the normalization a Max-Age cookie with no Expires
+// would be replayed forever.
+func TestSessionManager_MaxAgeExpiryNormalization(t *testing.T) {
+	sm := newTestSession(t)
+
+	err := sm.SetCookie(&http.Cookie{Name: "bounded", Value: "v", MaxAge: 120})
+	if err != nil {
+		t.Fatalf("SetCookie(MaxAge=120): %v", err)
+	}
+
+	got := sm.GetCookie("bounded")
+	if got == nil {
+		t.Fatal("cookie with positive Max-Age vanished from the session")
+	}
+	if got.MaxAge != 0 {
+		t.Errorf("stored MaxAge = %d, want 0 (normalized into Expires)", got.MaxAge)
+	}
+	if got.Expires.IsZero() {
+		t.Fatal("stored Expires is zero, want now+MaxAge")
+	}
+	if !got.Expires.After(time.Now().Add(119 * time.Second)) {
+		t.Errorf("Expires = %v, want ~now+120s", got.Expires)
+	}
+}
+
+// TestSessionManager_StoreCookiesSkipsInvalid pins the storeCookies skip
+// ladder: nil elements, RFC 6265 deletion cookies, cookies failing validation,
+// and cookies violating the security policy are each skipped without aborting
+// the valid remainder of the batch. (SetCookies is deliberately atomic — it
+// rejects the whole batch instead — so the per-cookie skip ladder is reachable
+// only through the internal store path shared by captureFromOptions and
+// UpdateFromCookies.)
+func TestSessionManager_StoreCookiesSkipsInvalid(t *testing.T) {
+	sm := newTestSession(t)
+
+	sm.storeCookies([]*http.Cookie{
+		nil,                                      // nil element skipped
+		{Name: "gone", Value: "old", MaxAge: -1}, // deletion cookie: removes instead of storing
+		{Name: "bad\x00name", Value: "v"},        // invalid cookie: validation fails
+		{Name: "good", Value: "v"},
+	})
+	if got := sm.GetCookie("good"); got == nil || got.Value != "v" {
+		t.Errorf("valid cookie not stored: %v", got)
+	}
+	if got := sm.GetCookie("gone"); got != nil {
+		t.Errorf("deletion cookie was stored: %v", got)
+	}
+	if got := sm.GetCookie("bad\x00name"); got != nil {
+		t.Errorf("invalid cookie was stored: %v", got)
+	}
+
+	// The security-violating branch needs a strict policy manager.
+	strict := newTestSession(t)
+	strict.SetCookieSecurity(&CookieSecurityConfig{RequireSecure: true})
+	strict.storeCookies([]*http.Cookie{
+		{Name: "insecure", Value: "v"}, // fails the Secure requirement
+		{Name: "secure", Value: "v", Secure: true},
+	})
+	if got := strict.GetCookie("insecure"); got != nil {
+		t.Errorf("security-violating cookie was stored: %v", got)
+	}
+	if got := strict.GetCookie("secure"); got == nil {
+		t.Error("policy-satisfying cookie was not stored")
+	}
+}
+
+// TestSessionManager_CaptureSkipsInvalidHeaders pins the option-capture skip:
+// an invalid header carried by a request option is skipped by
+// captureFromOptions instead of poisoning the session map (the same
+// validate-then-store gate the direct SetHeaders path applies).
+func TestSessionManager_CaptureSkipsInvalidHeaders(t *testing.T) {
+	sm := newTestSession(t)
+
+	sm.captureFromOptions([]RequestOption{
+		WithHeader("X-Good", "v"),
+		WithHeader("X-Bad\n", "v"),
+	})
+
+	if got := sm.GetHeaders()["X-Good"]; got != "v" {
+		t.Errorf("valid header not captured: %q", got)
+	}
+	if got := sm.GetHeaders()["X-Bad\n"]; got != "" {
+		t.Errorf("invalid header captured into the session: %q", got)
+	}
+}
+
+// TestCookieMatchesRequest_Boundaries pins the RFC 6265 replay-scoping rules
+// directly: the Secure/cleartext gate, the "" and non-"/" default-to-match-all
+// path handling, and the path-segment-boundary prefix rule ("/admin" must not
+// match "/adminx"; "/admin/" must match "/admin/x").
+func TestCookieMatchesRequest_Boundaries(t *testing.T) {
+	tests := []struct {
+		name      string
+		cookie    *http.Cookie
+		reqPath   string
+		secureTLS bool
+		want      bool
+	}{
+		{"secure cookie over http", &http.Cookie{Name: "a", Secure: true, Path: "/"}, "/x", false, false},
+		{"secure cookie over https", &http.Cookie{Name: "a", Secure: true, Path: "/"}, "/x", true, true},
+		{"empty path matches everything", &http.Cookie{Name: "a", Path: ""}, "/any/deep/path", false, true},
+		{"non-slash path ignored, matches all", &http.Cookie{Name: "a", Path: "admin"}, "/anything", false, true},
+		{"exact path match", &http.Cookie{Name: "a", Path: "/admin"}, "/admin", false, true},
+		{"prefix on segment boundary", &http.Cookie{Name: "a", Path: "/admin"}, "/admin/settings", false, true},
+		{"prefix must not blend into a longer segment", &http.Cookie{Name: "a", Path: "/admin"}, "/adminx", false, false},
+		{"trailing-slash cookie path", &http.Cookie{Name: "a", Path: "/admin/"}, "/admin/settings", false, true},
+		{"outside cookie path", &http.Cookie{Name: "a", Path: "/admin"}, "/public", false, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := cookieMatchesRequest(tt.cookie, tt.reqPath, tt.secureTLS); got != tt.want {
+				t.Errorf("cookieMatchesRequest(%+v, %q, %v) = %v, want %v",
+					tt.cookie, tt.reqPath, tt.secureTLS, got, tt.want)
+			}
+		})
 	}
 }

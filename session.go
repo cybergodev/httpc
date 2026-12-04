@@ -38,6 +38,11 @@ func DefaultSessionConfig() SessionConfig {
 // Create one with NewSessionManager or NewSessionManagerDefault; a zero-value
 // SessionManager is also usable — its internal maps initialize lazily on the
 // first write.
+//
+// Cookies are stored keyed by name only: a same-name cookie with a different
+// Path or Domain overwrites the earlier one. DomainClient scopes each session
+// to a single base origin, so this is not hit in normal use; sharing one
+// SessionManager across origins that set same-name cookies is not supported.
 type SessionManager struct {
 	mu             sync.RWMutex
 	cookies        map[string]*http.Cookie
@@ -66,7 +71,8 @@ func NewSessionManager(cfg SessionConfig) (*SessionManager, error) {
 
 // NewSessionManagerDefault creates a SessionManager with default settings.
 // It is a convenience shortcut for NewSessionManager(DefaultSessionConfig()),
-// mirroring NewDefault() for the main client.
+// mirroring NewDefault() for the main client. Like NewSessionManager, it
+// currently always returns a nil error.
 //
 // Example:
 //
@@ -255,7 +261,7 @@ func cookieMatchesRequest(c *http.Cookie, reqPath string, secureScheme bool) boo
 // If cookie security is configured, validates against security requirements.
 // A cookie with RFC 6265 deletion semantics (MaxAge < 0 or an Expires in the
 // past) removes the stored cookie instead of being stored — same rule the
-// capture path applies (see isDeletionCookie).
+// capture path applies.
 func (s *SessionManager) SetCookie(cookie *http.Cookie) error {
 	if s == nil {
 		return fmt.Errorf("session manager is nil")
@@ -369,8 +375,8 @@ func (s *SessionManager) ClearCookies() {
 }
 
 // GetCookies returns a copy of all session cookies. Cookies whose Expires
-// moment has passed are omitted (see isExpiredCookie) — the returned view
-// matches what a request would actually send.
+// moment has passed are omitted — the returned view matches what a request
+// would actually send.
 func (s *SessionManager) GetCookies() []*http.Cookie {
 	if s == nil {
 		return nil

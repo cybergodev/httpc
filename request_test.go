@@ -747,6 +747,26 @@ func TestWithContext(t *testing.T) {
 			t.Fatalf("Request with context failed: %v", err)
 		}
 	})
+
+	t.Run("option context replaces the ctx parameter", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client, _ := newTestClient()
+		defer func() { _ = client.Close() }()
+
+		// ctxParam is cancelled up front: if it won, the request fails
+		// immediately. The option's context must replace it (last write wins).
+		ctxParam, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := client.Request(ctxParam, "GET", server.URL, WithContext(context.Background()))
+		if err != nil {
+			t.Fatalf("WithContext should replace the cancelled ctx parameter, got error: %v", err)
+		}
+	})
 }
 
 // ----------------------------------------------------------------------------
@@ -960,6 +980,85 @@ func TestConvertToForm(t *testing.T) {
 		}
 		if got != "k=v" {
 			t.Errorf("expected 'k=v', got %q", got)
+		}
+	})
+
+	t.Run("nil map[string]string", func(t *testing.T) {
+		_, err := convertToForm(map[string]string(nil))
+		if err == nil {
+			t.Error("expected error for nil map")
+		}
+	})
+}
+
+// TestEncodeFormFields pins the form encoder: deterministic sorted output
+// regardless of map iteration order, escaping parity with url.Values.Encode
+// (modulo %20 vs + for spaces, a documented deliberate difference), and
+// correctness of the pooled-scratch paths (single-field fast path and the
+// >maxFormKeys oversized case that bypasses the pool).
+func TestEncodeFormFields(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty map is empty string", func(t *testing.T) {
+		if got := encodeFormFields(map[string]string{}); got != "" {
+			t.Errorf("encodeFormFields(empty) = %q, want %q", got, "")
+		}
+	})
+
+	t.Run("single field skips sorting scratch", func(t *testing.T) {
+		if got := encodeFormFields(map[string]string{"only": "field"}); got != "only=field" {
+			t.Errorf("single field = %q, want %q", got, "only=field")
+		}
+	})
+
+	t.Run("output is sorted and deterministic", func(t *testing.T) {
+		data := map[string]string{"z": "26", "a": "1", "m": "13", "b": "2"}
+		first := encodeFormFields(data)
+		for range 10 {
+			if got := encodeFormFields(data); got != first {
+				t.Fatalf("nondeterministic output: %q vs %q", got, first)
+			}
+		}
+		if first != "a=1&b=2&m=13&z=26" {
+			t.Errorf("sorted output = %q, want %q", first, "a=1&b=2&m=13&z=26")
+		}
+	})
+
+	t.Run("escaping parity with url.Values.Encode modulo space", func(t *testing.T) {
+		data := map[string]string{
+			"key one":    "value&two=?",
+			"key/2":      "pé",
+			"equal=sign": "a=b",
+		}
+		got := encodeFormFields(data)
+
+		want := url.Values{}
+		for k, v := range data {
+			want.Set(k, v)
+		}
+		wantEncoded := strings.ReplaceAll(want.Encode(), "+", "%20")
+
+		if got != wantEncoded {
+			t.Errorf("escaping mismatch:\n got %q\nwant %q", got, wantEncoded)
+		}
+	})
+
+	t.Run("oversized map beyond pool cap still encodes", func(t *testing.T) {
+		data := make(map[string]string, maxFormKeys+10)
+		for i := range maxFormKeys + 10 {
+			data[fmt.Sprintf("k%03d", i)] = fmt.Sprintf("v%03d", i)
+		}
+		got := encodeFormFields(data)
+		if !strings.Contains(got, "k000=v000") || !strings.Contains(got, "k073=v073") {
+			t.Errorf("oversized encoding missing entries: %q", got[:min(len(got), 80)])
+		}
+		// Full parity check against the stdlib baseline for the same map.
+		want := url.Values{}
+		for k, v := range data {
+			want.Set(k, v)
+		}
+		if got != strings.ReplaceAll(want.Encode(), "+", "%20") {
+			t.Error("oversized encoding does not match stdlib parity")
 		}
 	})
 }

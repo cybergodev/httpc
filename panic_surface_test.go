@@ -235,7 +235,7 @@ func TestConstructorHostileInputsDoNotPanic(t *testing.T) {
 // transport activity in engine.Request.
 func hostileOptions() []RequestOption {
 	return []RequestOption{
-		nil, // skipped by design (panic_safety_test.go pins the wire path)
+		nil, // skipped by design (TestRequestNilOptionIsSkipped below pins the wire path)
 		WithHeader("", ""),
 		WithHeaderMap(nil),
 		WithUserAgent(""),

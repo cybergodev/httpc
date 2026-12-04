@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -226,7 +227,9 @@ func WithTLSFingerprint(preset string) RequestOption {
 // platform settings (Windows registry, macOS system configuration). Requests to
 // localhost/loopback and NO_PROXY-exempt hosts bypass the proxy, matching
 // net/http behavior. When no system proxy is configured the request connects
-// directly.
+// directly. Only a STATIC proxy is detected: PAC scripts (AutoConfigURL) and
+// WPAD auto-detection are not evaluated — on a PAC-only network set the proxy
+// explicitly via WithProxy or the environment variables.
 //
 // It composes with WithProxy and WithTLSFingerprint, but WithProxy takes
 // precedence: a call carrying both WithProxy and WithSystemProxy routes through
@@ -284,8 +287,8 @@ func WithUserAgent(userAgent string) RequestOption {
 
 // WithBasicAuth sets HTTP Basic Authentication using the provided username and password.
 // Unlike the equivalent WithHeader("Authorization", "Basic …"), this option is
-// NOT captured into SessionManager state (captureFromOptions only recognizes
-// the named header/cookie option types) — credentials deliberately do not
+// NOT captured into SessionManager state (only the named header/cookie option
+// types are captured) — credentials deliberately do not
 // persist into session snapshots. Re-apply it per request when using a
 // DomainClient, or use WithHeader if session capture is wanted.
 // Returns ErrInvalidCredentials if username is empty, or if username or password
@@ -445,8 +448,8 @@ func queryValueLength(v any) int {
 
 // WithJSON sets the request body as JSON and sets Content-Type to application/json.
 // This is a convenience method; the equivalent is WithBody(data, BodyJSON).
-// The value is JSON-encoded regardless of input type (see encodeExplicitBody):
-// a string "hello" is sent as the JSON value "hello" (quoted). To send raw
+// The value is JSON-encoded regardless of input type: a string "hello" is
+// sent as the JSON value "hello" (quoted). To send raw
 // JSON text or bytes verbatim, use WithBody(data) (auto) with an explicit
 // Content-Type header instead.
 // Returns an error if data is nil or cannot be encoded.
@@ -467,7 +470,7 @@ func WithJSON(data any) RequestOption {
 
 // WithXML sets the request body as XML and sets Content-Type to application/xml.
 // This is a convenience method; the equivalent is WithBody(data, BodyXML).
-// The value is XML-encoded regardless of input type (see encodeExplicitBody).
+// The value is XML-encoded regardless of input type.
 // Returns an error if data is nil or cannot be encoded.
 func WithXML(data any) RequestOption {
 	if data == nil {
@@ -516,13 +519,13 @@ func encodeExplicitBody(data any, encode func(any) ([]byte, error)) (any, error)
 // Example:
 //
 //	// Auto-detect (JSON for struct/map)
-//	result, err := client.Post(url,httpc.WithBody(data, httpc.BodyAuto))
+//	result, err := client.Post(url, httpc.WithBody(data, httpc.BodyAuto))
 //
 //	// Explicit XML
-//	result, err := client.Post(url,httpc.WithBody(data, httpc.BodyXML))
+//	result, err := client.Post(url, httpc.WithBody(data, httpc.BodyXML))
 //
 //	// Auto-detect omitted (same as BodyAuto)
-//	result, err := client.Post(url,httpc.WithBody(data))
+//	result, err := client.Post(url, httpc.WithBody(data))
 //
 // Returns an error if data is nil, or if the body type is incompatible with the
 // specified BodyKind (e.g., BodyMultipart requires *FormData, BodyForm requires
@@ -612,11 +615,55 @@ var formBuilderPool = sync.Pool{
 	New: func() any { return &bytes.Buffer{} },
 }
 
+// formKeysPool reduces allocations for the scratch key slice used to sort
+// multi-field form maps in encodeFormFields — the facade twin of the engine's
+// queryKeysPool. Stores *[]string for the same reason: the stable pointer lets
+// the backing array be reused (boxing a bare slice value into any would
+// allocate a fresh slice header on every Put, defeating the pool).
+var formKeysPool = sync.Pool{
+	New: func() any {
+		s := make([]string, 0, 4)
+		return &s
+	},
+}
+
+// maxFormKeys caps the pooled scratch slice to prevent memory bloat,
+// matching the engine's maxQueryKeys guard.
+const maxFormKeys = 64
+
+// getFormKeys returns a pointer to a zero-length scratch slice for collecting
+// form keys. Append through the pointer (*kp = append(*kp, ...)) so growth
+// updates the shared header.
+func getFormKeys() *[]string {
+	kp, ok := formKeysPool.Get().(*[]string)
+	if !ok || kp == nil {
+		s := make([]string, 0, 4)
+		return &s
+	}
+	*kp = (*kp)[:0]
+	return kp
+}
+
+// putFormKeys returns a scratch key slice to the pool after clearing the live
+// string references. clear zeroes len(*kp) slots only: key strings from
+// earlier, larger forms remain reachable in the backing array up to cap
+// (bounded at maxFormKeys = 64) until overwritten by later use — the same
+// bounded-residue trade-off the engine's putQueryKeys documents.
+func putFormKeys(kp *[]string) {
+	if kp == nil || cap(*kp) > maxFormKeys {
+		return // oversized scratch is left for GC
+	}
+	clear(*kp)
+	*kp = (*kp)[:0]
+	formKeysPool.Put(kp)
+}
+
 // encodeFormFields encodes a map[string]string to url-encoded form string.
-// Uses a pooled *bytes.Buffer (formBuilderPool) to avoid the intermediate
-// url.Values map allocation.
-// Writes escaped keys/values straight into the builder via AppendQueryEscape,
-// avoiding the intermediate string allocations that QueryEscape would incur.
+// Uses a pooled *bytes.Buffer (formBuilderPool) and a pooled scratch key slice
+// (formKeysPool) to avoid the intermediate url.Values map and per-call key
+// allocations. Writes escaped keys/values straight into the builder via
+// AppendQueryEscape, avoiding the intermediate string allocations that
+// QueryEscape would incur.
 //
 // Keys are sorted alphabetically before encoding, producing deterministic output
 // for the same input — matching url.Values.Encode() semantics. This ensures
@@ -626,12 +673,6 @@ func encodeFormFields(data map[string]string) string {
 	if len(data) == 0 {
 		return ""
 	}
-	// Sort keys for deterministic encoding (matches url.Values.Encode behavior).
-	keys := make([]string, 0, len(data))
-	for k := range data {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
 
 	sb, ok := formBuilderPool.Get().(*bytes.Buffer)
 	if !ok || sb == nil {
@@ -640,13 +681,32 @@ func encodeFormFields(data map[string]string) string {
 	sb.Reset()
 	sb.Grow(len(data) * 32)
 
-	for i, k := range keys {
-		if i > 0 {
-			sb.WriteByte('&')
+	if len(data) == 1 {
+		// Single field skips the key scratch slice: nothing to sort, and the
+		// one-field form is the common case (mirrors the engine's
+		// appendQueryParams single fast path).
+		for k, v := range data {
+			engine.AppendQueryEscape(sb, k)
+			sb.WriteByte('=')
+			engine.AppendQueryEscape(sb, v)
 		}
-		engine.AppendQueryEscape(sb, k)
-		sb.WriteByte('=')
-		engine.AppendQueryEscape(sb, data[k])
+	} else {
+		// Sort keys for deterministic encoding (matches url.Values.Encode behavior).
+		kp := getFormKeys()
+		for k := range data {
+			*kp = append(*kp, k)
+		}
+		slices.Sort(*kp)
+
+		for i, k := range *kp {
+			if i > 0 {
+				sb.WriteByte('&')
+			}
+			engine.AppendQueryEscape(sb, k)
+			sb.WriteByte('=')
+			engine.AppendQueryEscape(sb, data[k])
+		}
+		putFormKeys(kp)
 	}
 
 	result := sb.String() // String() copies; nothing aliases the pooled buffer
@@ -903,7 +963,7 @@ func WithFormData(data *FormData) RequestOption {
 // concurrent requests.
 // Only bare filenames are accepted: field names and filenames containing
 // path separators or traversal sequences ("..") are rejected outright (not
-// resolved); the lone exception also rejected is ".".
+// resolved), and the name "." is rejected as well.
 func WithFile(fieldName, filename string, content []byte) RequestOption {
 	return RequestOptionFunc(func(r RequestMutator) error {
 		if fieldName == "" {
@@ -954,6 +1014,114 @@ func WithFile(fieldName, filename string, content []byte) RequestOption {
 	})
 }
 
+// WithFileStream adds a STREAMED file upload to the request as
+// multipart/form-data: the content is read from src at send time and never
+// buffered in memory, so uploads of arbitrary size cost constant memory.
+// Merge semantics mirror WithFile (appended to the request's existing
+// *FormData; any non-form body set earlier is replaced; the same field name
+// must not appear in Files or twice in streams).
+//
+// io.Reader sources are single-shot: the request is sent with
+// Transfer-Encoding: chunked (no exact Content-Length), 307/308 redirects
+// are returned unfollowed (the body cannot be replayed), and enabling
+// retries on the request fails fast — the reader is exhausted after the
+// first attempt. Use WithFileFromPath for exact Content-Length, redirect
+// replay, and retry support.
+func WithFileStream(fieldName, filename string, src io.Reader) RequestOption {
+	return RequestOptionFunc(func(r RequestMutator) error {
+		if fieldName == "" {
+			return fmt.Errorf("field name cannot be empty")
+		}
+		if filename == "" {
+			return fmt.Errorf("filename cannot be empty")
+		}
+		if err := validation.ValidateFieldName(fieldName, "field name"); err != nil {
+			return fmt.Errorf("invalid field name: %w", err)
+		}
+		if err := validation.ValidateFieldName(filename, "filename"); err != nil {
+			return fmt.Errorf("invalid filename: %w", err)
+		}
+		if filename == "." {
+			return fmt.Errorf("invalid filename: %q", filename)
+		}
+		if src == nil {
+			return fmt.Errorf("stream source cannot be nil")
+		}
+		return appendStreamFile(r, StreamFileData{
+			FieldName: fieldName,
+			Filename:  filename,
+			Reader:    src,
+		})
+	})
+}
+
+// WithFileFromPath adds a file upload streamed from disk: the file is opened
+// at send time (never loaded into memory), the request carries an exact
+// Content-Length derived from the file size, 307/308 redirects replay by
+// re-opening the file, and retries re-open it per attempt. A file that
+// changes size between request build and send fails the request instead of
+// uploading truncated content.
+//
+// filename defaults to the base name of path and is validated like
+// WithFile's (bare names only: no separators, no ".."). Merge semantics
+// mirror WithFileStream.
+func WithFileFromPath(fieldName, path string) RequestOption {
+	return RequestOptionFunc(func(r RequestMutator) error {
+		if fieldName == "" {
+			return fmt.Errorf("field name cannot be empty")
+		}
+		if err := validation.ValidateFieldName(fieldName, "field name"); err != nil {
+			return fmt.Errorf("invalid field name: %w", err)
+		}
+		if path == "" {
+			return fmt.Errorf("file path cannot be empty")
+		}
+		if path == "." || strings.HasSuffix(path, "/") || strings.HasSuffix(path, "\\") {
+			return fmt.Errorf("invalid file path: %q", path)
+		}
+		// The derived filename is what lands in Content-Disposition, so it
+		// must pass the same bare-name gates as WithFile's. filepath.Base is
+		// GOOS-specific (backslashes are not separators on Unix), so both
+		// separator styles are checked explicitly rather than relying on the
+		// token validator to catch them.
+		filename := filepath.Base(filepath.Clean(path))
+		if filename == "." || filename == string(filepath.Separator) ||
+			strings.ContainsAny(filename, `/\`) || strings.Contains(filename, "..") {
+			return fmt.Errorf("path %q does not end in a usable filename", path)
+		}
+		if err := validation.ValidateFieldName(filename, "filename"); err != nil {
+			return fmt.Errorf("invalid filename derived from path: %w", err)
+		}
+		return appendStreamFile(r, StreamFileData{
+			FieldName: fieldName,
+			Filename:  filename,
+			Path:      path,
+		})
+	})
+}
+
+// appendStreamFile merges one StreamFileData into the request's FormData,
+// mirroring WithFile's in-place merge and rejecting a field name that would
+// produce two same-named parts (one in Files, one in Streams — servers
+// disagree on which wins, so the ambiguity is refused).
+func appendStreamFile(r RequestMutator, sf StreamFileData) error {
+	existing, ok := r.Body().(*FormData)
+	if !ok || existing == nil {
+		existing = &FormData{}
+		r.SetBody(existing)
+	}
+	if _, dup := existing.Files[sf.FieldName]; dup {
+		return fmt.Errorf("stream field %q already used by a buffered file part", sf.FieldName)
+	}
+	for i := range existing.Streams {
+		if existing.Streams[i].FieldName == sf.FieldName {
+			return fmt.Errorf("stream field %q already used by another stream part", sf.FieldName)
+		}
+	}
+	existing.Streams = append(existing.Streams, sf)
+	return nil
+}
+
 // WithTimeout sets a per-request timeout that overrides the client's default timeout.
 // Returns ErrInvalidTimeout if timeout is zero, negative, or exceeds 30 minutes.
 // Zero is rejected because the engine reads it as "not set" — the request would
@@ -980,6 +1148,9 @@ func WithTimeout(timeout time.Duration) RequestOption {
 // of the two applies (a context deadline farther out leaves the client default
 // in force, and a deadline-free context never lifts it — combine with
 // WithNoTimeout for that). Use WithTimeout to override the budget explicitly.
+// When the call also passes a ctx parameter (Request(ctx, url, opts...)), the
+// context set by this option replaces it — options apply after the parameter,
+// last write wins.
 // Returns an error if ctx is nil.
 func WithContext(ctx context.Context) RequestOption {
 	return RequestOptionFunc(func(r RequestMutator) error {
@@ -992,6 +1163,8 @@ func WithContext(ctx context.Context) RequestOption {
 }
 
 // WithMaxRetries sets the maximum number of retry attempts for this request.
+// A request with retries enabled buffers its io.Reader body once (capped by
+// Retry.MaxRetryBodySize, default 100MB) so retries can replay it.
 // Returns ErrInvalidRetry if maxRetries is negative or exceeds 10.
 //
 // Zero-value semantics across the numeric options differ by design: 0 here
@@ -1080,7 +1253,9 @@ func WithFollowRedirects(follow bool) RequestOption {
 // from untrusted user input. SSRF protection exists to prevent an attacker from
 // making your process reach private/internal endpoints; disabling it per request
 // reopens that risk for this call. For whole-client access to internal services,
-// prefer setting Security.AllowPrivateIPs=true on the Config.
+// prefer setting Security.AllowPrivateIPs=true on the Config. Clients built
+// with Security.DisablePerRequestSSRFOverride=true ignore this option in both
+// directions (the configured stance always applies).
 //
 // Example (default client blocks private IPs; this call opts in per request):
 //
@@ -1119,11 +1294,12 @@ func WithStreamBody(stream bool) RequestOption {
 // Returns ErrInvalidMaxRedirects if maxRedirects is negative or exceeds 50.
 //
 // A value of 0 disables redirect following for this request: the first
-// redirect response is returned to the caller together with a "stopped
-// after 0 redirects" error, the same shape as WithMaxRedirects(1). For a
-// variant that hands back the redirect response without an error, use
-// WithFollowRedirects(false). This per-request zero differs from the
-// config-level Security.MaxRedirects, where 0 means "not configured" and
+// redirect is not followed and the call fails with a "stopped after 0
+// redirects" error — the *Result is nil, the redirect response itself is not
+// handed back to the caller (the same error shape as exceeding any other
+// limit). For a variant that hands back the redirect response without an
+// error, use WithFollowRedirects(false). This per-request zero differs from
+// the config-level Security.MaxRedirects, where 0 means "not configured" and
 // maps to the default limit of 10.
 //
 // Counting matches net/http: the limit includes the initial request, so
@@ -1359,6 +1535,61 @@ func WithOnRequest(callback func(req RequestMutator) error) RequestOption {
 				}
 			}
 			return callback(req)
+		})
+		return nil
+	})
+}
+
+// WithAuthFunc installs a per-attempt dynamic Authorization hook: f runs
+// before the request is built (so headers it writes are validated and
+// serialized like any other) and again on every retry attempt, so
+// time-based (HMAC signatures) or nonce-based schemes refresh naturally.
+// f runs BEFORE WithOnRequest callbacks; an onRequest that also writes
+// Authorization wins (SetHeader last-write semantics).
+//
+// The hook is the escape hatch for auth schemes beyond the built-in
+// WithBasicAuth/WithBearerToken — typically paired with the stateless
+// Digest helpers:
+//
+//	var challenge httpc.DigestChallenge
+//	client.Get(url, httpc.WithOnResponse(func(resp httpc.ResponseMutator) error {
+//		challenge, _ = httpc.ParseWWWAuthenticate(resp.Headers().Get("WWW-Authenticate"))
+//		return nil
+//	}))
+//	// Second request answers the challenge:
+//	cnonce, err := httpc.NewDigestCNonce()
+//	if err != nil {
+//		return err
+//	}
+//	auth, err := httpc.BuildDigestAuthorization(challenge, "user", "pass", "GET", path, cnonce, 1)
+//	if err != nil {
+//		return err
+//	}
+//	client.Get(url, httpc.WithAuthFunc(func(ctx context.Context, req httpc.RequestMutator) error {
+//		req.SetHeader("Authorization", auth)
+//		return nil
+//	}))
+//
+// Semantics: the closure is NOT captured into Session/DomainClient state
+// (only the named header options are); cross-origin redirects strip the
+// Authorization header exactly as for static auth options; a same-origin
+// 307/308 keeps the ORIGINAL header — a digest's uri/nonce are bound to the
+// first request, so expect the replay to draw a fresh 401.
+//
+// Returns an error if f is nil.
+func WithAuthFunc(f func(ctx context.Context, req RequestMutator) error) RequestOption {
+	return RequestOptionFunc(func(r RequestMutator) error {
+		if f == nil {
+			return fmt.Errorf("auth function cannot be nil")
+		}
+		setter, ok := r.(types.AuthFuncSetter)
+		if !ok {
+			return nil
+		}
+		setter.SetAuthFuncMutator(func(req RequestMutator) error {
+			// The engine request exposes its (deadline-carrying) context;
+			// the hook sees the same budget the attempt itself runs under.
+			return f(req.Context(), req)
 		})
 		return nil
 	})

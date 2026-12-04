@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -439,6 +440,35 @@ func TestRedirectSettings_AddAndGetChain(t *testing.T) {
 			t.Errorf("Expected chain length 10, got %d", len(chain))
 		}
 	})
+
+	t.Run("chainView mirrors getChain in both regimes", func(t *testing.T) {
+		s := &redirectSettings{}
+		if got := len(s.chainView()); got != 0 {
+			t.Errorf("chainView on empty settings: len=%d, want 0", got)
+		}
+
+		// Adding 10 URLs crosses maxInlineRedirects (8), covering the inline
+		// and overflow views in one sequence.
+		urls := make([]string, 10)
+		for i := range urls {
+			urls[i] = fmt.Sprintf("http://example.com/%d", i)
+			s.addRedirect(urls[i])
+			if view := s.chainView(); len(view) != i+1 || view[i] != urls[i] {
+				t.Fatalf("after %d adds: chainView[%d]=%q (len %d), want %q", i+1, i, view[i], len(view), urls[i])
+			}
+		}
+
+		snapshot := s.getChain()
+		view := s.chainView()
+		if len(view) != len(snapshot) {
+			t.Fatalf("chainView len=%d, getChain len=%d", len(view), len(snapshot))
+		}
+		for i := range snapshot {
+			if view[i] != snapshot[i] {
+				t.Errorf("chainView[%d]=%q, getChain[%d]=%q", i, view[i], i, snapshot[i])
+			}
+		}
+	})
 }
 
 func TestRedirectSettings_Pool(t *testing.T) {
@@ -665,5 +695,78 @@ func TestCookieOverlayJar(t *testing.T) {
 	}
 	if !found {
 		t.Error("SetCookies did not forward to base jar")
+	}
+
+	// Co-located backing: each manual entry must be a distinct struct — a
+	// write through one pointer may never be visible through another.
+	overlay.manual[0].Value = "mutated"
+	if overlay.manual[1].Value == "mutated" {
+		t.Error("write through manual[0] visible in manual[1]: entries must not alias")
+	}
+}
+
+// ============================================================================
+// TRANSPORT INVARIANTS & ORIGIN COMPARISON
+// (from the former low_batch_test.go and origin_test.go)
+// ============================================================================
+
+// TestHTTPClientNoTimeoutInvariant pins the pooled-header-poisoning defense:
+// the stdlib Client wrapping the transport must NEVER carry a Timeout (a
+// non-zero deadline makes Client.send fork the request, sharing the engine's
+// pooled http.Header map with a Result-bound fork). See the INVARIANT comment
+// in newTransport.
+func TestHTTPClientNoTimeoutInvariant(t *testing.T) {
+	pool, err := connection.NewPoolManager(connection.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	defer func() { _ = pool.Close() }()
+	tr, err := newTransport(&Config{}, pool)
+	if err != nil {
+		t.Fatalf("newTransport: %v", err)
+	}
+	if tr.httpClient.Timeout != 0 {
+		t.Errorf("httpClient.Timeout = %v, must stay 0 (request deadlines are owned by the engine budget)", tr.httpClient.Timeout)
+	}
+}
+
+// TestSameOrigin covers the RFC 6454 origin comparison used by checkRedirect
+// to decide when sensitive headers are stripped: scheme, host, and effective
+// port, with scheme-default ports normalized.
+func TestSameOrigin(t *testing.T) {
+	t.Parallel()
+
+	parse := func(raw string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return u
+	}
+
+	cases := []struct {
+		name         string
+		from, to     string
+		sameOriginOK bool
+	}{
+		{"identical", "http://example.com/a", "http://example.com/b", true},
+		{"default port explicit", "http://example.com", "http://example.com:80", true},
+		{"https default port explicit", "https://example.com", "https://example.com:443", true},
+		{"port change", "http://example.com", "http://example.com:8080", false},
+		{"port change explicit to default", "https://example.com:443", "https://example.com:8443", false},
+		{"https to http same host", "https://example.com", "http://example.com", false},
+		{"http to https same host", "http://example.com", "https://example.com", false},
+		{"hostname change", "http://example.com", "http://evil.example", false},
+		{"case-insensitive host and scheme", "HTTP://EXAMPLE.com", "http://example.com", true},
+		{"different host same port", "http://a.example:9000", "http://b.example:9000", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := sameOrigin(parse(tc.from), parse(tc.to)); got != tc.sameOriginOK {
+				t.Errorf("sameOrigin(%q, %q) = %v, want %v", tc.from, tc.to, got, tc.sameOriginOK)
+			}
+		})
 	}
 }

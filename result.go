@@ -381,8 +381,7 @@ func (r *Result) String() string {
 // The file path is validated for security (path traversal, symlinks, etc.).
 //
 // The body is written to a "<path>.httpc-tmp" sibling and atomically renamed
-// into place, matching writeDownloadBody's TOCTOU posture: a symlink swapped
-// in between prepareFilePath's Lstat check and the write is never opened for
+// into place: a symlink swapped in after the path check is never opened for
 // writing, and an interrupted save never leaves a partial destination file.
 func (r *Result) SaveToFile(filePath string) error {
 	// len check matches Unmarshal's emptiness rule: a non-nil zero-byte body

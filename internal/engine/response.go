@@ -460,18 +460,30 @@ func (p *responseProcessor) readBody(httpResp *http.Response, encoding string) (
 
 	contentLength := httpResp.ContentLength
 
-	// Fast path: known Content-Length, not compressed, within safe size.
-	// Read directly into a pre-sized slice — avoids bytes.Buffer allocation entirely.
-	// Extended to maxBufferSize (512KB) to cover most API responses without buffer pool overhead.
-	if !isCompressed && contentLength > 0 && contentLength <= int64(maxBufferSize) {
-		// Fail fast with the clear "exceeds limit" message instead of the
-		// misleading "unexpected EOF" that io.ReadFull produces when the limit
-		// reader stops it short of the declared Content-Length. HEAD responses
-		// carry Content-Length with no body and must keep passing (n==0, EOF).
-		isHead := httpResp.Request != nil && httpResp.Request.Method == http.MethodHead
-		if contentLength > maxSize && !isHead {
-			return nil, fmt.Errorf("response body exceeds limit of %d bytes", maxSize)
-		}
+	// Fail fast with the clear "exceeds limit" message for a declared
+	// Content-Length beyond the cap — identity bodies only: for compressed
+	// responses maxSize is the DECOMPRESSED cap and the declared length is
+	// compressed bytes, which says nothing about the inflated size (a 5MB
+	// gzip stream may inflate to 500KB), so their ceiling stays the slow
+	// path's post-inflate check. HEAD responses carry Content-Length with no
+	// body and must keep passing (n==0, EOF below).
+	isHead := httpResp.Request != nil && httpResp.Request.Method == http.MethodHead
+	if !isCompressed && !isHead && contentLength > maxSize {
+		return nil, fmt.Errorf("response body exceeds limit of %d bytes", maxSize)
+	}
+
+	// Fast path: known Content-Length, not compressed. Read directly into a
+	// pre-sized slice — avoids bytes.Buffer allocation entirely. The direct
+	// read is bounded by the enforced limit above (a lying Content-Length
+	// wastes at most the bytes the buffered slow path would have grown into
+	// before its own limit check), and it saves the doubling growth plus the
+	// terminal right-size copy for large known-length responses that the old
+	// 512KB ceiling pushed into the slow path. HEAD responses keep the 512KB
+	// ceiling: they legitimately declare sizes far beyond any body they will
+	// ever deliver (that is their purpose), so pre-sizing to the declared
+	// length there would let a hostile header force a huge allocation; past
+	// the ceiling they take the slow path, whose read returns (0, EOF).
+	if !isCompressed && contentLength > 0 && (!isHead || contentLength <= int64(maxBufferSize)) {
 		body := make([]byte, contentLength)
 		n, err := io.ReadFull(reader, body)
 		if err != nil {
@@ -495,12 +507,7 @@ func (p *responseProcessor) readBody(httpResp *http.Response, encoding string) (
 			}
 			n = 0
 		}
-		body = body[:n]
-
-		if int64(len(body)) > maxSize {
-			return nil, fmt.Errorf("response body exceeds limit of %d bytes", maxSize)
-		}
-		return body, nil
+		return body[:n], nil
 	}
 
 	// Slow path: unknown size (chunked), compressed, or large response.
@@ -563,13 +570,17 @@ func (p *responseProcessor) createDecompressor(br *bufio.Reader, encoding string
 		// Try to get a pooled gzip reader
 		if pooled, ok := gzipReaderPool.Get().(*gzip.Reader); ok && pooled != nil {
 			if err := pooled.Reset(br); err != nil {
-				// SECURITY: Reset failed - discard the reader instead of returning to pool.
-				// A reader in error state may cause issues for subsequent users.
-				// The discarded reader will be garbage collected.
-				// Return the Reset error directly: Reset may already have
-				// consumed header bytes from the bufio wrapper, so a fresh
-				// gzip.NewReader over the same partially-drained stream would
-				// misreport the corruption as a different "invalid header" error.
+				// Discard the Reset-failed reader (GC) rather than re-pooling
+				// it. stdlib gzip.Reader.Reset assigns the fresh struct fields
+				// before reading the header, so a failed Reset leaves no
+				// sticky state and re-pooling would in fact be safe — see the
+				// twin pool in internal/fingerprint/decode.go
+				// (acquireGzipReader), which re-pools. Discarding is the
+				// conservative choice here; return the Reset error directly:
+				// Reset may already have consumed header bytes from the bufio
+				// wrapper, so a fresh gzip.NewReader over the same
+				// partially-drained stream would misreport the corruption as
+				// a different "invalid header" error.
 				return nil, fmt.Errorf("gzip reset: %w", err)
 			}
 			wrapper, _ := gzipReaderWrapperPool.Get().(*pooledGzipReader)

@@ -39,7 +39,7 @@ func (a *Adapter) preflightSSRF(req *http.Request) error {
 
 	// Literal IPs validate directly; no DNS, no window at all.
 	if ip := net.ParseIP(host); ip != nil {
-		if err := validation.ValidateIPWithExemptions(ip, a.cfg.ExemptNets); err != nil {
+		if err := validation.ValidateIPWithExemptions(ip, a.cfg.ExemptNets, a.cfg.BlockBenchmarkRange); err != nil {
 			return fmt.Errorf("fingerprint: SSRF protection: %w", err)
 		}
 		return nil
@@ -58,9 +58,9 @@ func (a *Adapter) preflightSSRF(req *http.Request) error {
 		err     error
 	)
 	if a.cfg.ResolveCache != nil {
-		allowed, err = a.cfg.ResolveCache.Filtered(req.Context(), host, a.cfg.ExemptNets, 0, a.cfg.DNSLookup)
+		allowed, err = a.cfg.ResolveCache.Filtered(req.Context(), host, a.cfg.ExemptNets, a.cfg.BlockBenchmarkRange, 0, a.cfg.DNSLookup)
 	} else {
-		allowed, err = validation.ResolveFilteredIPs(req.Context(), host, a.cfg.ExemptNets, 0, a.cfg.DNSLookup)
+		allowed, err = validation.ResolveFilteredIPs(req.Context(), host, a.cfg.ExemptNets, a.cfg.BlockBenchmarkRange, 0, a.cfg.DNSLookup)
 	}
 	if err != nil {
 		return fmt.Errorf("fingerprint: SSRF pre-flight: DNS resolution failed for %s: %w", host, err)

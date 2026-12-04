@@ -43,7 +43,11 @@ const (
 	ErrorTypeResponseRead ErrorType = engine.ErrorTypeResponseRead
 	// ErrorTypeTransport indicates an HTTP transport-level error.
 	ErrorTypeTransport ErrorType = engine.ErrorTypeTransport
-	// ErrorTypeRetryExhausted indicates all retry attempts have been exhausted.
+	// ErrorTypeRetryExhausted indicates the retry budget was exhausted: the
+	// terminal error carries this type and wraps the LAST attempt's
+	// classified error (Timeout, Network, …) as its Cause — errors.Is/As
+	// still reach it. Attempts is the total attempts made; IsRetryable()
+	// is false.
 	ErrorTypeRetryExhausted ErrorType = engine.ErrorTypeRetryExhausted
 	// ErrorTypeTLS indicates a TLS handshake or protocol error.
 	ErrorTypeTLS ErrorType = engine.ErrorTypeTLS
@@ -119,7 +123,7 @@ var (
 	ErrResponseBodyEmpty = errors.New("response body is empty")
 
 	// ErrResponseBodyTooLarge is returned by Result.Unmarshal when the body
-	// exceeds the fixed 50MB JSON limit (maxJSONSize) — not governed by
+	// exceeds the fixed 50MB JSON limit — not governed by
 	// Config.MaxResponseBodySize. Stream such bodies via Download or read
 	// RawBody directly.
 	ErrResponseBodyTooLarge = errors.New("response body too large")

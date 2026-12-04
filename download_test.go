@@ -3,7 +3,10 @@ package httpc
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -575,6 +579,19 @@ func TestPrepareFilePath_Security(t *testing.T) {
 		}
 	})
 
+	t.Run("Parent directory is a file", func(t *testing.T) {
+		// A path component occupied by an existing FILE makes MkdirAll fail —
+		// the last line of defense before the download lock is taken.
+		blocker := filepath.Join(t.TempDir(), "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := prepareFilePath(filepath.Join(blocker, "sub", "file.txt"))
+		if err == nil || !strings.Contains(err.Error(), "create directories") {
+			t.Errorf("prepareFilePath under a file parent = %v, want MkdirAll failure", err)
+		}
+	})
+
 	t.Run("Valid path accepted", func(t *testing.T) {
 		tempDir := t.TempDir()
 		validPath := filepath.Join(tempDir, "subdir", "file.txt")
@@ -619,6 +636,24 @@ func TestPrepareFilePath_Security(t *testing.T) {
 		_, err := prepareFilePath(maxLenPath)
 		if err != nil {
 			t.Errorf("Max length path should be accepted: %v", err)
+		}
+	})
+
+	// System-path denial through the full prepareFilePath wiring (TestIsSystemPath
+	// pins the predicate itself): a protected directory must be rejected as a
+	// download destination, not just flagged by the predicate.
+	t.Run("System path denied", func(t *testing.T) {
+		systemPath := map[string]string{
+			"windows": `C:\Windows\Temp\httpc-e2e-evil.exe`,
+			"darwin":  "/usr/bin/httpc-e2e-evil",
+			"linux":   "/etc/httpc-e2e-evil",
+		}[runtime.GOOS]
+		if systemPath == "" {
+			t.Skipf("no system-path pin for GOOS=%s", runtime.GOOS)
+		}
+		_, err := prepareFilePath(systemPath)
+		if err == nil || !strings.Contains(err.Error(), "system path") {
+			t.Errorf("prepareFilePath(%q) = %v, want system-path denial", systemPath, err)
 		}
 	})
 }
@@ -1053,7 +1088,7 @@ func TestWriteDownloadBody_UnsupportedChecksumAlgorithm(t *testing.T) {
 	opts := &DownloadConfig{
 		FilePath:          dest,
 		Checksum:          "deadbeef",
-		ChecksumAlgorithm: "md5", // unsupported
+		ChecksumAlgorithm: "crc32", // unsupported
 	}
 
 	_, err := writeDownloadBody(downloadWriteParams{
@@ -1588,6 +1623,97 @@ func TestDownload_ChecksumDefaultAlgorithm(t *testing.T) {
 	})
 }
 
+// TestDownload_ChecksumAlgorithms pins that every supported ChecksumAlgorithm
+// (sha256/sha1/sha512/md5) verifies end-to-end: a correct hash passes, a wrong
+// hash of the same algorithm fails — proving the hasher is really switched,
+// not silently falling back to SHA-256.
+func TestDownload_ChecksumAlgorithms(t *testing.T) {
+	content := []byte("multi-algorithm checksum payload")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(content)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(content)
+	}))
+	defer server.Close()
+
+	config := DefaultConfig()
+	config.Security.AllowPrivateIPs = true
+	client, err := New(config)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	tests := []struct {
+		name string
+		alg  ChecksumAlgorithm
+		good func() string
+	}{
+		{"sha256", ChecksumSHA256, func() string {
+			s := sha256.Sum256(content)
+			return hex.EncodeToString(s[:])
+		}},
+		{"sha1", ChecksumSHA1, func() string {
+			s := sha1.Sum(content)
+			return hex.EncodeToString(s[:])
+		}},
+		{"sha512", ChecksumSHA512, func() string {
+			s := sha512.Sum512(content)
+			return hex.EncodeToString(s[:])
+		}},
+		{"md5", ChecksumMD5, func() string {
+			s := md5.Sum(content)
+			return hex.EncodeToString(s[:])
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name+" correct", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "alg-good.bin")
+			result, err := client.Download(context.Background(), server.URL, &DownloadConfig{
+				FilePath:          path,
+				Checksum:          tt.good(),
+				ChecksumAlgorithm: tt.alg,
+			})
+			if err != nil {
+				t.Fatalf("Download with %s checksum failed: %v", tt.alg, err)
+			}
+			if result.ActualChecksum != tt.good() {
+				t.Errorf("ActualChecksum = %s, want %s", result.ActualChecksum, tt.good())
+			}
+		})
+		t.Run(tt.name+" wrong hash of same algorithm fails", func(t *testing.T) {
+			// A wrong SHA-256 of the content would also fail under SHA-1 —
+			// instead hash DIFFERENT bytes with the SAME algorithm so a
+			// fallback to any other hasher would still mismatch.
+			other := append(slices.Clone(content), '!')
+			var bad string
+			switch tt.alg {
+			case ChecksumSHA1:
+				s := sha1.Sum(other)
+				bad = hex.EncodeToString(s[:])
+			case ChecksumSHA512:
+				s := sha512.Sum512(other)
+				bad = hex.EncodeToString(s[:])
+			case ChecksumMD5:
+				s := md5.Sum(other)
+				bad = hex.EncodeToString(s[:])
+			default:
+				s := sha256.Sum256(other)
+				bad = hex.EncodeToString(s[:])
+			}
+			path := filepath.Join(t.TempDir(), "alg-bad.bin")
+			_, err := client.Download(context.Background(), server.URL, &DownloadConfig{
+				FilePath:          path,
+				Checksum:          bad,
+				ChecksumAlgorithm: tt.alg,
+			})
+			if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Fatalf("want checksum-mismatch for %s, got %v", tt.alg, err)
+			}
+		})
+	}
+}
+
 // TestDownload_ConcurrentSamePath pins the in-process serialization contract:
 // while one Download to a path is in flight, a second Download to the SAME
 // path fails fast with ErrDownloadInProgress (rather than interleaving
@@ -1633,6 +1759,55 @@ func TestDownload_ConcurrentSamePath(t *testing.T) {
 
 	if err := <-firstDone; err != nil {
 		t.Errorf("first download failed: %v", err)
+	}
+}
+
+// TestValidateResumeContentRange_Boundaries ladders validateResumeContentRange
+// directly: every error branch (missing / malformed / offset-mismatched
+// header) plus every total-size outcome (declared, "*", absent, unparseable —
+// the last three report -1 "unknown" rather than guessing).
+func TestValidateResumeContentRange_Boundaries(t *testing.T) {
+	tests := []struct {
+		name         string
+		contentRange string
+		resumeOffset int64
+		wantTotal    int64
+		wantErrPart  string // empty = success
+	}{
+		{"missing header", "", 100, 0, "missing Content-Range"},
+		{"malformed: no bytes prefix", "5-10/20", 100, 0, "malformed Content-Range"},
+		{"malformed: non-numeric start", "bytes abc-10/20", 100, 0, "malformed Content-Range"},
+		{"start mismatch", "bytes 50-99/100", 100, 0, "starting at byte 50"},
+		{"declared total", "bytes 100-199/200", 100, 200, ""},
+		{"star total is unknown", "bytes 100-199/*", 100, -1, ""},
+		{"no slash is unknown", "bytes 100-199", 100, -1, ""},
+		{"unparseable total is unknown", "bytes 100-199/xyz", 100, -1, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var h http.Header
+			if tt.contentRange != "" {
+				h = http.Header{"Content-Range": []string{tt.contentRange}}
+			} else {
+				h = http.Header{}
+			}
+			total, err := validateResumeContentRange(h, tt.resumeOffset)
+			if tt.wantErrPart != "" {
+				if err == nil {
+					t.Fatalf("validateResumeContentRange(%q) = (%d, nil), want error containing %q", tt.contentRange, total, tt.wantErrPart)
+				}
+				if !strings.Contains(err.Error(), tt.wantErrPart) {
+					t.Errorf("error = %v, want containing %q", err, tt.wantErrPart)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateResumeContentRange(%q): %v", tt.contentRange, err)
+			}
+			if total != tt.wantTotal {
+				t.Errorf("total = %d, want %d", total, tt.wantTotal)
+			}
+		})
 	}
 }
 
@@ -1867,7 +2042,7 @@ func TestDownload_InvalidAlgorithmFailsBeforeRequest(t *testing.T) {
 	filePath := filepath.Join(t.TempDir(), "x.bin")
 	_, err = client.Download(context.Background(), server.URL, &DownloadConfig{
 		FilePath:          filePath,
-		ChecksumAlgorithm: "md5",
+		ChecksumAlgorithm: "crc32",
 	})
 	if err == nil || !strings.Contains(err.Error(), "unsupported checksum algorithm") {
 		t.Fatalf("error = %v, want unsupported-algorithm rejection", err)
@@ -2109,5 +2284,389 @@ func TestDownloadTotalSize_ClampsOverflow(t *testing.T) {
 	}
 	if got := downloadTotalSize(-1, 40, true); got != -1 {
 		t.Errorf("downloadTotalSize(-1, 40, true) = %d, want -1 (chunked)", got)
+	}
+}
+
+// ============================================================================
+// DOWNLOAD SECURITY — temp-sibling symlink defense and panic-safety
+// (from the former download_security_test.go)
+// ============================================================================
+
+// A planted symlink at the predictable "<dest>.httpc-tmp" name must be
+// rejected before any O_TRUNC open: O_CREATE|O_TRUNC follows the link and
+// would truncate whatever it points at, then rename the link entry onto the
+// destination.
+func TestWriteDownloadBody_RejectsSymlinkedTempSibling(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "file.bin")
+	if err := os.WriteFile(dest, []byte("victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := dest + downloadTmpSuffix
+	if err := os.Symlink(dest, link); err != nil {
+		t.Skipf("symlink creation unavailable on this system: %v", err)
+	}
+
+	_, err := writeDownloadBody(downloadWriteParams{
+		bodyReader: strings.NewReader("data"),
+		filePath:   dest,
+		opts:       &DownloadConfig{},
+		statusCode: 200,
+	})
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("err = %v, want symlink rejection", err)
+	}
+	got, readErr := os.ReadFile(dest)
+	if readErr != nil || string(got) != "victim" {
+		t.Fatalf("victim altered: readErr=%v content=%q", readErr, got)
+	}
+}
+
+// SaveToFile shares the same temp-sibling scheme and must share the check.
+func TestSaveToFile_RejectsSymlinkedTempSibling(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "saved.bin")
+	if err := os.WriteFile(dest, []byte("victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := dest + downloadTmpSuffix
+	if err := os.Symlink(dest, link); err != nil {
+		t.Skipf("symlink creation unavailable on this system: %v", err)
+	}
+
+	r := &Result{Response: &ResponseInfo{RawBody: []byte("hello")}}
+	err := r.SaveToFile(dest)
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("err = %v, want symlink rejection", err)
+	}
+	got, readErr := os.ReadFile(dest)
+	if readErr != nil || string(got) != "victim" {
+		t.Fatalf("victim altered: readErr=%v content=%q", readErr, got)
+	}
+}
+
+// The resume branch appends to the destination itself (no temp sibling), so
+// it re-checks the destination immediately before the O_APPEND open: a
+// symlink swapped in during the network transfer would otherwise be opened
+// through (prepareFilePath validated the path before the request ran).
+func TestWriteDownloadBody_RejectsSymlinkedDestination_Resume(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "resume.bin")
+	target := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(target, []byte("victim"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, dest); err != nil {
+		t.Skipf("symlink creation unavailable on this system: %v", err)
+	}
+
+	_, err := writeDownloadBody(downloadWriteParams{
+		bodyReader:   strings.NewReader("data"),
+		filePath:     dest,
+		opts:         &DownloadConfig{},
+		resumed:      true,
+		resumeOffset: 3,
+		statusCode:   206,
+	})
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("err = %v, want symlink rejection", err)
+	}
+	got, readErr := os.ReadFile(target)
+	if readErr != nil || string(got) != "victim" {
+		t.Fatalf("victim altered: readErr=%v content=%q", readErr, got)
+	}
+}
+
+// panickingReader simulates user code failing mid-copy (a panicking
+// ProgressCallback unwinds through the same frames).
+type panickingReader struct{}
+
+func (panickingReader) Read([]byte) (int, error) { panic("boom") }
+
+// A panic between open and the explicit closes must not leak the file
+// handle: writeDownloadBody's panic-safety defer closes it during unwinding.
+// On Windows a still-open (delete-pending) handle blocks reopening the path
+// by name, which is what this test observes.
+func TestWriteDownloadBody_PanicClosesFileHandle(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "panic.bin")
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = writeDownloadBody(downloadWriteParams{
+			bodyReader: panickingReader{},
+			filePath:   dest,
+			opts:       &DownloadConfig{},
+			statusCode: 200,
+		})
+	}()
+	if recovered == nil {
+		t.Fatal("expected panic to propagate to the caller")
+	}
+
+	tmp := dest + downloadTmpSuffix
+	_ = os.Remove(tmp) // succeeds (delete-pending) even with a leaked handle
+	// A leaked handle leaves the file delete-pending, so creating a new file
+	// at the same path fails; with the defer's close it succeeds.
+	if err := os.WriteFile(tmp, []byte("fresh"), filePermissions); err != nil {
+		t.Fatalf("temp path not reusable (handle leaked?): %v", err)
+	}
+}
+
+// ============================================================================
+// FILE-PATH SECURITY POLICY — ADS / reserved devices / system paths
+// (from the former file_security_test.go)
+// ============================================================================
+
+// Windows-reserved-path tests. The pure helpers (rejectAlternateDataStream,
+// rejectReservedDeviceName) are exercised unconditionally — they encode the
+// Windows policy itself and carry no runtime.GOOS branch — so Linux CI also
+// covers the policy logic. The prepareFilePath integration cases only assert
+// on windows, where the policy is active (elsewhere the check is a
+// deliberate no-op so ordinary names like "com1" stay legal).
+
+func TestRejectAlternateDataStream(t *testing.T) {
+	allowed := []string{
+		`C:\Users\me\report.pdf`,
+		`C:\Users\me\data.tar.gz`,
+		`C:`,
+		`C:/Users/me/report.pdf`,
+	}
+	for _, p := range allowed {
+		if err := rejectAlternateDataStream(p); err != nil {
+			t.Errorf("rejectAlternateDataStream(%q) = %v, want nil", p, err)
+		}
+	}
+
+	blocked := []string{
+		`C:\Users\me\file.txt:ads`,      // classic ADS
+		`C:\Users\me\file.txt:$DATA`,    // explicit stream name
+		`C:\Users\me\dir:name\file.txt`, // colon in a directory component
+		`file.txt:ads`,                  // relative form
+		`C:\Users\me\a:b\c:d`,           // multiple colons
+		`C:\Users\me\file.txt:hidden`,   // trailing stream
+	}
+	for _, p := range blocked {
+		if err := rejectAlternateDataStream(p); err == nil {
+			t.Errorf("rejectAlternateDataStream(%q) = nil, want error", p)
+		}
+	}
+}
+
+func TestRejectReservedDeviceName(t *testing.T) {
+	blocked := []string{
+		`CON`, `con`, `Con`,
+		`CON.txt`, `con.tar.gz`, `NUL.log`,
+		`COM1`, `com9`, `LPT1`, `lpt9`,
+		`PRN`, `AUX`,
+		`C:\data\CON`,           // absolute, final component only
+		`C:\data\COM1.out`,      // device + extension
+		`downloads/NUL.txt`,     // forward separators
+		`NUL.`, `CON `, `NUL  `, // trailing dot/spaces
+	}
+	for _, p := range blocked {
+		if err := rejectReservedDeviceName(p); err == nil {
+			t.Errorf("rejectReservedDeviceName(%q) = nil, want error", p)
+		}
+	}
+
+	allowed := []string{
+		`console.log`, `connect.txt`, `contacts.csv`, // share a prefix, not equal
+		`config.json`, `compute.go`,
+		`C:\data\console.log`,
+		`context_notes.txt`,
+		``,
+		`C:\`, `C:\data\`, // trailing separator: empty base component
+		`pronto.txt`, `auxiliary.go`,
+	}
+	for _, p := range allowed {
+		if err := rejectReservedDeviceName(p); err != nil {
+			t.Errorf("rejectReservedDeviceName(%q) = %v, want nil", p, err)
+		}
+	}
+}
+
+// TestRejectShortNameComponents ladders the 8.3 alias detector over DIRECTORY
+// components only (the final component is exempt — a new file may legitimately
+// carry such a name). Short names alias existing directories, defeating the
+// literal-text system-path and symlink comparisons.
+func TestRejectShortNameComponents(t *testing.T) {
+	blocked := []string{
+		`C:\PROGRA~1\evil\x.exe`,    // classic Program Files alias
+		`C:/PROGRA~1/evil/x.exe`,    // forward separators
+		`C:\DOCUME~1\me\file.txt`,   // Documents and settings alias
+		`C:\a~1\b~2\x.bin`,          // multiple alias components
+		`C:\ab~1.123\x`,             // alias with a ≤3-char extension
+		`relative/PROGRA~1/inner/x`, // relative directory portion
+		`C:\PROGRA~1\x`,             // alias directory, file at its root
+	}
+	for _, p := range blocked {
+		if err := rejectShortNameComponents(p); err == nil {
+			t.Errorf("rejectShortNameComponents(%q) = nil, want rejection", p)
+		}
+	}
+
+	allowed := []string{
+		`C:\data\PROGRA~1`,      // final component exempt
+		`report~1.txt`,          // no directory portion at all
+		`C:\notes~2024\x`,       // base exceeds 8 chars — a long name
+		`C:\PROGRA~10\x`,        // 9-char base exceeds the 8-char alias shape
+		`C:\a~b~1\x`,            // non-digit after the first '~'
+		`C:\ab~1.1234\x`,        // extension exceeds 3 chars
+		`C:\longname~12345\x`,   // exceeds the 12-char component cap
+		`C:\plain\dir\file.exe`, // no tildes anywhere
+	}
+	for _, p := range allowed {
+		if err := rejectShortNameComponents(p); err != nil {
+			t.Errorf("rejectShortNameComponents(%q) = %v, want nil", p, err)
+		}
+	}
+}
+
+// TestRejectTrailingDotOrSpace pins the lock-key aliasing rule: Win32 strips a
+// trailing '.' or SP at creation, so "data.bin." and "data.bin" name the SAME
+// physical file while acquireDownloadLock keys them apart. "." and ".." are
+// Clean-resolved path elements, not filename spellings, and pass.
+func TestRejectTrailingDotOrSpace(t *testing.T) {
+	blocked := []string{
+		`data.bin.`,
+		`trailing space `,
+		`C:\dir\x.`,
+		`C:\dir\x `,
+		`dir/x. `,
+	}
+	for _, p := range blocked {
+		if err := rejectTrailingDotOrSpace(p); err == nil {
+			t.Errorf("rejectTrailingDotOrSpace(%q) = nil, want rejection", p)
+		}
+	}
+
+	allowed := []string{
+		`.`,
+		`..`,
+		`data.bin`,
+		`C:\dir\file.go`,
+		`C:\`,     // empty final component
+		"a\tab\t", // trailing TAB is not SP; Win32 does not strip it (only '.' and SP)
+	}
+	for _, p := range allowed {
+		if err := rejectTrailingDotOrSpace(p); err != nil {
+			t.Errorf("rejectTrailingDotOrSpace(%q) = %v, want nil", p, err)
+		}
+	}
+}
+
+func TestPrepareFilePath_WindowsReserved(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("DOS device / ADS filtering is active on windows only")
+	}
+	cases := []string{
+		`CON`,
+		`con.txt`,
+		filepath.Join(t.TempDir(), "COM1"),
+		filepath.Join(t.TempDir(), "report.pdf") + ":ads",
+		// Trailing dot/space: Win32 strips both at creation, so these alias
+		// the lock key of the plain name — two spellings of one physical file
+		// must not reach the download lock.
+		filepath.Join(t.TempDir(), "data.bin."),
+		filepath.Join(t.TempDir(), "data.bin. "),
+		filepath.Join(t.TempDir(), "trailing space "),
+		// Trailing separator spellings: the RAW final component is empty, so
+		// the first-pass checks are blind; Clean (and Abs) normalize these
+		// back onto the device/dotted name, and the clean-form re-run rejects.
+		filepath.Join(t.TempDir(), "CON") + "/",
+		filepath.Join(t.TempDir(), "con. ") + "/",
+		filepath.Join(t.TempDir(), "data.bin.") + "/",
+		// 8.3 short name in a DIRECTORY component: aliases an existing
+		// directory, defeating the literal system-path/symlink comparisons.
+		filepath.Join(t.TempDir(), "PROGRA~1", "evil.exe"),
+	}
+	for _, p := range cases {
+		_, err := prepareFilePath(p)
+		if err == nil {
+			t.Errorf("prepareFilePath(%q) = nil error, want rejection", p)
+		}
+	}
+
+	// "." and ".." are Clean-resolved path elements, not filename spellings.
+	for _, p := range []string{filepath.Join(t.TempDir(), "."), filepath.Join(t.TempDir(), "..", "x")} {
+		if _, err := prepareFilePath(p); err != nil && strings.Contains(err.Error(), "trailing dot") {
+			t.Errorf("prepareFilePath(%q) hit the dot/space rule; Clean should resolve it first", p)
+		}
+	}
+}
+
+// TestSystemPathsPerGOOS pins the per-platform system-path denylists. The
+// lists are deliberately asymmetric: darwin blocks /usr and /var wholesale
+// (both SIP-protected — user writes there fail anyway), while linux blocks
+// the system-OWNED subtrees under /var individually and keeps /usr/local and
+// /var/tmp open (user-writable by FHS design). A future edit that drops or
+// widens an entry must update this pin consciously.
+func TestSystemPathsPerGOOS(t *testing.T) {
+	paths := getSystemPaths()
+	if len(paths) == 0 {
+		t.Fatal("getSystemPaths returned no entries")
+	}
+	mustContain := map[string][]string{
+		"windows": {"c:\\windows\\"},
+		"darwin":  {"/system/", "/usr/", "/var/"},
+		"linux":   {"/etc/", "/usr/bin/", "/var/lib/", "/var/log/", "/var/run/", "/var/spool/"},
+	}[runtime.GOOS]
+	if mustContain == nil {
+		t.Skipf("no denylist pin for GOOS=%s", runtime.GOOS)
+	}
+	for _, want := range mustContain {
+		if !slices.Contains(paths, want) {
+			t.Errorf("GOOS=%s denylist missing %q: %v", runtime.GOOS, want, paths)
+		}
+	}
+	if runtime.GOOS == "linux" {
+		for _, open := range []string{"/usr/local/", "/var/tmp/"} {
+			if slices.Contains(paths, open) {
+				t.Errorf("linux denylist must not block the user-writable %q", open)
+			}
+		}
+	}
+}
+
+// TestIsSystemPath_UnsetEnvVar pins the empty-string sentinel: os.ExpandEnv
+// substitutes "" for an unset variable, so the not-set check must compare
+// against "" — the previous raw-pattern comparison never fired and an unset
+// var degraded the prefix to "\", which fail-opened the non-C: Windows dirs
+// the literal list doesn't cover while falsely matching every drive-relative
+// "\..." path. Sequential test: it mutates process env (restored via cleanup).
+func TestIsSystemPath_UnsetEnvVar(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("env-var system path patterns are windows-only")
+	}
+
+	const varName = "SystemRoot"
+	saved, hadVar := os.LookupEnv(varName)
+	t.Cleanup(func() {
+		if hadVar {
+			_ = os.Setenv(varName, saved)
+		} else {
+			_ = os.Unsetenv(varName)
+		}
+	})
+	if err := os.Unsetenv(varName); err != nil {
+		t.Fatalf("Unsetenv(%s): %v", varName, err)
+	}
+
+	if isSystemPath(`\foo\bar.txt`) {
+		t.Errorf(`isSystemPath("\foo\bar.txt") = true with SystemRoot unset; want false (drive-relative paths are not system paths)`)
+	}
+	// The literal entries keep guarding the C: drive without the env var.
+	if !isSystemPath(`C:\Windows\System32\drivers\etc\hosts`) {
+		t.Errorf(`isSystemPath("C:\Windows\...") = false with SystemRoot unset; want true (literal entries)`)
+	}
+
+	// With the variable set to a non-C location, the expanded form gates it.
+	if err := os.Setenv(varName, `D:\Windows`); err != nil {
+		t.Fatalf("Setenv(%s): %v", varName, err)
+	}
+	if !isSystemPath(`D:\Windows\System32\x.dll`) {
+		t.Errorf(`isSystemPath("D:\Windows\System32\x.dll") = false; want true (expanded ${SystemRoot} entry)`)
 	}
 }

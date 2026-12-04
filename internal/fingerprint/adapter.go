@@ -96,6 +96,11 @@ type Config struct {
 	// ExemptNets mirrors Security.SSRFExemptCIDRs (pre-parsed).
 	ExemptNets []*net.IPNet
 
+	// BlockBenchmarkRange mirrors Security.BlockBenchmarkRange: also block
+	// 198.18.0.0/15 in the pre-flight and validating-dialer SSRF rules
+	// (validation.IsBenchmarkIP).
+	BlockBenchmarkRange bool
+
 	// DisableSessionTickets mirrors Security.TLSFingerprintDisableSessionTickets:
 	// true forces a full TLS handshake on every connection by turning the
 	// transport's session-ticket cache off. Without it the transport resumes

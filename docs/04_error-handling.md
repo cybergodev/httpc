@@ -24,7 +24,7 @@ HTTPC provides multiple layers of error handling:
 1. **Network-level errors** - Connection failures, timeouts, DNS errors (returned as `*ClientError`)
 2. **HTTP status codes** - 4xx/5xx responses are NOT returned as errors; check `result.IsSuccess()` / `IsClientError()` / `IsServerError()` instead
 3. **Validation errors** - URL parsing failures and redirect policy rejections (limit exceeded, circular redirect, blocked/whitelisted target) are classified as `ErrorTypeValidation`; note that request-option and pre-flight validation failures (e.g., an invalid cookie passed to `WithCookies`) return a plain wrapped `error`, **not** a `*ClientError`
-4. **Response parsing errors** - JSON/XML unmarshaling failures
+4. **Response parsing errors** - JSON unmarshaling failures (`Result.Unmarshal`; note that 4xx/5xx bodies are not parsed automatically)
 
 ## Error Types
 
@@ -428,7 +428,7 @@ Use `clientErr.Type` to classify errors after using `errors.As`:
 | `httpc.ErrorTypeContextCanceled` | Context was canceled by caller |
 | `httpc.ErrorTypeResponseRead` | Error reading response body |
 | `httpc.ErrorTypeTransport` | HTTP transport-level error |
-| `httpc.ErrorTypeRetryExhausted` | Reserved for retry exhaustion; in practice, when retries are exhausted the last error is returned with its original type kept — use `clientErr.Attempts` or `clientErr.IsRetryable()` to detect exhaustion instead |
+| `httpc.ErrorTypeRetryExhausted` | The retry budget was exhausted without a success; the terminal error carries this type and wraps the LAST attempt's classified error (Timeout, Network, …) as its `Cause`, so `errors.Is`/`errors.As` still reach the specific failure. `Attempts` is the total attempts made and `IsRetryable()` is `false` (`clientErr.Attempts > 1` remains a valid exhaustion check) |
 | `httpc.ErrorTypeTLS` | TLS handshake or protocol error |
 | `httpc.ErrorTypeCertificate` | Certificate validation error |
 | `httpc.ErrorTypeDNS` | DNS resolution error |

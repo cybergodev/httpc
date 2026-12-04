@@ -4,6 +4,64 @@ All notable changes to the cybergodev/httpc library will be documented in this f
 
 ---
 
+## v1.7.4 - Full-Library Audit Hardening, Digest Auth, Streamed Uploads & Performance (2026-12-05)
+
+### Breaking
+- `Security.MinTLSVersion` below TLS 1.2 is now rejected at construction (RFC 8996) — TLS 1.0/1.1 configs fail fast instead of negotiating weak TLS
+- `WithMaxRedirects(0)` now disables redirect following (previously silently fell back to the default of 10); config-level `Security.MaxRedirects: 0` still means "not configured"; `WithFollowRedirects(false)` remains the no-error disable
+- Retry-budget exhaustion returns an `ErrorTypeRetryExhausted` wrapper around the last attempt's classified error (inner error one `Unwrap` deeper; `Attempts > 1` detection unchanged)
+- An explicit `Cookie` header is now merged with per-request cookie options instead of overwritten — same-name entries resolve to the user header (previously the option cookies silently vanished)
+- Cookie parsing is stricter: `WithCookieString` rejects empty cookie names and segments without `=`
+- Windows download paths reject final components ending in `.` or space (Win32 strips both at creation; such spellings can never exist as typed)
+- `SecureConfig` posture raised: cookies enabled with the Public Suffix List, benchmark-range blocking, `DisablePerRequestSSRFOverride`, and the TLS 1.2 floor
+
+### Added
+- Streamed multipart uploads: `WithFileStream(field, filename, io.Reader)` and `WithFileFromPath(field, path)` — constant memory, exact `Content-Length`, 307/308 replay, retry-safe (`FromPath` re-opens per attempt)
+- `StreamFileData` + `FormData.Streams` — streamed multipart parts alongside buffered `Files`
+- `WithAuthFunc(f(ctx, req))` — per-attempt dynamic Authorization hook (not captured into session state)
+- RFC 7616 Digest auth helpers: `ParseWWWAuthenticate`, `BuildDigestAuthorization` (MD5/SHA-256, ±sess), `NewDigestCNonce`; new `examples/25_digest_auth`
+- Download checksums beyond SHA-256: `ChecksumSHA1`, `ChecksumSHA512`, `ChecksumMD5`
+- `Security.SSRFResolveCacheEnabled/TTL/MaxEntries` — opt-in bounded TTL cache for per-request SSRF resolution (dial-time anti-rebinding checks unaffected)
+- `Security.DisablePerRequestSSRFOverride` — locks the SSRF posture, ignoring per-request `WithAllowPrivateIPs` overrides in both directions
+- `Security.BlockBenchmarkRange` — also blocks 198.18.0.0/15 (RFC 2544) in every SSRF layer (default false)
+- `Retry.MaxRetryBodySize` — configurable retry pre-buffer cap for `io.Reader` bodies (default 100MB)
+- Standard transport now decodes brotli and zstd alongside gzip/deflate (pooled, capped by `MaxDecompressedBodySize`)
+
+### Security
+- SSRF: loopback IP literals honor `SSRFExemptCIDRs` (bare `localhost` name stays blocked); IPv6 zone identifiers validated; trailing-dot and full-width `localhost` spellings blocked at pre-check
+- Fragment-credential URLs (`#access_token=…`) are no longer cached by URL validation — OAuth implicit-grant tokens previously persisted for the process lifetime
+- Unparseable-URL redaction fails closed when a password contains `?`; sensitive-param detection covers hyphen spellings (`access-token`, `refresh-token`, …)
+- DomainClient no longer replays session state over a same-host `http://` absolute URL when the base is https (scheme-downgrade guard)
+- Fingerprint path: first-hop `Sec-Fetch-Site` is derived from the request's Origin/Referer (no more `same-origin` beside a cross-origin `Origin` — a standard bot-detection tell); iOS profiles now carry WebKit-consistent header values
+- System-proxy probe targets `.invalid` (a `NO_PROXY` bypass entry can no longer neutralize it); error classification is no longer hijacked by `parse`/`http2` substrings in URLs
+- Download hardening: UNC re-checked after `Clean`, clean-form DOS-device re-check, 8.3-short-name/hard-link same-file identity locking, case-insensitive lock keys on darwin, symlink re-check immediately before the resume append
+
+### Fixed
+- zlib-wrapped `deflate` responses (the RFC 9110 canonical form) decode correctly instead of failing with "flate: corrupt input"
+- System proxy detection: docked Macs probe every candidate network service; one malformed per-protocol entry no longer disables the whole detection; `SOCKS://` is matched case-insensitively
+- `NO_PROXY` IPv6 entries (`[::1]`) and WinINET glob spellings (`192.168.*`) now match; macOS bare-IP bypass entries compare in parsed form
+- DoH: the system-resolver fallback reserves budget from the caller deadline (timeout-failing providers no longer starve it); singleflight waiters retry after a leader deadline; cache keys are exact-case (Unicode folding could alias distinct domains)
+- IDN hostnames (`münchen.example`) now work through proxies and the TLS-fingerprint path (punycode conversion before resolution)
+- onRequest/onResponse callback failures are never retried, and an inner `*ClientError` from a callback no longer misattributes its Type/StatusCode to the outer request
+- `WithQuery`/`WithQueryMap` skip typed nils (previously rendered as `%3Cnil%3E`); `WithFile` rejects a typed-nil `*FormData` instead of panicking
+- Panic audit: nil-context `TimeoutMiddleware`, nil cookie elements, a panicking middleware factory (now an error from `New`), and the CONNECT watchdog goroutine are hardened
+- Concurrency: download-lock release ordering fixed (two writers could share one file), `ReleaseResponse` double-release made windowless, stream-body `Read`/`Close` serialized
+- The pooled request template is fully reset between uses (URL/method/header residue from the previous request was reachable via the global pool)
+
+### Changed
+- Buffered multipart/JSON bodies re-derive their 307/308 replay reader lazily instead of paying an eager full-body clone
+- Examples restructured to one directory per example (`examples/NN_name/main.go`, 25 examples incl. digest auth); READMEs and docs links repointed
+- Docs accuracy pass across READMEs/docs/godoc (11 confirmed mismatches); public doc examples are now compile-checked (`example_test.go`)
+- Test suite consolidated (124 → 85 files); overall coverage ≈94%
+
+### Performance
+- Fingerprint header pipeline precomputed per profile: header apply 222 → 3 allocs/op, fingerprint SimpleGET ~-33% ns/op
+- Known-length responses read directly up to the enforced cap (1MB declared-length: ~-50% B/op); lazy 307/308 replay removes the eager body clone
+- Proxy-path cuts: `NO_PROXY` parsed once at detection, lock-free copy-on-write snapshots for proxy/backend selection, DoH hit path shares the stored slice
+- O(n) redirect-cycle detection, cookie-overlay co-location (N+1 → 2 allocs), Request-ID canonical key hoisted, form-key scratch pooling
+
+---
+
 ## v1.7.3 - Audit Hardening, net/http Parity & Robustness Fixes (2026-10-25)
 
 ### Added

@@ -195,6 +195,21 @@ func TestApplyProfileHeaders(t *testing.T) {
 		}
 	})
 
+	// Direct adapter use can hand the pipeline a nil Header (a bare
+	// *http.Request built without one); the engine always installs a map.
+	// The pipeline must materialize it, not panic — including on the
+	// unconditional order-key writes at the end.
+	t.Run("nil header map materialized", func(t *testing.T) {
+		var h ehttp.Header
+		applyProfileHeaders(&h, "GET", chrome152Desktop, osWindows)
+		if got := wire(h, "User-Agent"); got != chrome152UA[osWindows] {
+			t.Errorf("User-Agent = %q, want the profile UA", got)
+		}
+		if len(h[ehttp.HeaderOrderKey]) == 0 {
+			t.Error("order key missing after nil-map pipeline run")
+		}
+	})
+
 	t.Run("merged unlisted names sort last", func(t *testing.T) {
 		// Synthetic profile whose merged header set contains names absent
 		// from the order table (shipped profiles list every merged name, so
@@ -371,4 +386,38 @@ func containsName(names []string, target string) bool {
 		}
 	}
 	return false
+}
+
+// BenchmarkApplyProfileHeaders isolates the per-request cost of the profile
+// header pipeline: merged-set rebuild, wire ordering, ownership pass, and the
+// order-key publication. The destination map is seeded once and re-applied —
+// applications are idempotent (the ownership pass deletes and rewrites every
+// profile-owned name on each call), so the loop measures the pipeline itself
+// without per-iteration map-copy noise. This is the before/after gate for the
+// header-plan precompute.
+func BenchmarkApplyProfileHeaders(b *testing.B) {
+	cases := []struct {
+		name    string
+		profile *browserProfile
+		method  string
+	}{
+		{"chrome-get", chrome152Desktop, "GET"},
+		{"chrome-post", chrome152Desktop, "POST"},
+		{"firefox-get", firefox148Desktop, "GET"},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			h := ehttp.Header{}
+			// Seed the caller shapes the engine produces: one profile-owned
+			// default (forces the delete pass) and one unlisted custom header.
+			h.Set("User-Agent", "httpc/1.0")
+			h.Set("X-Custom", "keep-me")
+
+			b.ReportAllocs()
+			for b.Loop() {
+				applyProfileHeaders(&h, tc.method, tc.profile, osWindows)
+			}
+		})
+	}
 }

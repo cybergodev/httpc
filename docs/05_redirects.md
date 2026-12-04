@@ -157,11 +157,14 @@ if err != nil {
 
 ```go
 // WithMaxRedirects(0) disables redirect following for this request: the first
-// redirect response is returned together with a "stopped after 0 redirects"
-// error — the same shape as WithMaxRedirects(1).
+// redirect is not followed and the call fails with a "stopped after 0
+// redirects" error (a *httpc.ClientError of Type ErrorTypeValidation) — the
+// *Result is nil; the redirect response itself is not handed back to the
+// caller. Same error shape as exceeding any other redirect limit.
 result, err := client.Get("https://example.com/redirect",
     httpc.WithMaxRedirects(0),
 )
+// here: result == nil, err != nil
 ```
 
 This per-request zero differs from the config-level `Security.MaxRedirects`,
@@ -342,7 +345,7 @@ Beyond the limit counter, the engine enforces three protections while following 
 
 ### Cross-Origin Credential Stripping
 
-When a redirect changes the request's origin — a different host, a different port (with scheme-default ports normalized, so `example.com` and `example.com:80` under http are the same origin while `example.com:8080` is not), or a different scheme — the `Authorization`, `Proxy-Authorization`, and `Cookie` headers are removed before the next hop. This includes the https → http downgrade (credentials must not travel over a plaintext hop) and, matching net/http's own behavior, the http → https upgrade on the same host.
+When a redirect changes the request's origin — a different host, a different port (with scheme-default ports normalized, so `example.com` and `example.com:80` under http are the same origin while `example.com:8080` is not), or a different scheme — the `Authorization`, `Proxy-Authorization`, `Cookie`, `X-Api-Key`, and `X-Auth-Token` headers are removed before the next hop. Any header listed in `Config.SensitiveHeaders` is stripped with them, so custom credential headers get the same treatment. This includes the https → http downgrade (credentials must not travel over a plaintext hop) and, matching net/http's own behavior, the http → https upgrade on the same host.
 
 ### SSRF Re-Validation of Redirect Targets
 
@@ -375,8 +378,8 @@ Method preservation relies on Go's `http.Client`, which replays the request body
 
 One exception mirrors `net/http`'s own rules:
 
-- A raw `io.Reader` body with `Retry.MaxRetries == 0` passes through unbuffered and **cannot be replayed** — the 307/308 response is returned as-is, as if `WithFollowRedirects(false)` had been set. Use an in-memory body, or handle the redirect manually (see [Manual Redirect Handling](#manual-redirect-handling)).
-- With `Retry.MaxRetries > 0` (default 3), `io.Reader` bodies are buffered to `[]byte` for retry safety — which also makes them replayable across 307/308 hops.
+- A raw `io.Reader` body that is not buffered for retries passes through unbuffered and **cannot be replayed** — the 307/308 response is returned as-is, as if `WithFollowRedirects(false)` had been set. Use an in-memory body, or handle the redirect manually (see [Manual Redirect Handling](#manual-redirect-handling)).
+- With `Retry.MaxRetries > 0` (default 3), `io.Reader` bodies are buffered to `[]byte` for retry safety — which also makes them replayable across 307/308 hops. The buffering happens on the retry path only: idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS, TRACE) always qualify, while non-idempotent ones (POST, PATCH, custom methods) do so only with `Retry.RetryNonIdempotent = true` (or per-request `WithRetryNonIdempotent(true)`). Under the default `false`, a non-idempotent request runs the single-attempt fast path, is never buffered, and behaves like the bullet above — its 307/308 is returned unfollowed.
 
 ## Best Practices
 
@@ -511,7 +514,7 @@ if err != nil {
 
 ## Examples
 
-See [09_redirects.go](../examples/09_redirects.go) for complete working examples:
+See [09_redirects](../examples/09_redirects/main.go) for complete working examples:
 
 1. **Automatic redirect following** - Default behavior
 2. **Disable redirect following** - Get redirect response

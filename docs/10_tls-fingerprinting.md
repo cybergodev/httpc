@@ -107,15 +107,17 @@ one browser build and age as browsers ship; a weekly CI job watches for drift
 
 The Chrome profiles cache TLS session tickets per connection
 pool and resume repeat connections with a PSK, exactly like a real browser revisiting
-a host (verified live in `session_resumption_test.go`). Profiles whose ClientHello
+a host (verified live in `internal/fingerprint/e2e_test.go`, TestSessionResumption). Profiles whose ClientHello
 carries no pre_shared_key extension (Firefox, the iOS WebKit profiles) always
 full-handshake. Set `Security.TLSFingerprintDisableSessionTickets` to force a full
 handshake on every connection.
 
 ## Limitations
 
-Fingerprinted connections are not counted in pool metrics and skip
-`Connection.EnableDoH`. Android presets (`*-android`) currently emit the desktop
+Fingerprinted connections are not counted in pool metrics. The fingerprint
+backend's own DNS resolution skips `Connection.EnableDoH` (system resolver
+only); httpc-side lookups — the SSRF pre-flight and the validating direct
+dialer — do honor it. Android presets (`*-android`) currently emit the desktop
 fingerprint bytes — placeholders pending real device captures. iOS presets
 (`*-ios`, including `safari-ios`) use real WebKit data (Safari 26.3 TLS + HTTP/2,
 byte-verified live), with the regular-header order still a desktop approximation.

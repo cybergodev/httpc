@@ -58,7 +58,12 @@ const (
 	ErrorTypeResponseRead
 	// ErrorTypeTransport indicates an HTTP transport-level error.
 	ErrorTypeTransport
-	// ErrorTypeRetryExhausted indicates all retry attempts have been exhausted.
+	// ErrorTypeRetryExhausted indicates the retry budget was exhausted
+	// without a successful attempt. The terminal error carries this Type
+	// (Code "RETRY_EXHAUSTED") while Cause holds the LAST attempt's
+	// classified error (Timeout, Network, …), still reachable via
+	// errors.Is/As/Unwrap; Attempts is the total attempts made and
+	// IsRetryable() is false (exhaustion is terminal).
 	ErrorTypeRetryExhausted
 	// ErrorTypeTLS indicates a TLS handshake or protocol error.
 	ErrorTypeTLS
@@ -310,7 +315,15 @@ func isRetryableNetworkMessage(errMsg string) bool {
 		validation.ContainsFold(errMsg, "connection closed") ||
 		validation.ContainsFold(errMsg, "broken pipe") ||
 		validation.ContainsFold(errMsg, "network error") ||
-		validation.ContainsFold(errMsg, "transport failed")
+		validation.ContainsFold(errMsg, "transport failed") ||
+		// Momentary MaxTotalConns saturation is the archetypal transient this
+		// list exists for (classifyError types ErrPoolExhausted as Network,
+		// which promises normally-retryable). Reach depends on the wrapper:
+		// through client.Do the url.Error wrapper already satisfies the
+		// net.Error check above, while the PROXIED path surfaces as an
+		// OpError{Op:"proxydial"} that preempts it — this pattern is what
+		// flips that (and any wrapper-less construction) to retryable.
+		validation.ContainsFold(errMsg, "pool exhausted")
 }
 
 // isRetryableResponseReadError determines if a response read error is retryable.
@@ -371,6 +384,36 @@ func (e *ClientError) Code() string {
 	default:
 		return "UNKNOWN_ERROR"
 	}
+}
+
+// newRetryExhaustedError wraps the final attempt's classified error in an
+// exhaustion-typed ClientError: the wrapper is the primary detection surface
+// (Type/Code/Attempts), while Cause keeps the last attempt's classified error
+// reachable via errors.Is/As/Unwrap. causeMsg is flattened from last so the
+// wrapper's Error() renders the specific failure text once, without the inner
+// ClientError's own METHOD/URL prefix or "(attempt N)" suffix.
+func newRetryExhaustedError(last *ClientError, attempts int) *ClientError {
+	e := &ClientError{
+		Type:       ErrorTypeRetryExhausted,
+		Message:    "retry budget exhausted",
+		Cause:      last,
+		URL:        last.URL,
+		Method:     last.Method,
+		Attempts:   attempts,
+		StatusCode: last.StatusCode,
+		Host:       last.Host,
+		ProxyURL:   last.ProxyURL,
+	}
+	e.urlSanitized = last.urlSanitized
+	switch {
+	case last.causeMsg != "":
+		e.causeMsg = last.causeMsg
+	case last.Cause != nil:
+		e.causeMsg = last.Cause.Error()
+	default:
+		e.causeMsg = last.Message
+	}
+	return e
 }
 
 func classifyError(err error, reqURL, method string, attempts int) *ClientError {
@@ -467,23 +510,14 @@ func classifyErrorWithSanitizedURL(err error, sanitizedURL, method string, attem
 	}
 
 	var urlErr *url.Error
+	innerMsg := ""
 	if errors.As(err, &urlErr) {
-		errMsg := urlErr.Error()
-		if validation.ContainsFold(errMsg, "http2") && validation.ContainsFold(errMsg, "invalid") {
-			clientErr.Type = ErrorTypeValidation
-			clientErr.Message = "invalid HTTP/2 request header"
-			return clientErr
-		}
-		if validation.ContainsFold(errMsg, "parse") || validation.ContainsFold(errMsg, "invalid url") || validation.ContainsFold(errMsg, "missing protocol") {
-			clientErr.Type = ErrorTypeValidation
-			clientErr.Message = "URL validation failed"
-			return clientErr
-		}
 		// Unwrap *url.Error to classify the actual underlying error.
 		// *url.Error implements net.Error, which would match the net.Error
 		// check below and produce a generic "network error occurred" message.
 		// By unwrapping here, we get to the real error type.
 		if urlErr.Err != nil {
+			innerMsg = urlErr.Err.Error()
 			err = urlErr.Err
 		}
 	}
@@ -508,6 +542,34 @@ func classifyErrorWithSanitizedURL(err error, sanitizedURL, method string, attem
 			clientErr.Message = "network operation failed"
 		}
 		return clientErr
+	}
+
+	// String probes on the unwrapped inner error run only AFTER the typed
+	// checks above, never before: the composite *url.Error message embeds the
+	// quoted request URL (so a URL containing "parse"/"http2" hijacked
+	// classification into a non-retryable "URL validation failed"), and even
+	// the INNER message can carry the hostname ("lookup
+	// invalid-http2.example.com: no such host"), which satisfied the
+	// http2∧invalid conjunction and misclassified DNS/TLS failures. Typed
+	// errors carry the ground truth these probes guess at; by this point only
+	// plain errors reach the probes. The bare "parse" substring is still
+	// deliberately not probed — it would match hostnames like
+	// "parse.example.com".
+	if urlErr != nil {
+		// "http2:" is anchored to the stdlib's message prefix (x/net/http2
+		// and its fhttp fork always emit "http2: …"): a bare "http2" would
+		// still match hostname-borne text in the plain errors that reach
+		// this point (x509 messages embed both hostnames).
+		if validation.ContainsFold(innerMsg, "http2:") && validation.ContainsFold(innerMsg, "invalid") {
+			clientErr.Type = ErrorTypeValidation
+			clientErr.Message = "invalid HTTP/2 request header"
+			return clientErr
+		}
+		if urlErr.Op == "parse" || validation.ContainsFold(innerMsg, "invalid url") || validation.ContainsFold(innerMsg, "missing protocol") {
+			clientErr.Type = ErrorTypeValidation
+			clientErr.Message = "URL validation failed"
+			return clientErr
+		}
 	}
 
 	var netErr net.Error
@@ -542,7 +604,10 @@ func classifyErrorWithSanitizedURL(err error, sanitizedURL, method string, attem
 	case validation.ContainsFold(errMsg, "redirect blocked"):
 		clientErr.Type = ErrorTypeValidation
 		clientErr.Message = "redirect blocked by policy"
-	case validation.ContainsFold(errMsg, "http2") && validation.ContainsFold(errMsg, "invalid"):
+	case validation.ContainsFold(errMsg, "http2:") && validation.ContainsFold(errMsg, "invalid"):
+		// "http2:" prefix anchor, matching the urlError-block probe above:
+		// bare "http2" matches hostname-borne text in messages that embed
+		// hostnames (x509, DNS-shaped plain errors).
 		clientErr.Type = ErrorTypeValidation
 		clientErr.Message = "invalid HTTP/2 request header"
 	case validation.ContainsFold(errMsg, "connection refused"):

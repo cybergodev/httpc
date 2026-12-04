@@ -29,7 +29,9 @@ type CookieSecurityConfig struct {
 
 	// AllowSameSiteNone allows SameSite=None attribute.
 	// This is useful for cross-site cookies but reduces security.
-	// If false and RequireSameSite is empty, cookies with SameSite=None are rejected.
+	// If false, cookies with SameSite=None are rejected regardless of
+	// RequireSameSite (even an explicit RequireSameSite: "None" is refused —
+	// opt in via this flag instead).
 	// Recommended: false for high-security applications.
 	AllowSameSiteNone bool
 

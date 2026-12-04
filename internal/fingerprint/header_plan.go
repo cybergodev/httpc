@@ -6,6 +6,15 @@ import (
 	"sync"
 )
 
+// plannedHeader is one wire-ordered entry of a header plan: the profile field
+// plus its prebuilt single-value slice. values shares no allocation with
+// per-request state — it is built once here and assigned verbatim into the
+// per-trip header map (see applyProfileHeaders for the sharing contract).
+type plannedHeader struct {
+	field  headerField
+	values []string
+}
+
 // headerPlan is the per-(profile, OS, method-class) form of the header
 // pipeline: merged set in wire order, the ownership map, and the two
 // order-key lists. All fields are immutable after build — the fhttp and
@@ -13,10 +22,11 @@ import (
 // them (fhttp's HTTP/1 writer builds a local order map, fhttp2 clones
 // req.Header, tls-client's allToLower allocates a fresh slice).
 type headerPlan struct {
-	ranked  []headerField   // merged set in wire order
-	owned   map[string]bool // lower-cased name → the profile writes a value
-	regular []string        // Header-Order value (lower-case names)
-	pseudo  []string        // PHeader-Order value
+	ranked     []plannedHeader // merged set in wire order
+	owned      map[string]bool // lower-cased name → the profile writes a value
+	ownedExact map[string]bool // profile's exact spelling → writes a value (alloc-free delete-pass lookup)
+	regular    []string        // Header-Order value (lower-case names)
+	pseudo     []string        // PHeader-Order value
 }
 
 // planKey keys the plan cache. Profile pointers are package singletons, so
@@ -66,10 +76,12 @@ func buildHeaderPlan(p *browserProfile, os osKey, isPost bool) *headerPlan {
 
 	// Sort by the lower-cased name so a header's position does not depend on
 	// the casing the profile happens to use.
-	ranked := make([]headerField, len(merged))
-	copy(ranked, merged)
+	ranked := make([]plannedHeader, len(merged))
+	for i := range merged {
+		ranked[i] = plannedHeader{field: merged[i]}
+	}
 	sort.SliceStable(ranked, func(i, j int) bool {
-		ki, kj := strings.ToLower(ranked[i].Name), strings.ToLower(ranked[j].Name)
+		ki, kj := strings.ToLower(ranked[i].field.Name), strings.ToLower(ranked[j].field.Name)
 		pi, iok := position[ki]
 		pj, jok := position[kj]
 		switch {
@@ -85,15 +97,22 @@ func buildHeaderPlan(p *browserProfile, os osKey, isPost bool) *headerPlan {
 	})
 
 	plan := &headerPlan{
-		ranked:  ranked,
-		owned:   make(map[string]bool, len(ranked)),
-		regular: make([]string, 0, len(ranked)),
-		pseudo:  make([]string, 0, 4),
+		ranked:     ranked,
+		owned:      make(map[string]bool, len(ranked)),
+		ownedExact: make(map[string]bool, len(ranked)),
+		regular:    make([]string, 0, len(ranked)),
+		pseudo:     make([]string, 0, 4),
 	}
-	for _, f := range ranked {
-		name := strings.ToLower(f.Name)
-		if f.Value != "" {
+	for i := range ranked {
+		f := &ranked[i]
+		name := strings.ToLower(f.field.Name)
+		if f.field.Value != "" {
 			plan.owned[name] = true
+			plan.ownedExact[f.field.Name] = true
+			// Prebuild the single-value slice once: applying the plan assigns
+			// this shared slice instead of allocating []string{value} per
+			// header per request (~20 allocs/request for a Chrome profile).
+			f.values = []string{f.field.Value}
 		}
 		if strings.HasPrefix(name, ":") {
 			plan.pseudo = append(plan.pseudo, name)

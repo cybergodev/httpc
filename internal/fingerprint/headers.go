@@ -55,6 +55,13 @@ import (
 func applyProfileHeaders(dst *ehttp.Header, method string, p *browserProfile, os osKey) {
 	plan := headerPlanFor(p, os, method == "POST")
 
+	// A bare *http.Request built without a Header (direct adapter use; the
+	// engine always installs a map) must not panic on the first write below
+	// or on the order-key assignments at the end — materialize up front.
+	if *dst == nil {
+		*dst = make(ehttp.Header, len(plan.ranked)+2)
+	}
+
 	// Only a name the profile actually writes a value for owns the wire
 	// exclusively, so caller keys can be matched against it without regard
 	// to their spelling. Empty placeholders (Cookie, Authorization, Origin,
@@ -68,17 +75,38 @@ func applyProfileHeaders(dst *ehttp.Header, method string, p *browserProfile, os
 	// browser produces, and one that defeats the Set semantics this pipeline
 	// promises. Deleting before writing also keeps the map from holding two
 	// keys for one field while the order list names only one of them.
+	//
+	// ownedExact is checked first: a caller key spelled exactly as the profile
+	// spells it (User-Agent, Sec-Fetch-*, …) resolves without the ToLower
+	// allocation the lower-cased map's lookup needs.
 	for name := range *dst {
-		if plan.owned[strings.ToLower(name)] {
+		if plan.ownedExact[name] || plan.owned[strings.ToLower(name)] {
 			delete(*dst, name)
 		}
 	}
 
-	for _, f := range plan.ranked {
-		if f.Value != "" {
+	for i := range plan.ranked {
+		f := &plan.ranked[i]
+		// Pseudo-headers (":method", ":authority", ...) are placeholders that
+		// only the HTTP/2 transport consumes via the pseudo-order key; they
+		// must never land in the regular header map. Shipped profiles carry
+		// them as empty placeholders so the values check below already skips
+		// them — this guard keeps that true by construction rather than by
+		// data, for the day a profile edit gives one a value.
+		if strings.HasPrefix(f.field.Name, ":") {
+			continue
+		}
+		if f.values != nil {
 			// Direct assignment: Header.Set canonicalises the key, and the
 			// key's exact spelling is what reaches the wire on HTTP/1.1.
-			(*dst)[f.Name] = []string{f.Value}
+			//
+			// values is a shared, immutable plan entry (see headerPlan).
+			// Appends to a cap-1 slice allocate a fresh array and direct
+			// index writes are the same read-only-by-convention every shared
+			// header backing here relies on: the transports and redirect
+			// copiers deep-copy or read, and the engine's wireHeaders clones
+			// values before the map reaches the caller-visible Result.
+			(*dst)[f.field.Name] = f.values
 		}
 	}
 

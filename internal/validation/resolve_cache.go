@@ -64,13 +64,18 @@ func NewResolveCache(ttl time.Duration, maxEntries int) *ResolveCache {
 // ASCII-only, and Unicode case folding would alias distinct DNS names onto
 // one verdict (e.g. U+0130 "İ.example" folds onto "i.example"), which on the
 // enforcement layers is a security hole — mixed-case spellings just spend a
-// second cache slot.
+// second cache slot. blockBenchmark is folded into the key the same way: a
+// cache shared across differing policies must not hand out the other
+// policy's verdict.
 //
 // Concurrent first lookups for the same host may each resolve (no
 // singleflight — provider calls here are cheap and the layers run one check
 // per request); the last store wins and the verdicts are identical.
-func (c *ResolveCache) Filtered(ctx context.Context, host string, exemptNets []*net.IPNet, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error)) ([]net.IP, error) {
+func (c *ResolveCache) Filtered(ctx context.Context, host string, exemptNets []*net.IPNet, blockBenchmark bool, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error)) ([]net.IP, error) {
 	key := host
+	if blockBenchmark {
+		key = "\x00bb\x00" + host // policy discriminator, unreachable via DNS names
+	}
 
 	c.mu.Lock()
 	if entry, ok := c.entries[key]; ok && c.now().Before(entry.expires) {
@@ -79,7 +84,7 @@ func (c *ResolveCache) Filtered(ctx context.Context, host string, exemptNets []*
 	}
 	c.mu.Unlock()
 
-	allowed, err := ResolveFilteredIPs(ctx, host, exemptNets, dialTimeout, lookup)
+	allowed, err := ResolveFilteredIPs(ctx, host, exemptNets, blockBenchmark, dialTimeout, lookup)
 	if err != nil {
 		return nil, err
 	}

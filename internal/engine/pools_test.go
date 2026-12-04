@@ -426,7 +426,7 @@ func TestReleaseRequest_NilIsNoOp(t *testing.T) {
 }
 
 // TestTransferHeaders_OwnershipContract validates the header ownership-transfer
-// contract (client.go:387): TransferHeaders returns the map and severs the
+// contract (response.go:939): TransferHeaders returns the map and severs the
 // Response's reference, so a second call returns nil. This avoids a redundant
 // clone when the public layer takes ownership of response headers.
 func TestTransferHeaders_OwnershipContract(t *testing.T) {
@@ -447,7 +447,7 @@ func TestTransferHeaders_OwnershipContract(t *testing.T) {
 }
 
 // TestTransferRequestHeaders_OwnershipContract mirrors the above for request
-// headers (client.go:394).
+// headers (response.go:946).
 func TestTransferRequestHeaders_OwnershipContract(t *testing.T) {
 	t.Parallel()
 	resp := &Response{requestHeaders: http.Header{"Authorization": []string{"Bearer x"}}}

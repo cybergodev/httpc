@@ -14,7 +14,8 @@ import (
 // Cookie Tests - Unified
 // ----------------------------------------------------------------------------
 // This file consolidates all cookie-related tests from request_test.go,
-// data_test.go, and response_test.go for better organization and maintainability.
+// the former data_test.go (now part of public_options_test.go), and
+// response_test.go for better organization and maintainability.
 
 // ----------------------------------------------------------------------------
 // Request Cookies - Basic Operations

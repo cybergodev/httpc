@@ -95,11 +95,20 @@ type Config struct {
 	ValidateHeaders         bool
 	StrictContentLength     bool
 
+	// DisablePerRequestSSRFOverride locks the SSRF posture: per-request
+	// AllowPrivateIPs overrides are ignored in both directions. Default false
+	// honors them (see the public SecurityConfig field).
+	DisablePerRequestSSRFOverride bool
+
 	MaxRetries    int
 	RetryDelay    time.Duration
 	MaxRetryDelay time.Duration
 	BackoffFactor float64
 	Jitter        bool
+
+	// MaxRetryBodySize caps the retry pre-buffer of io.Reader bodies in
+	// bytes. <= 0 selects the default (defaultRetryBodySize).
+	MaxRetryBodySize int64
 
 	// RetryNonIdempotent allows retrying non-idempotent methods (POST, PATCH,
 	// and custom methods). Default false: a timeout or retryable 5xx may
@@ -189,11 +198,12 @@ func NewClient(config *Config, opts ...clientOption) (*Client, error) {
 	client.retryEngine = newRetryEngine(config)
 
 	validatorConfig := &security.Config{
-		ValidateURL:        config.ValidateURL,
-		ValidateHeaders:    config.ValidateHeaders,
-		MaxRequestBodySize: config.MaxRequestBodySize,
-		AllowPrivateIPs:    config.Connection.AllowPrivateIPs,
-		ExemptNets:         config.Connection.ExemptNets,
+		ValidateURL:         config.ValidateURL,
+		ValidateHeaders:     config.ValidateHeaders,
+		MaxRequestBodySize:  config.MaxRequestBodySize,
+		AllowPrivateIPs:     config.Connection.AllowPrivateIPs,
+		ExemptNets:          config.Connection.ExemptNets,
+		BlockBenchmarkRange: config.Connection.BlockBenchmarkRange,
 	}
 	client.validator = security.NewValidatorWithConfig(validatorConfig)
 
@@ -348,12 +358,16 @@ func (c *Client) Request(ctx context.Context, method, url string, options ...Req
 	// validator reads the same override directly from secReq below.
 	// A nil context must be tolerated here like everywhere else in the engine
 	// (context.WithValue(nil, ...) panics).
-	if override := req.AllowPrivateIPs(); override != nil {
-		reqCtx := req.Context()
-		if reqCtx == nil {
-			reqCtx = backgroundCtx
+	// DisablePerRequestSSRFOverride locks the posture: the override is then
+	// ignored in both directions and the configured stance applies.
+	if !c.config.DisablePerRequestSSRFOverride {
+		if override := req.AllowPrivateIPs(); override != nil {
+			reqCtx := req.Context()
+			if reqCtx == nil {
+				reqCtx = backgroundCtx
+			}
+			req.SetContext(connection.WithAllowPrivateIPsOverride(reqCtx, *override))
 		}
-		req.SetContext(connection.WithAllowPrivateIPsOverride(reqCtx, *override))
 	}
 
 	// Use pooled security.Request for validation
@@ -361,7 +375,9 @@ func (c *Client) Request(ctx context.Context, method, url string, options ...Req
 	secReq.URL = req.URL()
 	secReq.Headers = req.Headers()
 	secReq.Body = req.Body()
-	secReq.AllowPrivateIPs = req.AllowPrivateIPs()
+	if !c.config.DisablePerRequestSSRFOverride {
+		secReq.AllowPrivateIPs = req.AllowPrivateIPs()
+	}
 
 	validationErr := c.validator.ValidateRequest(secReq)
 	c.putSecurityRequest(secReq)
@@ -503,6 +519,10 @@ func (c *Client) attachProxyContext(ctx context.Context, rotate bool) (context.C
 
 // executeWithRetry executes a request with intelligent retry logic.
 // Optimized for performance with minimal allocations and efficient error handling.
+// defaultRetryBodySize caps the retry pre-buffer of io.Reader bodies when
+// Config.MaxRetryBodySize is unset (<= 0).
+const defaultRetryBodySize int64 = 100 * 1024 * 1024 // 100MB
+
 func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 	// Determine max retries: maxRetriesUnset = not configured (use config default), 0 = explicitly disabled
 	maxRetries := req.MaxRetries()
@@ -537,6 +557,17 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 		if !allowNonIdempotent {
 			maxRetries = 0
 		}
+	}
+
+	// SAFETY: a streamed multipart body with generic io.Reader sources is
+	// single-shot — Build runs per attempt and the shared *FormData would
+	// re-wrap an exhausted reader, silently uploading an empty part on every
+	// retry. Fail fast with an actionable error instead; WithFileFromPath
+	// sources re-open per attempt and are unaffected.
+	if maxRetries > 0 && formDataHasGenericStreams(req.body) {
+		return nil, classifyError(fmt.Errorf(
+			"streamed multipart body with io.Reader sources cannot be retried (the reader is exhausted after the first attempt); use WithFileFromPath for retryable uploads or set MaxRetries to 0"),
+			req.URL(), req.Method(), 0)
 	}
 
 	// Fast path: no retries configured (most common case)
@@ -610,7 +641,8 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 	// Buffer io.Reader body for retry safety. io.Reader is consumed on
 	// first use, so subsequent retry attempts would send an empty body.
 	// Converting to []byte allows Build() to create a fresh reader per attempt.
-	// SECURITY: Cap at maxRetryBodySize to prevent OOM from large streams.
+	// SECURITY: Cap the pre-buffer (Config.MaxRetryBodySize, default 100MB)
+	// to prevent OOM from large streams.
 	if req.body != nil {
 		if r, ok := req.body.(io.Reader); ok {
 			// A typed-nil reader ((*bytes.Reader)(nil)) would panic in
@@ -632,8 +664,11 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 				return nil, classifyError(err, req.URL(), req.Method(), 0)
 			}
 
-			const maxRetryBodySize int64 = 100 * 1024 * 1024 // 100MB
-			limited := io.LimitReader(r, maxRetryBodySize+1)
+			retryCap := c.config.MaxRetryBodySize
+			if retryCap <= 0 {
+				retryCap = defaultRetryBodySize
+			}
+			limited := io.LimitReader(r, retryCap+1)
 			buf, readErr := io.ReadAll(limited)
 			if readErr != nil {
 				closeBodyReader(r) // aborting: the caller's reader is not reused
@@ -642,13 +677,13 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 				}
 				return nil, classifyError(fmt.Errorf("buffer request body failed: %w", readErr), req.URL(), req.Method(), 0)
 			}
-			if int64(len(buf)) > maxRetryBodySize {
+			if int64(len(buf)) > retryCap {
 				closeBodyReader(r) // aborting (body too large to retry)
 				if overallCancel != nil {
 					overallCancel()
 				}
 				return nil, classifyError(
-					fmt.Errorf("retry not supported for streaming bodies exceeding %d bytes", maxRetryBodySize),
+					fmt.Errorf("retry not supported for streaming bodies exceeding %d bytes", retryCap),
 					req.URL(), req.Method(), 0,
 				)
 			}
@@ -740,11 +775,14 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 			proxyConnFailed := useProxyRotation && attempt < maxRetries &&
 				errors.Is(err, connection.ErrProxyConnectionFailed)
 
-			// Fast path: the retry budget always wins.
+			// Budget exhausted: the terminal error carries ErrorTypeRetryExhausted
+			// (the primary detection surface) and wraps the LAST attempt's
+			// classified error as Cause, so errors.Is/As still reach the
+			// specific failure mode (Timeout, Network, …).
 			if attempt >= maxRetries {
 				releaseLastResp(&lastResp)
 				clientErr.Attempts = attempt + 1
-				return nil, clientErr
+				return nil, newRetryExhaustedError(clientErr, attempt+1)
 			}
 
 			// The retry policy decides. A custom RetryPolicy overrides the
@@ -852,8 +890,10 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 	if lastErr != nil {
 		if clientErr, ok := lastErr.(*ClientError); ok {
 			clientErr.Attempts = maxRetries + 1
-			clientErr.Type = ErrorTypeRetryExhausted
-			return nil, clientErr
+			// Same wrapper shape as the budget-exhausted branch above; this
+			// path is unreachable with the current loop (every iteration
+			// returns) and exists only for robustness.
+			return nil, newRetryExhaustedError(clientErr, maxRetries+1)
 		}
 		return nil, fmt.Errorf("request failed after %d attempts: %w", maxRetries+1, lastErr)
 	}
@@ -1028,6 +1068,16 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 		return sanitizedURL
 	}
 
+	// Dynamic auth hook: runs before Build (its headers join the built
+	// request) and before onRequest (an onRequest writing Authorization
+	// intentionally wins). Re-fires on every retry attempt so time- or
+	// nonce-based schemes refresh.
+	if reqCopy.authFunc != nil {
+		if err := reqCopy.authFunc(reqCopy); err != nil {
+			return nil, callbackClientError("authFunc", err, sanitizeOnce(), req.Method())
+		}
+	}
+
 	// Invoke OnRequest callback before building the HTTP request
 	if reqCopy.onRequest != nil {
 		if err := reqCopy.onRequest(reqCopy); err != nil {
@@ -1053,8 +1103,9 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 	if httpResp == nil {
 		// Defensive: a caller-supplied RoundTripper may return (nil, nil).
 		// The buffered-path defer and responseProcessor.Process both
-		// dereference httpResp, so fail here instead of panicking. This keeps
-		// the (nil, nil) guard in executeWithRetry reachable.
+		// dereference httpResp, so fail here instead of panicking. Converting
+		// (nil, nil) to an error here is what makes executeWithRetry's own
+		// (nil, nil) guards unreachable in practice.
 		return nil, classifyErrorWithSanitizedURL(errors.New("no response from transport"), sanitizeOnce(), req.Method(), 0)
 	}
 

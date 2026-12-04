@@ -752,6 +752,36 @@ func TestValidateURL_OverrideDoesNotPoisonCache(t *testing.T) {
 	}
 }
 
+// TestValidateURL_FragmentNotCached pins the fragment gate on the
+// validatedURLs cache: a URL whose fragment carries credentials (the OAuth
+// implicit-grant callback shape SanitizeURL's fragment clear exists for)
+// must be revalidated on every call, never admitted to the cache maps.
+func TestValidateURL_FragmentNotCached(t *testing.T) {
+	validator := NewValidatorWithConfig(&Config{
+		ValidateURL:     true,
+		AllowPrivateIPs: true,
+	})
+
+	frag := "https://example.com/cb#access_token=eyJhbGc"
+
+	if err := validator.validateURL(frag, nil); err != nil {
+		t.Fatalf("validateURL(fragment URL) = %v, want nil", err)
+	}
+	if _, cached := validator.validatedURLs.Load(frag); cached {
+		t.Error("SECURITY ISSUE: credential-bearing fragment admitted to the validatedURLs cache")
+	}
+
+	// Control: the same URL without the fragment IS cached (stable verdict,
+	// nothing sensitive in the key).
+	plain := "https://example.com/cb"
+	if err := validator.validateURL(plain, nil); err != nil {
+		t.Fatalf("validateURL(plain URL) = %v, want nil", err)
+	}
+	if _, cached := validator.validatedURLs.Load(plain); !cached {
+		t.Error("plain public URL should be cached after validation")
+	}
+}
+
 // TestValidateURL_IPv6Hosts pins SSRF handling for bracketed IPv6 literals.
 // Layering note: bracketed IPv6 hosts — with or without a port — are rejected
 // here at URL validation. validateURL passes parsedURL.Hostname() so the

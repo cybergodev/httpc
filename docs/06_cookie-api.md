@@ -281,7 +281,7 @@ exists := result.HasRequestCookie("session")
 ## See Also
 
 - [Request Inspection](./08_request-inspection.md) - Detailed guide on inspecting requests
-- [10_cookies_advanced.go](../examples/10_cookies_advanced.go) - More cookie examples
+- [10_cookies_advanced](../examples/10_cookies_advanced/main.go) - More cookie examples
 - [Configuration](./02_configuration.md) - Cookie jar configuration
 
 ## SessionManager Cookie API
@@ -334,6 +334,8 @@ session.ClearCookies()
 | `UpdateFromResult(result *Result)` | Update session cookies from a response |
 | `UpdateFromCookies(cookies []*http.Cookie)` | Update session from cookie list |
 | `SetCookieSecurity(config *CookieSecurityConfig)` | Set cookie security validation rules (use `httpc.DefaultCookieSecurityConfig()` or `httpc.StrictCookieSecurityConfig()`) |
+
+**Storage model:** cookies are keyed by name only — a same-name cookie with a different `Path`/`Domain` overwrites the previous one (no path/domain partitioning). `DomainClient` pairs each session with a single base origin, so this does not arise in normal use; sharing one `SessionManager` across origins that set same-name cookies is not supported.
 
 ## DomainClient Cookie API
 

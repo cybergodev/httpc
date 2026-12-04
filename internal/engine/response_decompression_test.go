@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"errors"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/cybergodev/httpc/internal/compression"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -1057,4 +1059,132 @@ func (f *failingResetter) Reset(r io.Reader, dict []byte) error {
 	_ = r
 	_ = dict
 	return errors.New("reset always fails")
+}
+
+// ============================================================================
+// DEFLATE/ZLIB RESPONSE DECODING (from the former response_deflate_zlib_test.go)
+// ============================================================================
+
+// TestResponseProcessor_ZlibWrappedDeflate pins the buffered pipeline's
+// handling of the RFC 9110 canonical "deflate" form (zlib-wrapped). Before
+// the shared compression sniffer this decoded as raw flate and failed with
+// "flate: corrupt input before offset 5".
+func TestResponseProcessor_ZlibWrappedDeflate(t *testing.T) {
+	config := &Config{
+		Timeout:             30 * time.Second,
+		MaxResponseBodySize: 1024 * 1024,
+	}
+	processor := newResponseProcessor(config)
+
+	const payload = "hello zlib-wrapped deflate"
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write([]byte(payload)); err != nil {
+		t.Fatalf("zlib write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zlib close: %v", err)
+	}
+
+	httpResponse := &http.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Header: http.Header{
+			"Content-Type":     []string{"text/plain"},
+			"Content-Encoding": []string{"deflate"},
+		},
+		Body:    io.NopCloser(&buf),
+		Request: &http.Request{},
+	}
+
+	resp, err := processor.Process(httpResponse)
+	if err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if got := resp.Body(); got != payload {
+		t.Errorf("Body = %q, want %q", got, payload)
+	}
+}
+
+// TestResponseProcessor_DeflateFDICTRejected pins the fail-loud posture for
+// a zlib stream with the FDICT bit set: the stdlib zlib reader consumes the
+// 4-byte dictionary id before failing, so a raw-flate fallback would decode
+// from mid-payload. The response must error with ErrZlibUnsupported.
+func TestResponseProcessor_DeflateFDICTRejected(t *testing.T) {
+	config := &Config{
+		Timeout:             30 * time.Second,
+		MaxResponseBodySize: 1024 * 1024,
+	}
+	processor := newResponseProcessor(config)
+
+	// CMF 0x78 (CM=8, CINFO=7) + FLG 0x20 (FDICT, FCHECK valid —
+	// 0x7820 = 30752 = 31*992), dictionary id, payload never reached.
+	body := []byte{0x78, 0x20, 0x00, 0x00, 0x00, 0x01, 0xDE, 0xAD}
+
+	httpResponse := &http.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Header: http.Header{
+			"Content-Type":     []string{"text/plain"},
+			"Content-Encoding": []string{"deflate"},
+		},
+		Body:    io.NopCloser(bytes.NewReader(body)),
+		Request: &http.Request{},
+	}
+
+	if _, err := processor.Process(httpResponse); !errors.Is(err, compression.ErrZlibUnsupported) {
+		t.Fatalf("err = %v, want ErrZlibUnsupported", err)
+	}
+}
+
+// TestResponseProcessor_CompressedDeclaredLengthNotCappedByDecompressedLimit
+// pins the identity-only scope of readBody's declared-length fail-fast: for a
+// compressed response, Content-Length counts COMPRESSED bytes while
+// MaxDecompressedBodySize caps the INFLATED size, so a declared length above
+// the decompressed cap must NOT be rejected up front when the body inflates
+// within the cap. Declared compressed size says nothing about inflated size —
+// the exact confusion the !isCompressed gate on the fail-fast prevents.
+func TestResponseProcessor_CompressedDeclaredLengthNotCappedByDecompressedLimit(t *testing.T) {
+	// 200 bytes of repeated text gzip-compress to a few dozen bytes; declare
+	// Content-Length 5000 (above the 300-byte decompressed cap, a legal lie
+	// for this construct) while the inflated size (200) stays within it.
+	largeData := strings.Repeat("A", 200)
+
+	var buf bytes.Buffer
+	gzipWriter := gzip.NewWriter(&buf)
+	if _, err := gzipWriter.Write([]byte(largeData)); err != nil {
+		t.Fatalf("Failed to write gzip data: %v", err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatalf("Failed to close gzip writer: %v", err)
+	}
+	compressed := append([]byte(nil), buf.Bytes()...) // stable copy for the body
+
+	config := &Config{
+		Timeout:                 30 * time.Second,
+		MaxResponseBodySize:     50 * 1024 * 1024,
+		MaxDecompressedBodySize: 300,
+	}
+	processor := newResponseProcessor(config)
+
+	httpResponse := &http.Response{
+		StatusCode: 200,
+		Status:     "200 OK",
+		Header: http.Header{
+			"Content-Type":     []string{"text/plain"},
+			"Content-Encoding": []string{"gzip"},
+		},
+		Body:          io.NopCloser(bytes.NewReader(compressed)),
+		ContentLength: 5000, // declared compressed size above the decompressed cap
+		Request:       &http.Request{},
+	}
+
+	resp, err := processor.Process(httpResponse)
+	if err != nil {
+		t.Fatalf("compressed response with declared length above the decompressed cap must not be rejected up front: %v", err)
+	}
+	if got := string(resp.RawBody()); got != largeData {
+		t.Errorf("decompressed body mismatch: got %d bytes, want %d", len(got), len(largeData))
+	}
+	ReleaseResponse(resp)
 }

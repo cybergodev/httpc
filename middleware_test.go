@@ -275,7 +275,8 @@ func TestTimeoutMiddleware_CancelledContext(t *testing.T) {
 // Default*Config constructor for the middleware family. (Consolidates the
 // former one-assert TestDefaultTimeoutMiddlewareConfig /
 // TestDefaultHeaderConfig / TestDefaultAuditConfig funcs here and
-// TestDefaultLoggingConfig from form_validation_test.go.)
+// TestDefaultLoggingConfig from the former form_validation_test.go, now part
+// of public_options_test.go.)
 func TestMiddleware_DefaultConfigs(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -1638,4 +1639,150 @@ func TestAuditMiddlewareContextValueSources(t *testing.T) {
 			t.Fatalf("UserID = %q, want u-123 (WithContext values must reach audit)", got)
 		}
 	})
+}
+
+// ============================================================================
+// MIDDLEWARE BOUNDARIES — config defaulting, error-path logging, header
+// masking, and the (response, error) middleware contract
+// ============================================================================
+
+// TestMiddleware_ConfigDefaulting pins the nil/empty-config defaults:
+// LoggingMiddleware(nil) and AuditMiddleware(nil) select their default configs
+// (both no-op identities), and RequestIDMiddleware falls back to
+// "X-Request-ID" when the configured header name is empty.
+func TestMiddleware_ConfigDefaulting(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Request-ID") == "" {
+			t.Error("expected the default X-Request-ID header to be set")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	cfg := testConfig()
+	cfg.Middleware.Middlewares = []MiddlewareFunc{
+		LoggingMiddleware(nil), // nil config -> DefaultLoggingConfig (disabled, identity)
+		AuditMiddleware(nil),   // nil config -> DefaultAuditConfig (no callback, identity)
+		RequestIDMiddleware(&RequestIDConfig{HeaderName: "", Generator: func() string { return "id-default-name" }}),
+	}
+
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("failed to create client: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err = client.Get(ts.URL); err != nil {
+		t.Fatalf("request through defaulting middlewares failed: %v", err)
+	}
+}
+
+// TestLoggingMiddleware_ErrorPathAndURLCache covers two logging behaviors in
+// one failing request: (1) a transport error is logged through the sanitized
+// error path (raw URLs may embed credentials; *url.Error does), and (2) with
+// two logging middlewares in one chain, the outer one reuses the sanitized URL
+// cached on the request by the inner one instead of recomputing it.
+func TestLoggingMiddleware_ErrorPathAndURLCache(t *testing.T) {
+	var logged []string
+	var mu sync.Mutex
+	logger := func(format string, args ...any) {
+		mu.Lock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+
+	// A closed server guarantees a transport error without a real network hop.
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	loggingMW := func() MiddlewareFunc {
+		return LoggingMiddleware(&LoggingConfig{LogFunc: logger})
+	}
+
+	cfg := testConfig()
+	cfg.Middleware.Middlewares = []MiddlewareFunc{loggingMW(), loggingMW()}
+
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("failed to create client: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	_, _ = client.Get(deadURL) // error expected; the middleware must still log
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logged) != 2 {
+		t.Fatalf("expected both logging middlewares to log once each, got %d: %v", len(logged), logged)
+	}
+	for i, msg := range logged {
+		if !strings.Contains(msg, "error") {
+			t.Errorf("log %d = %q, want the error-path format", i, msg)
+		}
+		if strings.Contains(msg, "http://user:pass@") {
+			t.Errorf("log %d = %q leaks credentials", i, msg)
+		}
+	}
+}
+
+// TestMaskHTTPHeaders_Boundaries pins the audit header masking ladder: empty
+// input maps to nil, masked keys render as [REDACTED], and unmasked values are
+// copied (a pooled response's slices must not alias the audit event).
+func TestMaskHTTPHeaders_Boundaries(t *testing.T) {
+	if got := maskHTTPHeaders(nil, nil); got != nil {
+		t.Errorf("maskHTTPHeaders(nil) = %v, want nil", got)
+	}
+	if got := maskHTTPHeaders(http.Header{}, map[string]bool{"Authorization": true}); got != nil {
+		t.Errorf("maskHTTPHeaders(empty) = %v, want nil", got)
+	}
+
+	maskSet := map[string]bool{"Authorization": true}
+	got := maskHTTPHeaders(http.Header{
+		"Authorization": []string{"Bearer s3cret"},
+		"X-Custom":      []string{"visible"},
+	}, maskSet)
+	if got["Authorization"][0] != "[REDACTED]" {
+		t.Errorf("Authorization = %v, want [REDACTED]", got["Authorization"])
+	}
+	if len(got["X-Custom"]) != 1 || got["X-Custom"][0] != "visible" {
+		t.Errorf("X-Custom = %v, want the copied original value", got["X-Custom"])
+	}
+}
+
+// TestMiddlewareReturnsResponseWithError guards the facade's defensive
+// release: a middleware that returns BOTH a response and an error must surface
+// the error, and the orphaned response must be released, not leaked from the
+// pool. Companion to TestMiddlewareReturningNilNilYieldsError (the nil/nil
+// branch of the same guard).
+func TestMiddlewareReturnsResponseWithError(t *testing.T) {
+	broken := MiddlewareFunc(func(next Handler) Handler {
+		return func(ctx context.Context, req RequestMutator) (ResponseMutator, error) {
+			// Discard the handler's nil error on purpose: the contract being
+			// tested is a non-nil error returned alongside a real response.
+			resp, _ := next(ctx, req)
+			return resp, errors.New("middleware failure after receiving the response")
+		}
+	})
+
+	cfg := TestingConfig()
+	cfg.Middleware.Middlewares = []MiddlewareFunc{broken}
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	result, err := client.Get(srv.URL)
+	if err == nil {
+		t.Fatalf("expected the middleware error, got result=%v", result)
+	}
+	if result != nil {
+		t.Fatalf("expected nil result alongside the error, got %v", result)
+	}
 }

@@ -338,17 +338,24 @@ func (r *DoHResolver) lookupDedupOnce(ctx context.Context, host string, retrying
 		select {
 		case <-c.done:
 			// A leader cancelled mid-flight publishes context.Canceled to
-			// every waiter — including callers whose own contexts are
-			// perfectly healthy. That failure belongs to the leader, not to
-			// this caller, and the connection pool does not retry DoH
-			// failures, so without this guard one cancelled request cascades
-			// into unrelated concurrent lookups of the same host. Re-enter
-			// once as a fresh leader/waiter (the just-finished call is
-			// removed from the map, or already closed — in which case the
-			// retrying flag stops the loop). Only context.Canceled
-			// retriggers: provider and timeout errors are real lookup
-			// outcomes shared by every waiter.
-			if !retrying && c.err != nil && errors.Is(c.err, context.Canceled) && ctx.Err() == nil {
+			// every waiter, and a leader whose CALLER's deadline expired
+			// publishes context.DeadlineExceeded — in both cases including
+			// callers whose own contexts are perfectly healthy. That failure
+			// belongs to the leader, not to this caller, and the connection
+			// pool does not retry DoH failures, so without this guard one
+			// cancelled/expired request cascades into unrelated concurrent
+			// lookups of the same host. Re-enter once as a fresh leader/waiter
+			// (the just-finished call is removed from the map, or already
+			// closed — in which case the retrying flag stops the loop). Only
+			// the leader's CONTEXT errors retrigger, and only when this
+			// caller's own context is healthy: genuine provider errors are
+			// real lookup outcomes shared by every waiter. The healthy-context
+			// test is what distinguishes a leader-caller deadline from the
+			// resolver's own per-provider timeout — a waiter whose leader hit
+			// the 5s client timeout also gets one bounded fresh attempt,
+			// which is benign.
+			if !retrying && c.err != nil && ctx.Err() == nil &&
+				(errors.Is(c.err, context.Canceled) || errors.Is(c.err, context.DeadlineExceeded)) {
 				return nil, nil, true
 			}
 			return c.ips, c.err, false
@@ -392,12 +399,38 @@ func (r *DoHResolver) lookupDedupOnce(ctx context.Context, host string, retrying
 	return ips, err, false
 }
 
+// fallbackBudget is the time lookupViaProviders reserves for the
+// system-resolver fallback when the caller's context carries a deadline.
+// Validating callers wrap resolution in a 10s cap (see
+// validation.ResolveFilteredIPs) while each DoH provider query is bounded by
+// its own 5s HTTP timeout — three sequential timeout-failing providers
+// consume the whole cap and the fallback then inherits an already-expired
+// context, failing instantly despite a working system resolver. Reserving a
+// slice keeps the fallback reachable in exactly the degraded-network case it
+// exists for. No reservation happens when this much or less remains: the
+// caller asked for a very short budget and providers may use all of it.
+const fallbackBudget = 3 * time.Second
+
 // lookupViaProviders queries each configured DoH provider in priority order
 // until one returns addresses, falling back to the system resolver on failure.
 func (r *DoHResolver) lookupViaProviders(ctx context.Context, host string) ([]net.IPAddr, error) {
+	providerCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > fallbackBudget {
+			providerCtx, cancel = context.WithTimeout(ctx, remaining-fallbackBudget)
+			defer cancel()
+		}
+	}
 	var errs error
 	for _, provider := range r.providers {
-		ips, err := r.lookupWithProvider(ctx, provider, host)
+		// Stop issuing provider queries the moment the provider stage's
+		// budget is spent — a request that can only fail instantly against
+		// an expired context wastes the reserved fallback time.
+		if providerCtx.Err() != nil {
+			break
+		}
+		ips, err := r.lookupWithProvider(providerCtx, provider, host)
 		if err == nil && len(ips) > 0 {
 			return ips, nil
 		}
@@ -849,7 +882,10 @@ func getUint16(b []byte) (uint16, error) {
 // DialTimeout. Mirrors the 10s cap the non-DoH dialer path applies to DNS
 // (connection/pool.go resolveAndValidateAddress) so both resolution paths
 // have consistent worst-case behavior. Note: the DoH stage itself is NOT
-// bounded by Config.DialTimeout — only by the per-request timeout above.
+// bounded by Config.DialTimeout — only by the per-request timeout above;
+// when the caller DOES carry a deadline, lookupViaProviders additionally
+// reserves fallbackBudget of the remaining time so this fallback runs with
+// live context instead of inheriting an expired one.
 const fallbackLookupTimeout = 10 * time.Second
 
 // fallbackLookup falls back to system DNS resolver
@@ -936,21 +972,6 @@ func (r *DoHResolver) evictOldestEntry() {
 			r.cacheSize.Add(-1)
 		}
 	}
-}
-
-// SetCacheTTL sets the cache TTL duration.
-// Thread-safe: can be called concurrently with other operations.
-// Currently exercised only by tests; construction uses the Config field.
-func (r *DoHResolver) setCacheTTL(ttl time.Duration) {
-	r.cacheTTL.Store(int64(ttl))
-	r.ClearCache()
-}
-
-// GetCacheTTL returns the current cache TTL duration.
-// Thread-safe: can be called concurrently with other operations.
-// Currently exercised only by tests; lookups read the atomic directly.
-func (r *DoHResolver) getCacheTTL() time.Duration {
-	return time.Duration(r.cacheTTL.Load())
 }
 
 // Close releases resources held by the DoHResolver.

@@ -239,3 +239,12 @@ type RequestCallbackSetter interface {
 	OnResponseMutator() func(ResponseMutator) error
 	SetOnResponseMutator(cb func(ResponseMutator) error)
 }
+
+// AuthFuncSetter installs the engine's per-attempt dynamic Authorization
+// hook. Same interface-first shape as RequestCallbackSetter: the public
+// facade installs the hook through this contract without naming the concrete
+// engine Request.
+type AuthFuncSetter interface {
+	AuthFuncMutator() func(RequestMutator) error
+	SetAuthFuncMutator(cb func(RequestMutator) error)
+}

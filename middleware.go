@@ -55,22 +55,14 @@ type AuditEvent struct {
 	// Attempts is the number of requests sent (1 when no retry occurred;
 	// 0 when the request errored before a response arrived).
 	Attempts int `json:"attempts"`
-	// Error is the request error, if any; marshaled by MarshalJSON as the
-	// STRING "error" field (its ErrorStr aux field carries the json:"error"
-	// tag), with sensitive details removed — UNLESS AuditConfig.
-	// SanitizeError is false (an explicit opt-out), in which case the raw
-	// error text is carried verbatim and may embed the full request URL
-	// (credentials and sensitive query values included, as net/http renders
-	// them). Sanitize-sensitive consumers must keep SanitizeError at its
-	// default true.
-	//
-	// The tag is json:"-": the error VALUE must never be serialized
-	// structurally. MarshalJSON re-marshals through an alias that promotes
-	// this field; the aux struct's same-named string field dominates it by
-	// depth today, but the "-" makes that guarantee independent of tag
-	// refactors — a structurally serialized error graph (engine.ClientError
-	// wraps *url.Error; both have exported fields) would put the raw
-	// request URL into compliance JSON.
+	// Error is the request error, if any. With AuditConfig.SanitizeError
+	// true (the default) the stored error is sanitized before the event is
+	// delivered; with SanitizeError false (an explicit opt-out) the raw
+	// text is carried verbatim and may embed the full request URL
+	// (credentials and sensitive query values included, as net/http
+	// renders them). Either way MarshalJSON serializes it as a string,
+	// never as a structure. Sanitize-sensitive consumers must keep
+	// SanitizeError at its default true.
 	Error error `json:"-"`
 	// SourceIP is an application-supplied caller identifier, if known.
 	SourceIP string `json:"sourceIP,omitempty"`
@@ -90,6 +82,11 @@ type AuditEvent struct {
 // It handles the error field specially to avoid exposing sensitive error details.
 func (e AuditEvent) MarshalJSON() ([]byte, error) {
 	type Alias AuditEvent
+	// The json:"-" tag on Error keeps the error VALUE out of every marshal
+	// path: a structurally serialized error graph (engine.ClientError wraps
+	// *url.Error; both have exported fields) would embed the raw request URL
+	// in compliance JSON. The string form is emitted through
+	// ErrorStr's json:"error" tag instead.
 	aux := &struct {
 		Alias
 		DurationMs int64  `json:"durationMs"`
@@ -207,10 +204,9 @@ const (
 // Middlewares are executed in the order they are provided (first to last).
 // The final handler is executed after all middlewares have processed the request.
 //
-// Nil entries are skipped: New builds the chain from Config.Middleware.Middlewares
-// behind buildMiddlewareChain's panic-to-error guard, so a nil MiddlewareFunc
-// degrades to a no-op rather than failing the constructor (and direct Chain
-// users get the same tolerance).
+// Nil entries are skipped: a nil MiddlewareFunc degrades to a no-op rather
+// than failing the constructor, both when New builds the chain from
+// Config.Middleware.Middlewares and for direct Chain users.
 //
 // Middlewares that WRAP the returned ResponseMutator in their own type should
 // embed or delegate to the underlying *engine.Response: Result.Meta.ProxyURL
