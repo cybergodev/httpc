@@ -254,10 +254,10 @@ func WithSystemProxy() RequestOption {
 // without persisting it, use a custom option (custom options are never
 // captured):
 //
-//	httpc.RequestOptionFunc(func(r httpc.RequestMutator) error {
+//	result, err := client.Get(url, httpc.RequestOptionFunc(func(r httpc.RequestMutator) error {
 //	    r.SetHeader("Range", "bytes=0-1023")
 //	    return nil
-//	})
+//	}))
 func WithHeader(key, value string) RequestOption {
 	return &headerOption{key: key, value: value}
 }
@@ -273,8 +273,8 @@ func WithHeaderMap(headers map[string]string) RequestOption {
 	return &headerMapOption{headers: headers}
 }
 
-// WithUserAgent sets the User-Agent header.
-// This is kept as a convenience function since it's commonly used.
+// WithUserAgent sets the User-Agent header. It is a shortcut for
+// WithHeader("User-Agent", userAgent).
 //
 // DomainClient capture: this is a WithHeader passthrough, so on a
 // DomainClient the value IS captured into the session and pins the UA for
@@ -463,8 +463,7 @@ func WithJSON(data any) RequestOption {
 	}
 	// Delegate the encode→SetBody→SetHeader sequence to WithBody's BodyJSON
 	// branch: one implementation for both entry points (the applyFormBody
-	// pattern — the former copy here had already drifted from WithBody's
-	// nil error message).
+	// pattern).
 	return WithBody(data, BodyJSON)
 }
 
@@ -487,8 +486,7 @@ func WithXML(data any) RequestOption {
 // regardless of input type" contract of the explicit body kinds: string and
 // []byte inputs are passed through the encoder (a raw "hello" becomes the
 // JSON value "hello"; a []byte becomes its base64 JSON form) instead of
-// reaching the engine's verbatim string/[]byte branches — which used to put
-// invalid JSON on the wire under a Content-Type: application/json header.
+// reaching the engine's verbatim string/[]byte branches.
 // Every other type passes through unchanged: the engine's Build already
 // marshals those per the kind, and io.Reader bodies keep their pass-through
 // semantics (an encoder cannot consume a stream).
@@ -522,10 +520,10 @@ func encodeExplicitBody(data any, encode func(any) ([]byte, error)) (any, error)
 //	result, err := client.Post(url, httpc.WithBody(data, httpc.BodyAuto))
 //
 //	// Explicit XML
-//	result, err := client.Post(url, httpc.WithBody(data, httpc.BodyXML))
+//	result, err = client.Post(url, httpc.WithBody(data, httpc.BodyXML))
 //
 //	// Auto-detect omitted (same as BodyAuto)
-//	result, err := client.Post(url, httpc.WithBody(data))
+//	result, err = client.Post(url, httpc.WithBody(data))
 //
 // Returns an error if data is nil, or if the body type is incompatible with the
 // specified BodyKind (e.g., BodyMultipart requires *FormData, BodyForm requires
@@ -546,9 +544,9 @@ func WithBody(data any, kind ...BodyKind) RequestOption {
 		}
 		// Reject out-of-range kinds instead of silently treating them as
 		// BodyAuto (BodyKind is an untyped int enum; a computed value like
-		// BodyKind(42) would otherwise send an unintended Content-Type).
-		// Every other numeric option in this file range-checks; this one
-		// previously did not.
+		// BodyKind(42) would otherwise send an unintended Content-Type) —
+		// consistent with the range checks on the other numeric options in
+		// this file.
 		if bodyKind != BodyAuto && (bodyKind < BodyJSON || bodyKind > BodyMultipart) {
 			return fmt.Errorf("invalid body kind: %d", bodyKind)
 		}
@@ -780,8 +778,8 @@ func setAutoDetectedBody(r RequestMutator, data any) (string, error) {
 		return "text/plain; charset=utf-8", nil
 	case []byte:
 		// Empty and nil are rejected by the shared gate (convertToBinary) —
-		// one owner of "binary data cannot be empty", previously three
-		// hand-synced copies (here, WithBinary, and BodyBinary's branch).
+		// one owner of "binary data cannot be empty" (shared with WithBinary
+		// and BodyBinary's branch).
 		if _, err := convertToBinary(v); err != nil {
 			return "", err
 		}
@@ -1552,23 +1550,27 @@ func WithOnRequest(callback func(req RequestMutator) error) RequestOption {
 // Digest helpers:
 //
 //	var challenge httpc.DigestChallenge
-//	client.Get(url, httpc.WithOnResponse(func(resp httpc.ResponseMutator) error {
+//	_, _ = client.Get(url, httpc.WithOnResponse(func(resp httpc.ResponseMutator) error {
 //		challenge, _ = httpc.ParseWWWAuthenticate(resp.Headers().Get("WWW-Authenticate"))
 //		return nil
 //	}))
 //	// Second request answers the challenge:
-//	cnonce, err := httpc.NewDigestCNonce()
-//	if err != nil {
+//	answerChallenge := func() error {
+//		cnonce, err := httpc.NewDigestCNonce()
+//		if err != nil {
+//			return err
+//		}
+//		auth, err := httpc.BuildDigestAuthorization(challenge, "user", "pass", "GET", path, cnonce, 1)
+//		if err != nil {
+//			return err
+//		}
+//		_, err = client.Get(url, httpc.WithAuthFunc(func(ctx context.Context, req httpc.RequestMutator) error {
+//			req.SetHeader("Authorization", auth)
+//			return nil
+//		}))
 //		return err
 //	}
-//	auth, err := httpc.BuildDigestAuthorization(challenge, "user", "pass", "GET", path, cnonce, 1)
-//	if err != nil {
-//		return err
-//	}
-//	client.Get(url, httpc.WithAuthFunc(func(ctx context.Context, req httpc.RequestMutator) error {
-//		req.SetHeader("Authorization", auth)
-//		return nil
-//	}))
+//	_ = answerChallenge // invoke when issuing the follow-up request
 //
 // Semantics: the closure is NOT captured into Session/DomainClient state
 // (only the named header options are); cross-origin redirects strip the

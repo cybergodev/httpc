@@ -59,7 +59,7 @@ type DomainClient struct {
 //	// Use custom configuration
 //	cfg := httpc.DefaultConfig()
 //	cfg.Timeouts.Request = 60 * time.Second
-//	dc, err := httpc.NewDomain("https://api.example.com", cfg)
+//	dc, err = httpc.NewDomain("https://api.example.com", cfg)
 //
 //	// Set session headers
 //	dc.SetHeader("Authorization", "Bearer token")
@@ -428,7 +428,7 @@ func (dc *DomainClient) Domain() string {
 	return dc.domain
 }
 
-// Session returns the underlying SessionManager for advanced session management.
+// Session returns the underlying SessionManager for direct session management.
 // Returns nil if the receiver is nil.
 func (dc *DomainClient) Session() *SessionManager {
 	if dc == nil {

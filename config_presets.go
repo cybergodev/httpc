@@ -146,8 +146,9 @@ func TestingConfig() Config {
 	return cfg
 }
 
-// MinimalConfig returns a lightweight configuration with minimal features.
-// Use this for simple, one-off requests where you don't need retries or advanced features.
+// MinimalConfig returns a lightweight configuration for simple, one-off
+// requests: retries disabled, redirects disabled, a small connection pool,
+// and a 1 MB response body limit. Security validation stays enabled.
 func MinimalConfig() Config {
 	cfg := DefaultConfig()
 

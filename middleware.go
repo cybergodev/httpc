@@ -37,9 +37,9 @@ func getOrComputeSanitizedURL(req RequestMutator) string {
 	return validation.SanitizeURL(req.URL())
 }
 
-// AuditEvent represents a security audit event for high-security scenarios.
-// It captures request/response details for compliance logging in financial,
-// medical, and government applications.
+// AuditEvent represents a security audit event for one completed
+// request/response cycle, delivered via AuditConfig.OnAudit. The captured
+// request/response details support compliance-grade request logging.
 type AuditEvent struct {
 	// Timestamp is when the request started; add Duration for the end time.
 	Timestamp time.Time `json:"timestamp"`
@@ -78,8 +78,10 @@ type AuditEvent struct {
 	RespHeaders map[string][]string `json:"respHeaders,omitempty"`
 }
 
-// MarshalJSON implements custom JSON marshaling for AuditEvent.
-// It handles the error field specially to avoid exposing sensitive error details.
+// MarshalJSON implements custom JSON marshaling for AuditEvent: the error
+// field serializes as its message string (never as a structure), so a wrapped
+// error graph cannot leak raw URLs into compliance JSON. The error return
+// cannot occur in practice (fixed field set).
 func (e AuditEvent) MarshalJSON() ([]byte, error) {
 	type Alias AuditEvent
 	// The json:"-" tag on Error keeps the error VALUE out of every marshal
@@ -561,16 +563,15 @@ func sanitizeCallbackError(err error, rawURL, sanitizedURL string) error {
 	return err
 }
 
-// AuditMiddleware creates a middleware that generates security audit events
-// with configurable output format and options. The callback is supplied via
+// AuditMiddleware creates a middleware that emits an AuditEvent for each
+// completed request/response cycle. The callback is supplied via
 // config.OnAudit; if nil, the middleware is a no-op. A nil config selects
 // DefaultAuditConfig().
 //
-// This middleware is designed for high-security scenarios (financial, medical,
-// government) where comprehensive request logging is required for compliance.
-// SourceIP and UserID are extracted using SourceIPKey and UserIDKey from the
-// context passed to Client.Request, falling back to the request's own context
-// when set via WithContext.
+// Intended for compliance-grade request logging. SourceIP and UserID are
+// extracted using SourceIPKey and UserIDKey from the context passed to
+// Client.Request, falling back to the request's own context when set via
+// WithContext.
 //
 // Example:
 //

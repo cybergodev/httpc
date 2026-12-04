@@ -11,7 +11,8 @@ import (
 	"github.com/cybergodev/httpc"
 )
 
-// This example demonstrates comprehensive cookie handling
+// This example demonstrates cookie handling: request cookies, response
+// cookies, automatic jar management, cookie strings, and inspection.
 
 func main() {
 	fmt.Println("=== Advanced Cookie Handling ===")
@@ -28,8 +29,8 @@ func main() {
 	// 4. Cookie String Parsing
 	demonstrateCookieString()
 
-	// 5. Advanced Cookie Scenarios
-	demonstrateAdvancedScenarios()
+	// 5. Cookie Scenarios
+	demonstrateCookieScenarios()
 
 	// 6. Request Cookie Inspection (Result accessors)
 	demonstrateRequestCookieInspection()
@@ -224,9 +225,9 @@ func demonstrateCookieString() {
 	fmt.Printf("[OK] Combined cookies: Status %d\n\n", resp.StatusCode())
 }
 
-// demonstrateAdvancedScenarios shows real-world cookie patterns
-func demonstrateAdvancedScenarios() {
-	fmt.Println("--- Advanced Cookie Scenarios ---")
+// demonstrateCookieScenarios shows real-world cookie patterns
+func demonstrateCookieScenarios() {
+	fmt.Println("--- Cookie Scenarios ---")
 
 	client, err := httpc.NewDefault()
 	if err != nil {

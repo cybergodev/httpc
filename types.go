@@ -211,11 +211,8 @@ type ConnectionConfig struct {
 	// Default: true.
 	//
 	// Forced off while a rotating proxy pool is active (ProxyPool with more
-	// than one entry and no ProxyURL) unless EnableProxyPoolHTTP2 is set:
-	// net/http's h2 connection pool is keyed by target host only, so with
-	// several proxies it would serve every request through whichever proxy's
-	// tunnel connected first, bypassing proxy rotation and load balancing.
-	// See ProxyPool and EnableProxyPoolHTTP2.
+	// than one entry and no ProxyURL) unless EnableProxyPoolHTTP2 is set —
+	// see ProxyPool for the reason and EnableProxyPoolHTTP2 for the opt-in.
 	EnableHTTP2 bool
 
 	// EnableCookies enables automatic cookie handling with a cookie jar.

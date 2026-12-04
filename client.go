@@ -159,10 +159,10 @@ type clientImpl struct {
 //	// Use custom configuration
 //	cfg := httpc.DefaultConfig()
 //	cfg.Timeouts.Request = 60 * time.Second
-//	client, err := httpc.New(cfg)
+//	client, err = httpc.New(cfg)
 //
 //	// Use preset configuration
-//	client, err := httpc.New(httpc.SecureConfig())
+//	client, err = httpc.New(httpc.SecureConfig())
 func New(cfg Config) (Client, error) {
 	cfg, err := validatedCopy(cfg)
 	if err != nil {
@@ -928,36 +928,43 @@ func resolvePackageClient(options []RequestOption) (Client, []RequestOption, err
 // and lifecycle.
 
 // Get makes a GET request to the specified URL using the default client.
+// Error semantics: see Client.
 func Get(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "GET", url, options)
 }
 
 // Post makes a POST request to the specified URL using the default client.
+// Error semantics: see Client.
 func Post(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "POST", url, options)
 }
 
 // Put makes a PUT request to the specified URL using the default client.
+// Error semantics: see Client.
 func Put(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "PUT", url, options)
 }
 
 // Patch makes a PATCH request to the specified URL using the default client.
+// Error semantics: see Client.
 func Patch(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "PATCH", url, options)
 }
 
 // Delete makes a DELETE request to the specified URL using the default client.
+// Error semantics: see Client.
 func Delete(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "DELETE", url, options)
 }
 
 // Head makes a HEAD request to the specified URL using the default client.
+// Error semantics: see Client.
 func Head(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "HEAD", url, options)
 }
 
 // Options makes an OPTIONS request to the specified URL using the default client.
+// Error semantics: see Client.
 func Options(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "OPTIONS", url, options)
 }
@@ -1084,9 +1091,7 @@ func convertResponseToResult(resp ResponseMutator) *Result {
 		// wrapper forwards it: embedding or delegating to the underlying
 		// *engine.Response satisfies this assertion for free. A wrapper that
 		// hides the underlying response loses Meta.ProxyURL (documented in the
-		// middleware package docs) — previously even a forwarding wrapper
-		// lost it, because the attribution was reachable only via the
-		// concrete type assertion above.
+		// middleware package docs).
 		if p, ok := resp.(interface{ ProxyURL() string }); ok {
 			b.meta.ProxyURL = p.ProxyURL()
 		}

@@ -13,7 +13,8 @@ import (
 	"github.com/cybergodev/httpc"
 )
 
-// This example demonstrates advanced patterns and optimization techniques
+// This example demonstrates callbacks, pooling, SaveToFile, testing config,
+// default-client management, the Doer interface, and memory measurement.
 
 func main() {
 	fmt.Println("=== Advanced Patterns & Optimization ===")

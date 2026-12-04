@@ -9,7 +9,8 @@ import (
 	"github.com/cybergodev/httpc"
 )
 
-// This example demonstrates comprehensive response handling
+// This example demonstrates response handling with the Result API:
+// accessors, status checks, response parsing, and cookie inspection.
 
 func main() {
 	fmt.Println("=== Response Handling Examples ===")

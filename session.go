@@ -199,8 +199,7 @@ func (s *SessionManager) GetHeaders() map[string]string {
 // Such a cookie must delete the stored entry, never be stored by name —
 // otherwise a logged-out session id is replayed on every subsequent request
 // forever. Shared by storeCookies (capture path) and SetCookie/SetCookies
-// (public API path), which previously disagreed: SetCookie stored deletion
-// cookies verbatim.
+// (public API path).
 func isDeletionCookie(cookie *http.Cookie) bool {
 	// RFC 6265 §5.2.2: Max-Age takes precedence over Expires. MaxAge < 0
 	// (also how net/http maps a server's Max-Age=0) always deletes. A cookie
@@ -426,8 +425,7 @@ func (s *SessionManager) GetCookie(name string) *http.Cookie {
 // This is used internally by DomainClient to apply session cookies and headers to outgoing requests.
 // fullURL is the request target: session cookies are replayed only when their
 // stored Path and Secure attributes match it (RFC 6265 §5.1.4 path-match and
-// the Secure flag) — previously every cookie was replayed to every path on
-// the origin, so a cookie the server scoped to /admin was broadcast site-wide.
+// the Secure flag), so a cookie scoped to /admin is never broadcast site-wide.
 func (s *SessionManager) prepareOptions(fullURL string) []RequestOption {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

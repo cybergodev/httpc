@@ -35,8 +35,8 @@ func main() {
 	// Example 5: Parsing errors
 	demonstrateParsingErrors()
 
-	// Example 6: Comprehensive error handling pattern
-	demonstrateComprehensivePattern()
+	// Example 6: End-to-end error handling pattern
+	demonstrateErrorHandlingPattern()
 
 	// Example 7: Structured error types
 	demonstrateStructuredErrors()
@@ -233,9 +233,10 @@ func demonstrateParsingErrors() {
 	fmt.Printf("Successfully parsed: %+v\n\n", user)
 }
 
-// demonstrateComprehensivePattern shows comprehensive error handling
-func demonstrateComprehensivePattern() {
-	fmt.Println("--- Example 6: Comprehensive Error Handling Pattern ---")
+// demonstrateErrorHandlingPattern shows error handling across the whole
+// request lifecycle (client setup, timeout, retries, response parsing)
+func demonstrateErrorHandlingPattern() {
+	fmt.Println("--- Example 6: End-to-End Error Handling Pattern ---")
 
 	result, err := fetchUserData(123)
 	if err != nil {
@@ -246,7 +247,7 @@ func demonstrateComprehensivePattern() {
 	fmt.Printf("Successfully fetched user data: %+v\n\n", result)
 }
 
-// fetchUserData demonstrates a function with comprehensive error handling
+// fetchUserData demonstrates error handling at each step of a request
 func fetchUserData(userID int) (map[string]any, error) {
 	client, err := httpc.NewDefault()
 	if err != nil {

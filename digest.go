@@ -183,6 +183,8 @@ func unquoteAuthParam(v string) (string, bool) {
 // NewDigestCNonce returns a fresh 64-hex-character client nonce from
 // crypto/rand — the only randomness source appropriate for an authentication
 // secret. cnonce must be unguessable per RFC 7616 §3.2.2.
+//
+// Returns an error if the system random source fails.
 func NewDigestCNonce() (string, error) {
 	var b [32]byte
 	if _, err := rand.Read(b[:]); err != nil {

@@ -166,6 +166,7 @@ type DownloadResult struct {
 // options for headers, authentication, query parameters, etc.
 // The download is subject to the client's Security.MaxResponseBodySize
 // (default 10 MB); oversize bodies fail with an error — see DownloadConfig.
+// Error semantics: see Client.
 //
 // NOTE on unsolicited 206 responses: a server that answers a plain (no-Range)
 // download with "206 Partial Content" is taken at face value — the partial
@@ -613,8 +614,7 @@ func handleDownloadStatus(statusCode int, bodyReader io.Reader, resumeOffset int
 		var bodyPreview string
 		if bodyReader != nil {
 			// io.ReadAll handles short reads; a single Read may legally
-			// return fewer bytes than requested, which used to leave the
-			// preview empty on fragmented network bodies.
+			// return fewer bytes than requested.
 			preview, _ := io.ReadAll(io.LimitReader(bodyReader, 512)) // best-effort preview: a read error just yields no preview
 			if len(preview) > 0 {
 				bodyPreview = string(preview)
@@ -686,9 +686,7 @@ type downloadWriteParams struct {
 // atomic replace: the symlink defense runs against the exact name being
 // opened (O_CREATE|O_TRUNC would follow a symlink planted at that name), with
 // the shared filePermissions. The single implementation for
-// writeDownloadBody's fresh-download path and Result.SaveToFile — the ladder
-// was previously maintained as two hand-synced copies and had already
-// drifted once.
+// writeDownloadBody's fresh-download path and Result.SaveToFile.
 func atomicTempFile(dst string) (*os.File, string, error) {
 	tmpPath := dst + downloadTmpSuffix
 	if err := rejectSymlink(tmpPath); err != nil {
@@ -729,9 +727,9 @@ func writeDownloadBody(p downloadWriteParams) (*DownloadResult, error) {
 	// Validate checksum algorithm BEFORE touching the destination file.
 	// A configuration error must not truncate (O_TRUNC) an existing file.
 	// Unconditional in Checksum: a typo'd algorithm with no Checksum set
-	// previously passed silently, leaving the caller believing a checksum
-	// would be verified. (downloadFile already ran this check before the
-	// request; this gate protects direct writeDownloadBody callers.)
+	// must fail loudly, not pass as silently verified. (downloadFile already
+	// ran this check before the request; this gate protects direct
+	// writeDownloadBody callers.)
 	if err := validateChecksumAlgorithm(opts); err != nil {
 		return nil, err
 	}
@@ -951,8 +949,7 @@ type progressWriter struct {
 // downloadTotalSize computes the total size reported to progress callbacks:
 // the response Content-Length (negative for chunked responses) plus the
 // pre-existing resumed prefix, when the server reports a total at all.
-// Shared by the streaming progressWriter setup and the final callback —
-// previously two identical copies that could drift.
+// Shared by the streaming progressWriter setup and the final callback.
 func downloadTotalSize(contentLength, resumeOffset int64, resumed bool) int64 {
 	total := contentLength
 	if resumed && total > 0 {

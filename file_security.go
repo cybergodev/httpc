@@ -93,10 +93,10 @@ func initNormalizedSystemPaths() {
 		p = filepath.Clean(p)
 		// Windows AND macOS compare case-insensitively: the lists are stored
 		// lowercase, and the default APFS/HFS+ filesystem resolves /Library
-		// and /library identically — a lowercase-only entry list with a
-		// case-SENSITIVE input comparison previously made every macOS entry
-		// but "/" inert ("/Library/x" never matched "/library/"). Linux
-		// filesystems are case-sensitive and keep exact comparison.
+		// and /library identically, so a case-sensitive comparison would
+		// leave every macOS entry but "/" inert ("/Library/x" would never
+		// match "/library/"). Linux filesystems are case-sensitive and keep
+		// exact comparison.
 		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 			p = strings.ToLower(p)
 		}
@@ -288,10 +288,9 @@ func isSystemPath(absPath string) bool {
 		if entry.envPattern != "" {
 			// Windows env-var pattern: expand at check time. os.ExpandEnv
 			// substitutes "" for an unset variable, so the not-set sentinel is
-			// the EMPTY string — comparing against the raw pattern never fires,
-			// and an unset var previously degraded the prefix to "\" (fail-open:
-			// non-C: Windows dirs the literal list doesn't cover lost their
-			// protection, while every drive-relative "\..." path falsely matched).
+			// the EMPTY string — comparing against the raw pattern never fires.
+			// An unset var must skip the entry (no prefix to match), never
+			// degrade to a "\" prefix that would match everything.
 			expanded := os.ExpandEnv(entry.envPattern)
 			if expanded == "" {
 				continue // env var not set (or set empty) — no prefix to match
@@ -314,8 +313,7 @@ func isSystemPath(absPath string) bool {
 // Lstat (the link, not its target): the destination and the predictable
 // "<dest>.httpc-tmp" sibling are probed before an O_CREATE|O_TRUNC open,
 // which would follow a planted link and truncate whatever it points at.
-// Shared by writeDownloadBody and Result.SaveToFile — the check was
-// previously maintained as two copies.
+// Shared by writeDownloadBody and Result.SaveToFile.
 func rejectSymlink(path string) error {
 	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("symlink paths not allowed for security")
