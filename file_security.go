@@ -93,10 +93,10 @@ func initNormalizedSystemPaths() {
 		p = filepath.Clean(p)
 		// Windows AND macOS compare case-insensitively: the lists are stored
 		// lowercase, and the default APFS/HFS+ filesystem resolves /Library
-		// and /library identically — a lowercase-only entry list with a
-		// case-SENSITIVE input comparison previously made every macOS entry
-		// but "/" inert ("/Library/x" never matched "/library/"). Linux
-		// filesystems are case-sensitive and keep exact comparison.
+		// and /library identically, so a case-sensitive comparison would
+		// leave every macOS entry but "/" inert ("/Library/x" would never
+		// match "/library/"). Linux filesystems are case-sensitive and keep
+		// exact comparison.
 		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 			p = strings.ToLower(p)
 		}
@@ -117,12 +117,13 @@ func initNormalizedSystemPaths() {
 // prepareFilePath validates and prepares file paths with security checks.
 // Returns the validated absolute path that should be used for all file operations.
 // SECURITY: This function implements multiple layers of protection:
-// 1. UNC path blocking (prevents network resource access)
-// 2. Control character filtering
-// 3. Windows-only hazards: DOS device names and NTFS alternate data streams
-// 4. System path protection
-// 5. Path traversal detection
-// 6. Symlink attack prevention
+//  1. UNC path blocking (prevents network resource access)
+//  2. Control character filtering
+//  3. Windows-only hazards: DOS device names, NTFS alternate data streams,
+//     and trailing dot/space file names (Win32 aliases of a lock key)
+//  4. System path protection
+//  5. Path traversal detection
+//  6. Symlink attack prevention
 func prepareFilePath(filePath string) (string, error) {
 	filePathLen := len(filePath)
 	if filePathLen == 0 {
@@ -156,6 +157,20 @@ func prepareFilePath(filePath string) (string, error) {
 	}
 
 	cleanPath := filepath.Clean(filePath)
+	// Post-Clean UNC re-check: Clean canonicalizes leading separators to
+	// backslashes (mixed `\/` / `/\` included; runs of 3+ stay 3+), and a
+	// leading separator RUN is the UNC form the raw same-pair check misses.
+	if runtime.GOOS == "windows" && len(cleanPath) >= 2 &&
+		os.IsPathSeparator(cleanPath[0]) && os.IsPathSeparator(cleanPath[1]) {
+		return "", fmt.Errorf("UNC paths not allowed for security")
+	}
+	// Re-run the Windows reserved-path checks on the CLEAN form: a trailing
+	// separator ("…\CON\", "…\con. /") leaves the RAW final component empty,
+	// blinding the final-component checks above, while Clean (and Abs below)
+	// normalize the spelling back onto the device or dotted name.
+	if err := checkWindowsReservedPath(cleanPath); err != nil {
+		return "", err
+	}
 	absPath, err := filepath.Abs(cleanPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve path: %w", err)
@@ -195,10 +210,10 @@ func prepareFilePath(filePath string) (string, error) {
 
 	// SECURITY: Check parent directory for symlinks as well, complementing the
 	// write-to-temp-then-rename strategy in writeDownloadBody: the destination
-	// file is only created via rename of a pre-validated temp sibling, so a
-	// symlink swapped in after this check is never opened for writing (the
-	// residual TOCTOU window affects resumed downloads, which must append to
-	// the destination itself).
+	// file is only created via rename of a pre-validated temp sibling, and the
+	// resumed-download append re-checks the destination immediately before
+	// opening (writeDownloadBody), narrowing that residual TOCTOU window to
+	// the check-then-open gap — still not atomic.
 	dir := filepath.Dir(absPath)
 	if dir != absPath { // Avoid infinite recursion at root
 		if err := checkParentDirSymlinks(dir, 0); err != nil {
@@ -271,10 +286,14 @@ func isSystemPath(absPath string) bool {
 
 	for _, entry := range cachedSystemPaths {
 		if entry.envPattern != "" {
-			// Windows env-var pattern: expand at check time
+			// Windows env-var pattern: expand at check time. os.ExpandEnv
+			// substitutes "" for an unset variable, so the not-set sentinel is
+			// the EMPTY string — comparing against the raw pattern never fires.
+			// An unset var must skip the entry (no prefix to match), never
+			// degrade to a "\" prefix that would match everything.
 			expanded := os.ExpandEnv(entry.envPattern)
-			if expanded == entry.envPattern {
-				continue // env var not set
+			if expanded == "" {
+				continue // env var not set (or set empty) — no prefix to match
 			}
 			normalized := strings.TrimRight(strings.ToLower(expanded), "\\") + "\\"
 			if strings.HasPrefix(pathNorm, normalized) {
@@ -294,8 +313,7 @@ func isSystemPath(absPath string) bool {
 // Lstat (the link, not its target): the destination and the predictable
 // "<dest>.httpc-tmp" sibling are probed before an O_CREATE|O_TRUNC open,
 // which would follow a planted link and truncate whatever it points at.
-// Shared by writeDownloadBody and Result.SaveToFile — the check was
-// previously maintained as two copies.
+// Shared by writeDownloadBody and Result.SaveToFile.
 func rejectSymlink(path string) error {
 	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("symlink paths not allowed for security")
@@ -338,7 +356,10 @@ func checkWindowsReservedPath(path string) error {
 	if err := rejectShortNameComponents(path); err != nil {
 		return err
 	}
-	return rejectReservedDeviceName(path)
+	if err := rejectReservedDeviceName(path); err != nil {
+		return err
+	}
+	return rejectTrailingDotOrSpace(path)
 }
 
 // rejectShortNameComponents rejects Windows 8.3 short-name aliases in the
@@ -373,13 +394,13 @@ func isShortNameComponent(comp string) bool {
 		return false
 	}
 	base, ext, hasExt := strings.Cut(comp, ".")
+	// IndexByte returns the FIRST '~', and the digit check below rejects any
+	// additional '~' after it ("a~b~1" is not a numeric suffix) — a generated
+	// 8.3 alias has exactly one tilde; no separate multi-tilde scan needed.
 	tilde := strings.IndexByte(base, '~')
 	if tilde <= 0 || tilde == len(base)-1 {
 		return false // no '~', empty prefix (a generated alias always has
 		// one), or nothing after the '~'
-	}
-	if strings.Contains(base[:tilde], "~") {
-		return false
 	}
 	for i := tilde + 1; i < len(base); i++ {
 		if base[i] < '0' || base[i] > '9' {
@@ -390,10 +411,13 @@ func isShortNameComponent(comp string) bool {
 }
 
 // rejectAlternateDataStream rejects any colon that is not the drive-letter
-// separator of a local path. A valid local path has its first colon at index
-// 1 ("C:" or "C:\…" / "C:/…"); a UNC path would start with a separator and is
-// already rejected upstream. Everything else — "file.txt:ads", "dir:a\file",
-// a second colon after a drive spec — opens an NTFS alternate data stream.
+// separator of a rooted local path. Accepted spellings carry their first
+// colon at index 1 followed by a separator or end-of-string ("C:", "C:\…",
+// "C:/…"). Everything else is rejected: "file.txt:ads", "dir:a\file", and a
+// second colon after a drive spec open NTFS alternate data streams, while
+// the drive-RELATIVE form "C:file.txt" is not ADS but resolves against the
+// process's per-drive working directory — rejected deliberately (fail-closed
+// against CWD surprises), not as an ADS claim.
 func rejectAlternateDataStream(path string) error {
 	first := strings.IndexByte(path, ':')
 	switch {
@@ -426,6 +450,24 @@ func rejectReservedDeviceName(path string) error {
 	}
 	if windowsReservedDeviceNames[strings.ToUpper(base)] {
 		return fmt.Errorf("DOS device name %q not allowed for security", base)
+	}
+	return nil
+}
+
+// rejectTrailingDotOrSpace rejects a final component ending in '.' or SP:
+// Win32 strips both at creation, so "data.bin." and "data.bin" name the SAME
+// physical file while acquireDownloadLock keys them apart — two concurrent
+// writers could hold "different" locks on one file and interleave O_APPEND
+// writes. Such names are also uncreatable as spelled (Microsoft naming
+// rules). "." and ".." are path elements resolved by Clean, not filename
+// spellings, and pass.
+func rejectTrailingDotOrSpace(path string) error {
+	base := path[strings.LastIndexAny(path, `\/`)+1:]
+	if base == "." || base == ".." {
+		return nil
+	}
+	if strings.HasSuffix(base, ".") || strings.HasSuffix(base, " ") {
+		return fmt.Errorf("trailing dot or space in file name %q not allowed on windows", base)
 	}
 	return nil
 }

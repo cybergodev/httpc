@@ -69,7 +69,7 @@ httpc.AuditMiddleware(auditCfgJSON)
 | `URL` | `string` | Request URL |
 | `StatusCode` | `int` | Response status code |
 | `Duration` | `time.Duration` | Request duration |
-| `Attempts` | `int` | Retry attempts |
+| `Attempts` | `int` | Requests sent, including retries (1 when no retry occurred; 0 when the request errored before a response) |
 | `Error` | `error` | Error if any |
 | `SourceIP` | `string` | Source IP (set via context key `SourceIPKey`) |
 | `UserID` | `string` | User ID (set via context key `UserIDKey`) |
@@ -78,6 +78,12 @@ httpc.AuditMiddleware(auditCfgJSON)
 | `RespHeaders` | `map[string][]string` | Response headers (when `IncludeHeaders: true`) |
 
 `AuditEvent` supports JSON serialization via `MarshalJSON()`.
+
+When `IncludeHeaders: true`, the default `MaskHeaders` set covers the built-in
+credential headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`,
+`X-Auth-Token`, `Proxy-Authorization`). Custom credential headers (e.g.
+`X-Session-Token`) must be added to `AuditConfig.MaskHeaders` explicitly, or
+they reach the audit event in clear text.
 
 ## Chaining
 

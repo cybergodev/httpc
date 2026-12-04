@@ -512,10 +512,11 @@ func TestNewFromPreparedConfig_InsecureSkipVerifyWarn(t *testing.T) {
 		})
 	}
 
-	// The two engine.NewClient error arms (client.go:153, :166) are unreachable
-	// from a validated public Config — convertToEngineConfig/engine.NewClient only
-	// reject inputs that ValidateConfig already refuses upstream — so they are
-	// intentionally not exercised here.
+	// The engine.NewClient error arms (nil engine config, connection-pool and
+	// transport creation failures) are unreachable from a validated public
+	// Config — convertToEngineConfig/engine.NewClient only reject inputs that
+	// ValidateConfig already refuses upstream — so they are intentionally not
+	// exercised here.
 }
 
 // fakePSL is a minimal cookiejar.PublicSuffixList that treats "com" as a
@@ -711,7 +712,7 @@ func TestCloneHeaders(t *testing.T) {
 }
 
 // TestConvertResponseToResult_NonEngineResponse drives the cloneHeaders fallback
-// (client.go:702) and the requestHeaders fallback (:668) via a ResponseMutator
+// and the requestHeaders fallback via a ResponseMutator
 // that is NOT *engine.Response — the shape a wrapping middleware produces. It
 // also exercises releaseResponseMutator's nil early-return and non-engine
 // fall-through arms.
@@ -786,5 +787,48 @@ func TestBuildURLCaseInsensitiveScheme(t *testing.T) {
 	}
 	if want := "https://api.example.com/v1/users"; got != want {
 		t.Errorf("buildURL(users) = %q, want %q", got, want)
+	}
+}
+
+// ============================================================================
+// FACADE BOUNDARIES — SetDefaultClient guards, option-apply error surfacing,
+// middleware (response, error) contract handling
+// ============================================================================
+
+// TestSetDefaultClient_NilRejected pins the nil guard: storing a nil Client
+// would make the next package-level Get dereference nil far from the
+// misconfigured call site.
+func TestSetDefaultClient_NilRejected(t *testing.T) {
+	var nilClient Client // intentionally nil: exercises the guard
+	err := SetDefaultClient(nilClient)
+	if err == nil {
+		t.Fatal("expected SetDefaultClient(nil) to return an error")
+	}
+	if !strings.Contains(err.Error(), "nil client") {
+		t.Errorf("error = %v, want a nil-client message", err)
+	}
+}
+
+// TestClient_OptionApplyErrorSurfaces pins that an option rejected at apply
+// time (not construction time) fails the request with the facade's
+// option-apply error instead of being silently dropped.
+func TestClient_OptionApplyErrorSurfaces(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	client, err := newTestClient()
+	if err != nil {
+		t.Fatalf("newTestClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	_, err = client.Get(server.URL, WithMaxRetries(-1))
+	if err == nil {
+		t.Fatal("expected the invalid option to fail the request")
+	}
+	if !strings.Contains(err.Error(), "failed to apply request option") {
+		t.Errorf("error = %v, want it to mention the option-apply failure", err)
 	}
 }

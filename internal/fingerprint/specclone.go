@@ -39,10 +39,18 @@ func cloneSpec(c *utls.ClientHelloSpec) *utls.ClientHelloSpec {
 	}
 
 	if len(c.Extensions) > 0 {
-		clone.Extensions = make([]utls.TLSExtension, len(c.Extensions))
-		for i, ext := range c.Extensions {
-			if ext != nil {
-				clone.Extensions[i] = deepCloneExtension(ext)
+		// A nil source element (or one whose clone fails) is DROPPED, not
+		// copied as a nil interface slot: uTLS's ApplyPreset calls writeToUConn
+		// on every entry, so a nil slot would panic mid-handshake, far from the
+		// cause. No shipped profile holds nil extensions, so this never changes
+		// today's wire bytes; it only keeps a future malformed profile usable.
+		clone.Extensions = make([]utls.TLSExtension, 0, len(c.Extensions))
+		for _, ext := range c.Extensions {
+			if ext == nil {
+				continue
+			}
+			if cloned := deepCloneExtension(ext); cloned != nil {
+				clone.Extensions = append(clone.Extensions, cloned)
 			}
 		}
 	}
@@ -111,7 +119,7 @@ func deepCloneExtension(ext utls.TLSExtension) utls.TLSExtension {
 		return &utls.FakePreSharedKeyExtension{
 			Identities:   clonePskIdentities(e.Identities),
 			Binders:      cloneByteSlices(e.Binders),
-			OmitEmptyPsk: e.OmitEmptyPsk, //nolint:staticcheck // the fork still reads this field; no Config-level switch on this tls-client version //nolint:staticcheck // the fork still reads this field; no Config-level switch on this tls-client version
+			OmitEmptyPsk: e.OmitEmptyPsk, //nolint:staticcheck // the fork still reads this field; no Config-level switch on this tls-client version
 		}
 	case *utls.UtlsPreSharedKeyExtension:
 		// As above: delegate the SessionState clone to the reflection
@@ -128,7 +136,7 @@ func deepCloneExtension(ext utls.TLSExtension) utls.TLSExtension {
 				EarlySecret: cloneBytes(e.EarlySecret),
 				Session:     session,
 			},
-			OmitEmptyPsk: e.OmitEmptyPsk, //nolint:staticcheck // the fork still reads this field; no Config-level switch on this tls-client version //nolint:staticcheck // the fork still reads this field; no Config-level switch on this tls-client version
+			OmitEmptyPsk: e.OmitEmptyPsk, //nolint:staticcheck // the fork still reads this field; no Config-level switch on this tls-client version
 		}
 	case *utls.SupportedVersionsExtension:
 		return &utls.SupportedVersionsExtension{
@@ -178,17 +186,24 @@ func deepCloneExtension(ext utls.TLSExtension) utls.TLSExtension {
 	case *utls.GenericExtension:
 		return &utls.GenericExtension{Id: e.Id, Data: cloneBytes(e.Data)}
 	case utls.PreSharedKeyExtension:
-		switch psk := e.(type) {
-		case *utls.FakePreSharedKeyExtension:
-			return deepCloneExtension(psk)
-		case *utls.UtlsPreSharedKeyExtension:
-			return deepCloneExtension(psk)
-		default:
-			return deepCloneInterface(e).(utls.TLSExtension)
-		}
+		// The concrete PSK types are dispatched by their own cases above (a
+		// type switch matches the DYNAMIC type, so anything reaching this
+		// interface case is neither *FakePreSharedKeyExtension nor
+		// *UtlsPreSharedKeyExtension) — fall through to the reflection path.
+		return cloneViaReflection(e)
 	default:
-		return deepCloneInterface(ext).(utls.TLSExtension)
+		return cloneViaReflection(ext)
 	}
+}
+
+// cloneViaReflection runs the reflection fallback behind a comma-ok. A nil or
+// typed-nil source makes deepCloneInterface return untyped nil, and a bare
+// assertion on that result panics on every handshake of the offending profile
+// (inside the Request recover net, but the request still fails). Returning nil
+// lets cloneSpec drop the element instead.
+func cloneViaReflection(ext utls.TLSExtension) utls.TLSExtension {
+	cloned, _ := deepCloneInterface(ext).(utls.TLSExtension)
+	return cloned
 }
 
 // cloneBytes returns a copy of b, preserving nil-ness.
@@ -316,7 +331,15 @@ func deepCopyValue(src, dst reflect.Value) {
 		}
 		newVal := deepCloneInterface(src.Interface())
 		if dst.CanSet() {
-			dst.Set(reflect.ValueOf(newVal))
+			if newVal == nil {
+				// deepCloneInterface returns untyped nil for a typed-nil
+				// interface value (e.g. a nil pointer stored in the field);
+				// reflect.ValueOf(nil) is the zero Value and panics in Set —
+				// write the typed zero instead.
+				dst.Set(reflect.Zero(src.Type()))
+			} else {
+				dst.Set(reflect.ValueOf(newVal))
+			}
 		}
 	case reflect.Chan, reflect.Func:
 		if dst.CanSet() {

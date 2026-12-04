@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,30 +21,38 @@ func (d *Detector) detectPlatform() func(*http.Request) (*url.URL, error) {
 	// Resolve the network service once: each getMacOSProxy call previously
 	// re-ran -listallnetworkservices, doubling the exec round-trips (and the
 	// windows of opportunity for the 2s timeout to fire) on every detection.
-	service := d.getPrimaryNetworkService()
+	//
+	// Candidates are tried in order until one YIELDS a proxy. A single pick
+	// (the former behavior) silently missed the proxy whenever the preferred
+	// service was enabled but not the one carrying it — the classic docked
+	// Mac: the Wi-Fi service exists and is enabled but unconnected, while the
+	// corporate proxy lives on the Ethernet service; querying Wi-Fi alone
+	// returned nil for both schemes and every request went direct.
+	candidates := d.listNetworkServiceCandidates()
+	var service string
+	var httpURL, httpsURL *url.URL
+	for _, name := range candidates {
+		httpURL = d.getMacOSProxy(name, "getwebproxy")
+		httpsURL = d.getMacOSProxy(name, "getsecurewebproxy")
+		if httpURL != nil || httpsURL != nil {
+			service = name
+			break
+		}
+	}
 	if service == "" {
 		return nil
 	}
 
 	// Per-scheme routes, mirroring parseWindowsProxyRoutes on Windows: HTTP
-	// traffic uses the Web Proxy, HTTPS traffic the Secure Web Proxy, and
-	// when only one of the two is configured it serves both schemes — the
-	// macOS fallback, identical to the previous single-proxy behavior. The
-	// earlier version preferred the Web Proxy for EVERY scheme, sending
-	// https:// traffic through the plaintext HTTP proxy whenever both were
-	// configured (Windows routes per scheme; net/http's env path is
-	// per-scheme as well).
-	httpURL := d.getMacOSProxy(service, "getwebproxy")
-	httpsURL := d.getMacOSProxy(service, "getsecurewebproxy")
-	if httpURL == nil {
-		httpURL = httpsURL
-	}
-	if httpsURL == nil {
-		httpsURL = httpURL
-	}
-	if httpURL == nil && httpsURL == nil {
-		return nil
-	}
+	// traffic uses the Web Proxy, HTTPS traffic the Secure Web Proxy. The
+	// per-service settings are independent: a scheme with no (or disabled)
+	// proxy connects DIRECTLY — macOS has no cross-scheme fallback for this
+	// form, and the previous http↔https force-fallback sent plaintext traffic
+	// to a TLS-only proxy port (or vice versa) while calling it "the macOS
+	// fallback". The earlier version still preferred the Web Proxy for EVERY
+	// scheme, sending https:// traffic through the plaintext HTTP proxy
+	// whenever both were configured (net/http's env path is per-scheme as
+	// well).
 
 	bypass := d.getMacOSBypassDomains(service)
 
@@ -56,6 +65,8 @@ func (d *Detector) detectPlatform() func(*http.Request) (*url.URL, error) {
 		if isLoopbackRequest(req) || darwinProxyBypass(req.URL.Hostname(), bypass) {
 			return nil, nil
 		}
+		// A nil route is net/http's direct connection — the scheme's proxy is
+		// simply not configured (see the detection comment above).
 		if req.URL.Scheme == "http" {
 			return httpURL, nil
 		}
@@ -83,8 +94,12 @@ func matchBypassCIDR(host, entry string) bool {
 	if ip == nil {
 		return false
 	}
-	if entry == ip.String() {
-		return true
+	// Bare-IP entries compare in PARSED form: bypass lists carry whatever the
+	// user typed ("::0:0:0:1", "0:0::1"), and string equality against
+	// ip.String() misses every non-canonical spelling of the same address —
+	// the same reason the NO_PROXY path uses net.IP.Equal.
+	if pe := net.ParseIP(strings.TrimSpace(entry)); pe != nil {
+		return pe.Equal(ip)
 	}
 	_, cidr, err := net.ParseCIDR(strings.TrimSpace(entry))
 	return err == nil && cidr.Contains(ip)
@@ -100,12 +115,11 @@ func (d *Detector) getMacOSProxy(service, toolType string) *url.URL {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "networksetup", "-"+toolType, service)
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return nil
+		return nil // unrunnable/failed networksetup: no proxy to report
 	}
 
 	// Parse output
@@ -146,8 +160,12 @@ func (d *Detector) getMacOSBypassDomains(service string) []string {
 	return entries
 }
 
-// getPrimaryNetworkService returns the primary network service name
-func (d *Detector) getPrimaryNetworkService() string {
+// listNetworkServiceCandidates returns enabled network service names to probe
+// for proxy settings, most promising first. The list keeps the historical
+// name preference (Wi-Fi before Ethernet before the adapter spellings) and
+// appends every other enabled service in networksetup's listed order, so the
+// probe order is stable and the common single-service case is unchanged.
+func (d *Detector) listNetworkServiceCandidates() []string {
 	// Get list of network services. Bounded by a timeout — see getMacOSProxy.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -156,17 +174,32 @@ func (d *Detector) getPrimaryNetworkService() string {
 	cmd.Stdout = &stdout
 
 	if err := cmd.Run(); err != nil {
-		// Fallback: try common service names
-		return ""
+		// No service list → no detection: platform proxy discovery is
+		// disabled entirely for this call (there is no fallback list; the
+		// environment-variable path still applies upstream).
+		return nil
 	}
 
 	lines := strings.Split(stdout.String(), "\n")
 	if len(lines) < 2 {
-		return ""
+		return nil
 	}
 
-	// First line is a header, skip it
-	// Look for common network services in order of preference
+	// First line is a header, skip it. Lines starting with "*" are disabled
+	// services (networksetup marks them); they never carry an active proxy.
+	var enabled []string
+	for _, line := range lines[1:] {
+		name := strings.TrimSpace(line)
+		if name == "" || strings.Contains(name, "*") {
+			continue
+		}
+		enabled = append(enabled, name)
+	}
+	if len(enabled) == 0 {
+		return nil
+	}
+
+	// Historical name preference first …
 	preferredServices := []string{
 		"Wi-Fi",
 		"Ethernet",
@@ -174,31 +207,21 @@ func (d *Detector) getPrimaryNetworkService() string {
 		"Thunderbolt Ethernet",
 		"Bluetooth PAN",
 	}
-
-	availableServices := lines[1:]
-
-	// Find first preferred service that exists
+	var candidates []string
 	for _, preferred := range preferredServices {
-		for _, available := range availableServices {
-			available = strings.TrimSpace(available)
-			if available == "" || strings.Contains(available, "*") {
-				continue // Skip disabled services (marked with *)
-			}
-			if strings.EqualFold(available, preferred) {
-				return available
+		for _, name := range enabled {
+			if strings.EqualFold(name, preferred) {
+				candidates = append(candidates, name)
 			}
 		}
 	}
-
-	// If no preferred service found, use first available one
-	for _, available := range availableServices {
-		available = strings.TrimSpace(available)
-		if available != "" && !strings.Contains(available, "*") {
-			return available
+	// … then every remaining enabled service in listed order.
+	for _, name := range enabled {
+		if !slices.Contains(candidates, name) {
+			candidates = append(candidates, name)
 		}
 	}
-
-	return ""
+	return candidates
 }
 
 // parseNetworkSetupOutput parses networksetup command output

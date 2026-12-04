@@ -24,7 +24,8 @@ import (
 // at the head of its signature_algorithms list. uTLS names them (utls.MLDSA44
 // and friends), so the profile spells them through the library rather than
 // raw code points; the constants are re-exported here for the profile data
-// below and pinned by TestChromeSpec_SignatureAlgorithms.
+// below and pinned by TestGreaseSignatureAlgorithms (ja_test.go) plus the
+// JA4 offline derivation gates (losing ML-DSA changes the JA4 hash).
 const (
 	MLDSA44 = utls.MLDSA44
 	MLDSA65 = utls.MLDSA65
@@ -34,8 +35,8 @@ const (
 // extensionTrustAnchors is the TLS Trust Anchor Identifiers extension
 // (draft-ietf-tls-trust-anchor-ids, code point 0xca34). Chrome 152 sends it
 // on every ClientHello, so its presence is part of the Chrome 152 JA4
-// (t13d1517h2_—; a hello without it is a pre-152 fingerprint, which some
-// sites reject when the UA claims Chrome 152.
+// (t13d1517h2_8daaf6152771_cb7bf5808d99); a hello without it is a pre-152
+// fingerprint, which some sites reject when the UA claims Chrome 152.
 const extensionTrustAnchors uint16 = 0xca34
 
 // chrome152TrustAnchorIDs is the extension body Chrome 152 sends: a
@@ -355,16 +356,9 @@ func chromeIOSBaseHeaders(p *browserProfile, os osKey) []headerField {
 	return out
 }
 
-// chromeInsertGet adds the navigation (GET) header values.
-var chromeInsertGet = []headerField{
-	{Name: "Accept", Value: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"},
-	{Name: "Priority", Value: "u=0, i"},
-	{Name: "Sec-Fetch-Dest", Value: "document"},
-	{Name: "Sec-Fetch-Mode", Value: "navigate"},
-	{Name: "Sec-Fetch-Site", Value: "none"},
-	{Name: "Sec-Fetch-User", Value: "?1"},
-	{Name: "Upgrade-Insecure-Requests", Value: "1"},
-}
+// chromeInsertGet adds the navigation (GET) header values; the shared
+// navigation rows come from navigationInsertGet, only Accept is Chrome's.
+var chromeInsertGet = navigationInsertGet("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")
 
 // chromeInsertPost adds the XHR/fetch (POST) header values; content-type and
 // content-length stay empty placeholders filled by the actual request.
@@ -469,8 +463,12 @@ var chrome155Android = &browserProfile{
 // desktop Chrome's: the hello is utls's HelloSafari_26_3, whose offline JA4
 // (t13d2013h2_a09f3c656075_7f0f34a4126d) matches the dominant live iOS
 // observation, and the H2 chain is safariIOSH2. The UA is a real CriOS
-// capture on iOS 26.3, matching the 26.3 WebKit the hello claims. The
-// regular-header order remains the desktop approximation.
+// capture on iOS 26.3, matching the 26.3 WebKit the hello claims. The insert
+// values ride Safari's WebKit captures too: the desktop Chromium Accept
+// carries "application/signed-exchange" (Chromium-only — a WebKit hello next
+// to it is a cross-layer tell) and fetch Priority is WebKit's "u=3, i", not
+// Chromium's "u=1, i". The regular-header ORDER remains the desktop
+// approximation pending a real CriOS capture.
 var chrome155IOS = &browserProfile{
 	name:  "chrome-155-ios",
 	hello: helloFromID(utls.HelloSafari_26_3),
@@ -484,7 +482,7 @@ var chrome155IOS = &browserProfile{
 	orderGet:          safariOrderGet,
 	orderPost:         safariOrderPost,
 	baseHeaders:       chromeIOSBaseHeaders,
-	insertGet:         chromeInsertGet,
-	insertPost:        chromeInsertPost,
+	insertGet:         safariInsertGet,
+	insertPost:        safariInsertPost,
 	h2:                safariIOSH2,
 }

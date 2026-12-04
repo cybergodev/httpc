@@ -1,13 +1,12 @@
-// Package httpc provides a high-performance HTTP client library with secure
-// defaults.
+// Package httpc provides an HTTP client library with secure defaults.
 //
 // # Key Features
 //
 //   - Secure by default with TLS 1.2+, CRLF injection prevention, header validation
-//   - High performance with connection pooling, HTTP/2, and goroutine-safe operations
-//   - Built-in resilience with smart retry and exponential backoff;
+//   - Connection pooling, HTTP/2, and goroutine-safe operations
+//   - Automatic retry with exponential backoff;
 //     non-idempotent requests (POST/PATCH) execute exactly once by default
-//   - Clean API with simplified request options
+//   - Config-struct instance configuration with per-request options
 //
 // # Quick Start
 //
@@ -38,7 +37,7 @@
 //	// Client instance — full control, explicit lifecycle
 //	client, err := httpc.NewDefault()
 //	defer func() { _ = client.Close() }()
-//	result, err := client.Get("https://api.example.com/data")
+//	result, err = client.Get("https://api.example.com/data")
 //
 // Package-level functions are thin wrappers around a singleton client managed
 // internally (see SetDefaultClient, CloseDefaultClient). For long-running
@@ -62,8 +61,8 @@
 // Use preset configurations:
 //
 //	client, err := httpc.New(httpc.SecureConfig())      // Security-focused
-//	client, err := httpc.New(httpc.PerformanceConfig()) // High-throughput
-//	client, err := httpc.New(httpc.TestingConfig())     // Testing only!
+//	client, err = httpc.New(httpc.PerformanceConfig()) // High-throughput
+//	client, err = httpc.New(httpc.TestingConfig())     // Testing only!
 //
 // # Configuration Conventions
 //
@@ -91,7 +90,7 @@
 //	// Main client: Config by value (customized)
 //	cfg := httpc.DefaultConfig()
 //	cfg.Timeouts.Request = 60 * time.Second
-//	client, err := httpc.New(cfg)
+//	client, err = httpc.New(cfg)
 //
 //	// Session manager: required SessionConfig (NewSessionManagerDefault() for defaults)
 //	sm, err := httpc.NewSessionManagerDefault()
@@ -114,7 +113,7 @@
 //	client, err := httpc.New(cfg)
 //
 //	// Or use the secure preset (SSRF protection already enabled)
-//	client, err := httpc.New(httpc.SecureConfig())
+//	client, err = httpc.New(httpc.SecureConfig())
 //
 // # Request Options
 //
@@ -253,22 +252,31 @@
 // accepts a nil config (selecting defaults). Start from the default, modify fields,
 // then pass to the constructor:
 //
-//	mw := httpc.LoggingMiddleware(&httpc.LoggingConfig{
+//	cfg := httpc.DefaultConfig()
+//	loggingMw := httpc.LoggingMiddleware(&httpc.LoggingConfig{
 //	    LogFunc: log.Printf,
 //	})
-//	mw := httpc.MetricsMiddleware(&httpc.MetricsConfig{
-//	    OnMetrics: func(method, url string, code int, d time.Duration, err error) { ... },
+//	metricsMw := httpc.MetricsMiddleware(&httpc.MetricsConfig{
+//	    OnMetrics: func(method, url string, code int, d time.Duration, err error) {
+//	        log.Printf("%s %s -> %d (%v)", method, url, code, d)
+//	    },
 //	})
-//	mw := httpc.RequestIDMiddleware(httpc.DefaultRequestIDConfig())
+//	requestIDMw := httpc.RequestIDMiddleware(httpc.DefaultRequestIDConfig())
 //	auditCfg := httpc.DefaultAuditConfig()
-//	auditCfg.OnAudit = func(event httpc.AuditEvent) { ... }
-//	mw := httpc.AuditMiddleware(auditCfg)
-//	mw := httpc.TimeoutMiddleware(&httpc.TimeoutMiddlewareConfig{
+//	auditCfg.OnAudit = func(event httpc.AuditEvent) {
+//	    log.Printf("audit %s %s", event.Method, event.URL)
+//	}
+//	auditMw := httpc.AuditMiddleware(auditCfg)
+//	timeoutMw := httpc.TimeoutMiddleware(&httpc.TimeoutMiddlewareConfig{
 //	    Duration: 30 * time.Second,
 //	})
-//	mw := httpc.HeaderMiddleware(&httpc.HeaderConfig{
+//	headerMw := httpc.HeaderMiddleware(&httpc.HeaderConfig{
 //	    Headers: map[string]string{"X-Service": "api"},
 //	})
+//	cfg.Middleware.Middlewares = []httpc.MiddlewareFunc{
+//	    loggingMw, metricsMw, requestIDMw, auditMw, timeoutMw, headerMw,
+//	}
+//	client, err := httpc.New(cfg)
 //
 // For more information, see https://github.com/cybergodev/httpc
 package httpc

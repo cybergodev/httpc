@@ -3,9 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -13,16 +11,13 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cybergodev/httpc/internal/types"
-	"github.com/cybergodev/httpc/internal/validation"
 )
 
 // maxRetriesUnset is the sentinel value for "not configured — use default".
@@ -179,9 +174,10 @@ type Request struct {
 	maxRedirects    *int
 	onRequest       requestCallback
 	onResponse      responseCallback
-	streamBody      bool   // When true, skip buffering response body; caller reads via RawBodyReader
-	sanitizedURL    string // Cached per-request sanitized URL, set by middleware on first access
-	allowPrivateIPs *bool  // Per-request override of client-level AllowPrivateIPs (nil = use client policy)
+	authFunc        requestCallback // Per-attempt dynamic Authorization hook; runs before onRequest
+	streamBody      bool            // When true, skip buffering response body; caller reads via RawBodyReader
+	sanitizedURL    string          // Cached per-request sanitized URL, set by middleware on first access
+	allowPrivateIPs *bool           // Per-request override of client-level AllowPrivateIPs (nil = use client policy)
 	// retryNonIdempotent overrides client-level RetryNonIdempotent for this
 	// request (nil = use client config).
 	retryNonIdempotent *bool
@@ -209,6 +205,7 @@ var (
 	_ types.NoTimeoutSetter          = (*Request)(nil)
 	_ types.QueryParamsEnsurer       = (*Request)(nil)
 	_ types.RequestCallbackSetter    = (*Request)(nil)
+	_ types.AuthFuncSetter           = (*Request)(nil)
 )
 
 // Accessors (implement RequestMutator)
@@ -343,6 +340,12 @@ func (r *Request) Apply(src *Request) {
 	r.moveHeaders(src.headers)
 	r.moveQueryParams(src.queryParams)
 	r.SetBody(src.body)
+	// Internal lifecycle marker (executeWithRetry sets it when retry buffering
+	// replaced a caller reader): forward it too so Apply keeps its "in sync by
+	// construction" promise — it is always false on facade-side requests today,
+	// but a future option surface would otherwise silently lose it here and
+	// mislabel the replay body's Content-Type.
+	r.bodyFromRawReader = src.bodyFromRawReader
 	r.SetTimeout(src.timeout)
 	r.SetMaxRetries(src.maxRetries)
 	r.SetCookies(src.cookies)
@@ -366,6 +369,10 @@ func (r *Request) Apply(src *Request) {
 	if src.onResponse != nil {
 		r.SetOnResponse(src.onResponse)
 	}
+	// Forwarded unconditionally (nil overwrites nil): Apply's "in sync by
+	// construction" promise — a middleware forwarding the request would
+	// otherwise silently drop the dynamic auth hook.
+	r.SetAuthFunc(src.authFunc)
 	if src.sanitizedURL != "" {
 		r.SetSanitizedURL(src.sanitizedURL)
 	}
@@ -379,6 +386,36 @@ func (r *Request) OnRequest() requestCallback        { return r.onRequest }
 func (r *Request) OnResponse() responseCallback      { return r.onResponse }
 func (r *Request) SetOnRequest(cb requestCallback)   { r.onRequest = cb }
 func (r *Request) SetOnResponse(cb responseCallback) { r.onResponse = cb }
+
+// AuthFunc returns the per-attempt dynamic Authorization hook (nil when
+// unset). See SetAuthFunc.
+func (r *Request) AuthFunc() requestCallback { return r.authFunc }
+
+// SetAuthFunc stores the per-attempt dynamic Authorization hook: the engine
+// invokes it inside executeRequest before Build (so headers it writes
+// participate in validation and wire serialization) and once per retry
+// attempt, BEFORE onRequest — an onRequest that also writes Authorization
+// wins, matching SetHeader's last-write semantics.
+func (r *Request) SetAuthFunc(cb requestCallback) { r.authFunc = cb }
+
+// AuthFuncMutator returns the auth hook as func(types.RequestMutator) error
+// (see OnRequestMutator for the adaptation note).
+func (r *Request) AuthFuncMutator() func(types.RequestMutator) error {
+	if r.authFunc == nil {
+		return nil
+	}
+	return func(req types.RequestMutator) error { return r.authFunc(req.(*Request)) }
+}
+
+// SetAuthFuncMutator stores the auth hook supplied as
+// func(types.RequestMutator) error (see SetOnRequestMutator).
+func (r *Request) SetAuthFuncMutator(cb func(types.RequestMutator) error) {
+	if cb == nil {
+		r.authFunc = nil
+		return
+	}
+	r.authFunc = func(req *Request) error { return cb(req) }
+}
 
 // OnRequestMutator returns the pre-request callback as a
 // func(types.RequestMutator) error. The field stores the concrete
@@ -428,499 +465,6 @@ func (r *Request) SetOnResponseMutator(cb func(types.ResponseMutator) error) {
 	r.onResponse = func(resp *Response) error { return cb(resp) }
 }
 
-// stringsReaderPool reduces allocations for strings.Reader used in request bodies
-var stringsReaderPool = sync.Pool{
-	New: func() any { return &strings.Reader{} },
-}
-
-// bytesReaderPool reduces allocations for bytes.Reader used in request bodies
-var bytesReaderPool = sync.Pool{
-	New: func() any { return &bytes.Reader{} },
-}
-
-// stringBuilderPool reduces buffer allocations in escapeQuotes. It pools
-// *bytes.Buffer — NOT strings.Builder (whose Reset discards the backing
-// array, retaining only the ~32-byte header); the result is COPIED out
-// (strings.Clone) before the Put — bytes.Buffer's String aliases the live
-// buffer, which the next pool user overwrites.
-var stringBuilderPool = sync.Pool{
-	New: func() any {
-		return &bytes.Buffer{}
-	},
-}
-
-// maxMultipartBufferSize limits the maximum buffer size returned to the pool
-// to prevent memory bloat from large file uploads (256KB)
-const maxMultipartBufferSize = 256 * 1024
-
-// maxJSONBufferSize limits the maximum buffer size for JSON encoding (1MB)
-const maxJSONBufferSize = 1024 * 1024
-
-// newMultipartBoundary generates a random multipart boundary: 30 random
-// bytes, hex-encoded — the same construction as mime/multipart.randomBoundary
-// (60 chars, well under the 70-char RFC 2046 limit). The hex alphabet contains
-// no RFC 2045 tspecials, so the boundary never needs quoting in the
-// Content-Type header (see the FormDataContentType note in Build).
-// Unlike the stdlib, which panics when crypto/rand fails, the error is
-// returned to the caller.
-func newMultipartBoundary() (string, error) {
-	var b [30]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("generate multipart boundary: %w", err)
-	}
-	return hex.EncodeToString(b[:]), nil
-}
-
-// writeMultipartPartHeader writes one multipart part's delimiter and MIME
-// headers directly into buf. The bytes are identical to what
-// mime/multipart.Writer.CreatePart produces for the two headers this engine
-// emits: the first part's delimiter is "--<boundary>\r\n", later parts repeat
-// "\r\n--<boundary>\r\n", headers appear as "%s: %s\r\n" lines in sorted key
-// order (Content-Disposition sorts before Content-Type), and the header block
-// ends with a blank line. Writing directly into the pooled buffer avoids
-// CreatePart's per-part allocations (an escaping bytes.Buffer, several
-// fmt.Fprintf calls, and a sorted-keys slice). TestMultipartWireParity pins
-// this byte-for-byte against the stdlib.
-// first tracks whether this is the first part of the body.
-func writeMultipartPartHeader(buf *bytes.Buffer, first *bool, boundary, disposition, contentType string) {
-	if *first {
-		buf.WriteString("--")
-		*first = false
-	} else {
-		buf.WriteString("\r\n--")
-	}
-	buf.WriteString(boundary)
-	buf.WriteString("\r\nContent-Disposition: ")
-	buf.WriteString(disposition)
-	if contentType != "" {
-		buf.WriteString("\r\nContent-Type: ")
-		buf.WriteString(contentType)
-	}
-	buf.WriteString("\r\n\r\n")
-}
-
-// multipartBufferPool reduces allocations for multipart form data buffers
-var multipartBufferPool = sync.Pool{
-	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, 8*1024))
-	},
-}
-
-// jsonBufferPool reduces allocations for JSON encoding buffers
-var jsonBufferPool = sync.Pool{
-	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, 512))
-	},
-}
-
-// pooledBody wraps a pooled reader or buffer (strings.Reader, bytes.Reader,
-// or a bytes.Buffer for multipart/JSON bodies) and returns it to its pool on
-// Close. Release happens ONLY in Close — never on EOF in Read: net/http reads
-// the body to EOF and closes it later (on HTTP/2, from the writeLoop
-// goroutine). Releasing at EOF would return the wrapper to the pool while a
-// delayed Close can still arrive; another request could then acquire the
-// wrapper, and the stale Close would release the new request's live reader.
-//
-// The released flag is atomic and release() wins via CompareAndSwap: the
-// delayed writeLoop Close can race another Close of the same body (the
-// transport owns one close, the request lifecycle may issue another). A
-// plain check-then-act bool would let two closers both pass the guard and
-// double-Put the wrapper, handing one live object to two requests.
-//
-// The wrapper ITSELF is never pooled — only the inner reader/buffer is.
-// Pooling the wrapper opened a real race (caught by the race detector under
-// parallel redirect tests): a stale second Close arriving after the wrapper
-// was recycled and re-acquired found released==false again, passed the CAS,
-// and returned the NEW request's live inner buffer to the pool mid-use. With
-// per-request wrapper allocation the CAS is permanent: after the first
-// Close, every later Close no-ops forever, so the inner object is returned
-// to its pool exactly once. The wrapper is three words; the pooling win
-// lives in the buffers it guards.
-//
-// This single type carries the invariant for every pooled body kind; the
-// per-kind differences live only in the putInner functions below. The former
-// four per-type copies (pooledStringsReader/pooledBytesReader/
-// pooledMultipartBuffer/pooledJSONBuffer) each maintained the identical
-// release discipline separately — a miss in any one of them would corrupt
-// its pool.
-type pooledBody struct {
-	inner    io.Reader
-	putInner func(io.Reader) // resets inner and returns it to its pool
-	released atomic.Bool
-}
-
-// acquirePooledBody wraps inner with a fresh (deliberately unpooled — see
-// the type comment) wrapper that returns it via putInner on Close. inner and
-// putInner must be non-nil on the real acquire paths (the put funcs below
-// type-assert); a zero-value &pooledBody{} is the nil-inner form used by
-// tests.
-func acquirePooledBody(inner io.Reader, putInner func(io.Reader)) *pooledBody {
-	return &pooledBody{
-		inner:    inner,
-		putInner: putInner,
-	}
-}
-
-func (r *pooledBody) Read(p []byte) (n int, err error) {
-	if r.inner == nil {
-		return 0, io.EOF
-	}
-	return r.inner.Read(p)
-}
-
-func (r *pooledBody) Close() error {
-	r.release()
-	return nil
-}
-
-func (r *pooledBody) release() {
-	if !r.released.CompareAndSwap(false, true) {
-		return
-	}
-	if r.inner != nil && r.putInner != nil {
-		r.putInner(r.inner)
-		r.inner = nil
-	}
-}
-
-// Len reports the wrapped reader's length, probing the same Len() int method
-// all four pooled inner types implement (used by setContentLength).
-func (r *pooledBody) Len() int {
-	if r.inner == nil {
-		return 0
-	}
-	if l, ok := r.inner.(interface{ Len() int }); ok {
-		return l.Len()
-	}
-	return 0
-}
-
-// putPooledStringsReader resets a strings.Reader and returns it to its pool.
-// SECURITY: the reset drops the request body string before pooling.
-func putPooledStringsReader(r io.Reader) {
-	sr := r.(*strings.Reader)
-	sr.Reset("")
-	stringsReaderPool.Put(sr)
-}
-
-// putPooledBytesReader resets a bytes.Reader and returns it to its pool.
-// SECURITY: the reset drops the request body bytes before pooling.
-func putPooledBytesReader(r io.Reader) {
-	br := r.(*bytes.Reader)
-	br.Reset(nil)
-	bytesReaderPool.Put(br)
-}
-
-// getPooledStringsReader gets a strings.Reader from the pool and wraps it
-func getPooledStringsReader(s string) io.Reader {
-	reader, ok := stringsReaderPool.Get().(*strings.Reader)
-	if !ok || reader == nil {
-		reader = &strings.Reader{}
-	}
-	reader.Reset(s)
-	return acquirePooledBody(reader, putPooledStringsReader)
-}
-
-// getPooledBytesReader gets a bytes.Reader from the pool and wraps it
-func getPooledBytesReader(b []byte) io.Reader {
-	reader, ok := bytesReaderPool.Get().(*bytes.Reader)
-	if !ok || reader == nil {
-		reader = &bytes.Reader{}
-	}
-	reader.Reset(b)
-	return acquirePooledBody(reader, putPooledBytesReader)
-}
-
-// urlCache provides a thread-safe cache for parsed URLs to avoid expensive
-// url.Parse() calls for repeated URLs. Eviction is insertion-order (FIFO):
-// when the entries map reaches maxSize the oldest inserted key is dropped
-// (see evictOldest). This is simpler than true LRU and sufficient here —
-// hot URLs are typically re-inserted soon after eviction anyway.
-//
-// SECURITY: the cache key is the RAW URL string. URLs containing credentials
-// or sensitive query parameter values are detected before insertion and never
-// cached at all (parsed fresh per call — see getInternal), so credentials
-// cannot persist in memory and two URLs differing only in a sensitive value
-// (?token=A vs ?token=B) can never share an entry. An earlier design used a
-// sanitized key with sensitive values redacted; it was removed precisely
-// because redacted keys merged such URLs, sending request B with request A's
-// credentials. Callers always receive a clone of the cached entry to prevent
-// mutation.
-type urlCache struct {
-	mu      sync.RWMutex
-	entries map[string]*url.URL // Raw URL string -> parsed URL (sensitive URLs are never inserted)
-	keys    []string            // Insertion order for FIFO eviction (hits do not refresh position)
-	maxSize int
-}
-
-// globalURLCache is the shared URL cache for all engine.Client instances.
-// All clients share a single cache (max 1024 entries), so one client's
-// URLs may evict another's. This is an intentional trade-off: URL parsing
-// is expensive and most workloads benefit from cross-client reuse.
-var globalURLCache = &urlCache{
-	entries: make(map[string]*url.URL, 256),
-	keys:    make([]string, 0, 256),
-	maxSize: 1024,
-}
-
-// hasSensitiveContent returns true if the raw URL string contains credentials
-// or sensitive query parameters that must not be cached.
-func hasSensitiveContent(rawURL string) bool {
-	// '@' in the URL indicates user:pass credentials before the host
-	if strings.IndexByte(rawURL, '@') >= 0 {
-		return true
-	}
-	// Only check query parameters if present
-	if _, query, ok := strings.Cut(rawURL, "?"); ok {
-		return validation.HasSensitiveQueryParams(query)
-	}
-	return false
-}
-
-// Get retrieves a parsed URL from cache or parses and caches it.
-// SECURITY: URLs containing credentials or sensitive query parameters are
-// parsed fresh on every call and never cached or shared between lookups.
-// Returns a cloned URL to ensure cached entries remain immutable.
-func (c *urlCache) Get(rawURL string) (*url.URL, error) {
-	return c.getInternal(rawURL, true)
-}
-
-// GetReadOnly retrieves a parsed URL from cache without cloning.
-// The caller MUST NOT modify the returned URL — it is shared across goroutines.
-// Returns a reference to the cached entry on cache hit; on cache miss, the
-// newly parsed URL is stored and the same reference is returned (no clone needed
-// since the caller is the first and only holder at that point).
-func (c *urlCache) GetReadOnly(rawURL string) (*url.URL, error) {
-	return c.getInternal(rawURL, false)
-}
-
-// getInternal is the shared implementation for Get and GetReadOnly.
-// When clone is true, the returned URL is deep-copied to prevent mutation
-// of cached entries. When false, the cached pointer is returned directly
-// (read-only contract enforced at call site).
-//
-// The entries map is consulted under RLock BEFORE url.Parse: a hit costs one
-// map lookup and skips both the parse and the sensitive-content scan (only
-// non-sensitive URLs are ever inserted, so a hit implies non-sensitive). A
-// URL evicted between two lookups simply misses and re-parses — equivalent
-// to a cache miss. An earlier version kept a second, parallel "raw" map over
-// the same keys to serve post-eviction lookups; it was removed as a
-// key-for-key mirror of entries whose only effect was an extra write-lock
-// acquisition on every hit.
-func (c *urlCache) getInternal(rawURL string, clone bool) (*url.URL, error) {
-	// Fast path: check the cache before paying for url.Parse.
-	c.mu.RLock()
-	if cached, ok := c.entries[rawURL]; ok {
-		c.mu.RUnlock()
-		if clone {
-			return cloneURL(cached), nil
-		}
-		return cached, nil
-	}
-	c.mu.RUnlock()
-
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, err
-	}
-	parsed.User = nil
-
-	// SECURITY: URLs carrying credentials or sensitive query parameters are
-	// never shared or stored. A redacted key would merge URLs that differ
-	// only in the value of a sensitive parameter (?token=A vs ?token=B), and
-	// returning one URL's parse for the other would send request B with
-	// request A's credentials. Parse fresh and cache nothing — url.Parse is
-	// cheap next to a round trip.
-	if hasSensitiveContent(rawURL) {
-		return parsed, nil
-	}
-
-	// Slow path: cache the parsed URL
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Double-check after acquiring write lock
-	if cached, ok := c.entries[rawURL]; ok {
-		if clone {
-			return cloneURL(cached), nil
-		}
-		return cached, nil
-	}
-
-	// SECURITY: Evict oldest entry if cache is full
-	c.evictOldest()
-
-	c.entries[rawURL] = parsed
-	c.keys = append(c.keys, rawURL)
-
-	if clone {
-		return cloneURL(parsed), nil
-	}
-	return parsed, nil
-}
-
-// evictOldest removes the oldest entry when the cache is full.
-// Must be called with c.mu held for writing.
-func (c *urlCache) evictOldest() {
-	if len(c.entries) < c.maxSize || len(c.keys) == 0 {
-		return
-	}
-	oldestKey := c.keys[0]
-	delete(c.entries, oldestKey)
-	c.keys = c.keys[1:]
-	if cap(c.keys) > len(c.keys)*2 {
-		newKeys := make([]string, len(c.keys), len(c.keys)*2)
-		copy(newKeys, c.keys)
-		c.keys = newKeys
-	}
-}
-
-// cloneURL creates a deep copy of a URL
-// to ensure cached entries remain immutable.
-// Allocates directly rather than using sync.Pool — pooled objects
-// were never returned, causing unbounded memory growth.
-func cloneURL(u *url.URL) *url.URL {
-	if u == nil {
-		return nil
-	}
-	return &url.URL{
-		Scheme:      u.Scheme,
-		Opaque:      u.Opaque,
-		Host:        u.Host,
-		Path:        u.Path,
-		RawPath:     u.RawPath,
-		OmitHost:    u.OmitHost,
-		ForceQuery:  u.ForceQuery,
-		RawQuery:    u.RawQuery,
-		Fragment:    u.Fragment,
-		RawFragment: u.RawFragment,
-	}
-}
-
-// clear removes all entries from the cache
-func (c *urlCache) clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.entries = make(map[string]*url.URL, 256)
-	c.keys = make([]string, 0, 256)
-}
-
-// size returns the current number of cached entries
-func (c *urlCache) size() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return len(c.entries)
-}
-
-// getMultipartBuffer gets a bytes.Buffer from the pool for multipart form data
-func getMultipartBuffer() *bytes.Buffer {
-	buf, ok := multipartBufferPool.Get().(*bytes.Buffer)
-	if !ok || buf == nil {
-		return bytes.NewBuffer(make([]byte, 0, 8*1024))
-	}
-	buf.Reset()
-	return buf
-}
-
-// putMultipartBuffer returns a bytes.Buffer to the pool.
-// SECURITY: Resets the buffer before returning to prevent data leakage.
-// Buffers larger than maxMultipartBufferSize are discarded to prevent memory bloat.
-func putMultipartBuffer(buf *bytes.Buffer) {
-	if buf == nil || buf.Cap() > maxMultipartBufferSize {
-		return // Discard large buffers
-	}
-	// SECURITY: Reset clears the buffer and allows GC to collect old data
-	buf.Reset()
-	multipartBufferPool.Put(buf)
-}
-
-// putPooledMultipartBuffer returns a multipart bytes.Buffer to its pool via
-// putMultipartBuffer (which resets it and enforces the size cap).
-func putPooledMultipartBuffer(r io.Reader) {
-	putMultipartBuffer(r.(*bytes.Buffer))
-}
-
-// getPooledMultipartBufferWrapper wraps a multipart bytes.Buffer in a pooled
-// pooledBody; see pooledBody for the release discipline.
-func getPooledMultipartBufferWrapper(buf *bytes.Buffer) *pooledBody {
-	return acquirePooledBody(buf, putPooledMultipartBuffer)
-}
-
-// getJSONBuffer retrieves a bytes.Buffer from the pool for JSON encoding.
-func getJSONBuffer() *bytes.Buffer {
-	buf, ok := jsonBufferPool.Get().(*bytes.Buffer)
-	if !ok || buf == nil {
-		return bytes.NewBuffer(make([]byte, 0, 512))
-	}
-	buf.Reset()
-	return buf
-}
-
-// putJSONBuffer returns a bytes.Buffer to the JSON pool.
-// SECURITY: Resets the buffer before returning to prevent data leakage.
-// Buffers larger than maxJSONBufferSize are discarded to prevent memory bloat.
-func putJSONBuffer(buf *bytes.Buffer) {
-	if buf == nil || buf.Cap() > maxJSONBufferSize {
-		return
-	}
-	buf.Reset()
-	jsonBufferPool.Put(buf)
-}
-
-// putPooledJSONBuffer returns a JSON bytes.Buffer to its pool via
-// putJSONBuffer (which resets it and enforces the size cap).
-func putPooledJSONBuffer(r io.Reader) {
-	putJSONBuffer(r.(*bytes.Buffer))
-}
-
-// getPooledJSONBufferWrapper wraps a JSON bytes.Buffer in a pooled pooledBody;
-// see pooledBody for the release discipline.
-func getPooledJSONBufferWrapper(buf *bytes.Buffer) *pooledBody {
-	return acquirePooledBody(buf, putPooledJSONBuffer)
-}
-
-// bodyLimitReader enforces Security.MaxRequestBodySize on body types whose
-// size cannot be known before sending (raw io.Reader — see the io.Reader case
-// in requestProcessor.Build). The pre-send validator only sizes known types,
-// so without this wrapper a configured limit silently failed open for
-// streaming bodies.
-type bodyLimitReader struct {
-	r         io.Reader
-	remaining int64
-	limit     int64
-}
-
-// newBodyLimitReader wraps r so that reading more than limit bytes in total
-// fails the transfer. Reading exactly limit bytes succeeds.
-func newBodyLimitReader(r io.Reader, limit int64) *bodyLimitReader {
-	return &bodyLimitReader{r: r, remaining: limit, limit: limit}
-}
-
-func (l *bodyLimitReader) Read(p []byte) (int, error) {
-	n, err := l.r.Read(p)
-	l.remaining -= int64(n)
-	if l.remaining < 0 {
-		// Wording matches validateRequestBodySize so the failure reads the
-		// same regardless of which layer caught it.
-		return n, fmt.Errorf("request body exceeds limit of %d bytes", l.limit)
-	}
-	return n, err
-}
-
-// Close delegates to the underlying reader when it is an io.Closer. Without
-// this method Build would wrap the limiter in io.NopCloser, and net/http —
-// which owns and closes request bodies on the no-retry path — would never
-// close a caller-supplied *os.File body: a handle leak the UNWRAPPED reader
-// path did not have. (Review fix for the M8 wrapper.)
-func (l *bodyLimitReader) Close() error {
-	if rc, ok := l.r.(io.Closer); ok {
-		return rc.Close()
-	}
-	return nil
-}
-
-// effectiveFollowRedirects resolves the redirect policy: the per-request
-// override (WithFollowRedirects) wins over the client-level config. Single
 // definition for the requestProcessor.Build and Client.executeRequest call
 // sites, which previously mirrored each other's inline resolution by hand —
 // drift there would desync the replay-body decision (Build) from the actual
@@ -1051,6 +595,15 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 	// (not replayable — a consumed stream cannot be rewound), and the retry
 	// path has already buffered those to []byte.
 	var replaySrc any
+	// rebuildBody lazily derives a fresh reader for a 307/308 replay hop from
+	// stable inputs: the streamed-multipart preamble plus re-opened file
+	// handles, a re-serialized buffered multipart form, or a re-encoded JSON
+	// body — always with the SAME boundary/length the Content-Type and
+	// Content-Length headers already carry (redirects preserve both). Deferring
+	// the derivation replaces the eager full-body bytes.Clone the snapshot
+	// approach required: the overwhelming majority of requests never see a
+	// 307/308, so the clone was pure waste on them.
+	var rebuildBody func() (io.ReadCloser, error)
 
 	if req.Body() != nil {
 		switch v := req.Body().(type) {
@@ -1121,92 +674,70 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 					// the field accesses below would panic on it.
 					return nil, fmt.Errorf("multipart body is a nil *FormData")
 				}
-				// Use pooled buffer for multipart form data
-				buf := getMultipartBuffer()
 				boundary, err := newMultipartBoundary()
 				if err != nil {
-					putMultipartBuffer(buf)
 					return nil, err
 				}
-
-				// SECURITY (sink validation): *FormData is a public struct that
-				// callers can construct directly (types.go example) or via
-				// WithFormData/WithBody(BodyMultipart), bypassing the stricter
-				// option-layer checks in WithFile. Field names, filenames, and
-				// per-file Content-Types land verbatim in Content-Disposition /
-				// Content-Type header values, and hand-rolled MIME serialization
-				// does not reject CR/LF — so control characters here would inject
-				// arbitrary MIME headers/parts into the body. Validate every
-				// token at this, the single encoding sink, so no entry path can
-				// bypass it.
-				//
-				// Parts are written directly into the pooled buffer (see
-				// writeMultipartPartHeader) instead of through
-				// mime/multipart.Writer, whose CreatePart allocates per part.
-				// Fields always precede files; within each group the map
-				// iteration order applies (part order in multipart bodies is
-				// not significant).
-				first := true
-				for key, value := range fd.Fields {
-					if err := validation.ValidateMultipartToken(key, "multipart field name"); err != nil {
-						putMultipartBuffer(buf)
-						return nil, err
-					}
-					// Byte-identical to multipart.Writer.WriteField
-					// (`form-data; name="%s"` with escapeQuotes).
-					disposition := `form-data; name="` + escapeQuotes(key) + `"`
-					writeMultipartPartHeader(buf, &first, boundary, disposition, "")
-					buf.WriteString(value)
-				}
-
-				for key, fileData := range fd.Files {
-					if fileData == nil {
-						// A nil *FileData means the caller's map holds a nil
-						// entry where a file was expected. Silently dropping it
-						// would lose data without notice — fail the request
-						// instead so the bug surfaces.
-						putMultipartBuffer(buf)
-						return nil, fmt.Errorf("multipart file %q has nil FileData", key)
-					}
-					if err := validation.ValidateMultipartToken(key, "multipart file field name"); err != nil {
-						putMultipartBuffer(buf)
-						return nil, err
-					}
-					if err := validation.ValidateMultipartToken(fileData.Filename, "multipart filename"); err != nil {
-						putMultipartBuffer(buf)
-						return nil, err
-					}
-
-					// Byte-identical to multipart.Writer.CreateFormFile for the
-					// no-ContentType case (which implies application/octet-stream).
-					fileContentType := fileData.ContentType
-					if fileContentType == "" {
-						fileContentType = "application/octet-stream"
-					}
-					if !validation.IsValidHeaderString(fileContentType) {
-						putMultipartBuffer(buf)
-						return nil, fmt.Errorf("multipart file %q: invalid Content-Type", key)
-					}
-					disposition := `form-data; name="` + escapeQuotes(key) +
-						`"; filename="` + escapeQuotes(fileData.Filename) + `"`
-
-					writeMultipartPartHeader(buf, &first, boundary, disposition, fileContentType)
-					buf.Write(fileData.Content)
-				}
-
-				// Closing delimiter — byte-identical to multipart.Writer.Close,
-				// including the leading CRLF it emits even for an empty form.
-				buf.WriteString("\r\n--")
-				buf.WriteString(boundary)
-				buf.WriteString("--\r\n")
-
-				body = getPooledMultipartBufferWrapper(buf)
-				// The boundary is hex (no RFC 2045 tspecials), so it never needs
-				// the quoting multipart.Writer.FormDataContentType applies —
-				// this plain concatenation matches its output byte for byte.
 				contentType = "multipart/form-data; boundary=" + boundary
-				if followRedirects {
-					replaySrc = bytes.Clone(buf.Bytes())
+
+				if len(fd.Streams) == 0 {
+					// Fully-buffered path (see SECURITY note below — the sink
+					// validation lives in writeBufferedMultipartParts).
+					buf := getMultipartBuffer()
+					first := true
+					if err := writeBufferedMultipartParts(buf, fd, boundary, &first); err != nil {
+						putMultipartBuffer(buf)
+						return nil, err
+					}
+					// Closing delimiter — byte-identical to multipart.Writer.Close,
+					// including the leading CRLF it emits even for an empty form.
+					buf.WriteString("\r\n--")
+					buf.WriteString(boundary)
+					buf.WriteString("--\r\n")
+
+					body = getPooledMultipartBufferWrapper(buf)
+					if followRedirects {
+						// Lazy 307/308 replay: re-serialize fd with the SAME
+						// boundary only when a redirect actually occurs, instead
+						// of cloning the whole body up front (see
+						// rebuildBufferedMultipart for the length guard).
+						wantLen := buf.Len()
+						rebuildBody = func() (io.ReadCloser, error) {
+							return rebuildBufferedMultipart(fd, boundary, wantLen)
+						}
+					}
+				} else {
+					// Streamed path: fields and buffered Files go into the
+					// immutable preamble; each Stream source is opened lazily
+					// at send time and never buffered. Token validation and
+					// Path stat'ing happen in newMultipartStreamBody (the same
+					// sink rules as the buffered path).
+					sb, err := newMultipartStreamBody(fd, boundary)
+					if err != nil {
+						return nil, err
+					}
+					if sb.allSized() {
+						body = sb
+						if followRedirects {
+							// 307/308 replay re-opens the Path sources and
+							// MUST serialize with this same boundary: the
+							// redirect preserves the Content-Type header
+							// verbatim, so a regenerated boundary would no
+							// longer match the body.
+							rebuildBody = func() (io.ReadCloser, error) { return sb.cloneFresh(), nil }
+						}
+					} else {
+						// Generic-reader sources: no exact Content-Length
+						// (chunked), no 307/308 replay (unfollowed, matching
+						// the raw io.Reader contract). MaxRequestBodySize
+						// enforces via the counting reader — the wrap hides
+						// the length, which is unknown here anyway.
+						if limit := p.config.MaxRequestBodySize; limit > 0 {
+							body = newBodyLimitReader(sb, limit)
+						} else {
+							body = sb
+						}
+					}
 				}
 			} else {
 				// Use pooled buffer for JSON encoding to reduce allocations
@@ -1224,7 +755,14 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 				body = getPooledJSONBufferWrapper(buf)
 				contentType = "application/json"
 				if followRedirects {
-					replaySrc = bytes.Clone(buf.Bytes())
+					// Lazy 307/308 replay: re-encode v only when a redirect
+					// actually occurs, instead of cloning the pooled buffer up
+					// front (see rebuildJSONBody for the determinism and
+					// length guards).
+					wantLen := buf.Len()
+					rebuildBody = func() (io.ReadCloser, error) {
+						return rebuildJSONBody(v, wantLen)
+					}
 				}
 			}
 		}
@@ -1270,6 +808,13 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 		Host:       parsedURL.Host,
 	}
 	httpReq := tmpl.WithContext(ctx)
+	// SECURITY: WithContext is a shallow copy — tmpl.Header and the in-flight
+	// httpReq.Header are the same (pooled) map. Reset the whole template
+	// before the Put so no request-scoped state (sensitive header values,
+	// the URL's query string, Host) is retained via the global pool — the
+	// same release-clears-references discipline every other pool here
+	// follows. Build re-populates every field on take.
+	*tmpl = http.Request{}
 	httpRequestPool.Put(tmpl)
 
 	// Set Content-Length from known body types
@@ -1311,6 +856,14 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 				return io.NopCloser(bytes.NewReader(buf)), nil
 			}
 		}
+	}
+
+	// Lazy replay (streamed multipart with all-Path sources, buffered
+	// multipart, JSON): each call re-derives a fresh reader from stable
+	// inputs. ContentLength stays exact because the streamed open-time stat
+	// check rejects file drift and the buffered/JSON guards reject size drift.
+	if rebuildBody != nil {
+		httpReq.GetBody = rebuildBody
 	}
 
 	// Header values are stored in http.Header as []string. http.Header.Set
@@ -1415,111 +968,21 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 		}
 	}
 	if len(cookies) > 0 {
-		setHeader(hdrCookie, buildCookieHeader(cookies))
+		built := buildCookieHeader(cookies)
+		// Merge with an explicit Cookie header (WithHeader/WithHeaderMap)
+		// instead of overwriting it: the user header stays first, so a
+		// same-name entry resolves to it (servers read the first match, like
+		// net/http's r.Cookie) — the previous unconditional overwrite
+		// silently dropped it. net/http's send() still appends jar cookies
+		// after this when EnableCookies is set; a user header sharing a name
+		// with the jar therefore remains duplicated (unchanged pre-merge).
+		if existing := httpReq.Header[hdrCookie]; len(existing) > 0 && existing[0] != "" {
+			built = existing[0] + "; " + built
+		}
+		setHeader(hdrCookie, built)
 	}
 
 	return httpReq, nil
-}
-
-// buildCookieHeader constructs a "name=value; name2=value2" string from cookies,
-// applying the same sanitization rules as net/http.AddCookie. It uses a pooled
-// strings.Builder and a fast-path scan so that already-valid values (the common
-// case after ValidateCookie) incur zero intermediate allocations.
-func buildCookieHeader(cookies []http.Cookie) string {
-	sb := getQueryBuilder()
-	// Pre-grow to the estimated size so the buffer's backing array is
-	// allocated (or reused from the pool) once instead of growing
-	// incrementally.
-	sb.Grow(len(cookies) * 32)
-	for i := range cookies {
-		if sb.Len() > 0 {
-			sb.WriteString("; ")
-		}
-		sb.WriteString(sanitizeCookieName(cookies[i].Name))
-		sb.WriteByte('=')
-		sb.WriteString(sanitizeCookieValue(cookies[i].Value))
-	}
-	result := strings.Clone(sb.String()) // copy: the buffer is pooled and reused
-	putQueryBuilder(sb)
-	return result
-}
-
-// sanitizeCookieName sanitizes a cookie name for the Cookie request header,
-// matching net/http.sanitizeCookieName: \n and \r are REPLACED with "-"
-// (net/http replaces, it does not delete) so the header stays one line.
-// Fast path: returns the original string when the name is clean.
-func sanitizeCookieName(name string) string {
-	for i := 0; i < len(name); i++ {
-		if name[i] == '\n' || name[i] == '\r' {
-			return strings.NewReplacer("\n", "-", "\r", "-").Replace(name)
-		}
-	}
-	return name
-}
-
-// sanitizeCookieValue sanitizes a cookie value for the Cookie request header,
-// matching net/http.sanitizeCookieValue: bytes invalid in a cookie value are
-// DROPPED (net/http drops them with a warning; the former octal \ooo escaping
-// here was pre-RFC-6265 stdlib behavior and produced values strict servers
-// mis-parse), and a value containing a space or comma is wrapped in double
-// quotes — RFC 6265's quoted-string form, which an unquoted space violates.
-// Fast path: returns the original string when the value is clean and needs
-// no quoting.
-func sanitizeCookieValue(v string) string {
-	for i := 0; i < len(v); i++ {
-		if !validCookieValueByte(v[i]) {
-			return sanitizeCookieValueSlow(v, i)
-		}
-	}
-	if strings.ContainsAny(v, " ,") {
-		return `"` + v + `"`
-	}
-	return v
-}
-
-func sanitizeCookieValueSlow(v string, start int) string {
-	b := make([]byte, 0, len(v))
-	b = append(b, v[:start]...)
-	for i := start; i < len(v); i++ {
-		if c := v[i]; validCookieValueByte(c) {
-			b = append(b, c)
-		}
-		// Invalid bytes are dropped, matching net/http's sanitizeOrWarn.
-	}
-	s := string(b)
-	if strings.ContainsAny(s, " ,") {
-		return `"` + s + `"`
-	}
-	return s
-}
-
-// isNilReader reports whether r is a typed-nil io.Reader — a nil concrete
-// pointer stored in the interface, e.g. (*bytes.Reader)(nil). Reading from
-// such a value panics, and on the fast path the first dereference happens
-// inside net/http's writeLoop goroutine, where the panic kills the process;
-// the retry path panics in io.ReadAll on the caller's stack. Rejecting at
-// Build/buffer time surfaces a normal request error instead, mirroring the
-// typed-nil *FormData guard in WithBody's BodyMultipart branch.
-func isNilReader(r io.Reader) bool {
-	if r == nil {
-		return true
-	}
-	switch v := r.(type) {
-	case *strings.Reader:
-		return v == nil
-	case *bytes.Reader:
-		return v == nil
-	case *bytes.Buffer:
-		return v == nil
-	}
-	rv := reflect.ValueOf(r)
-	return (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Func) && rv.IsNil()
-}
-
-// validCookieValueByte reports whether b is a valid byte in a Cookie
-// request-header value, matching net/http.validCookieValueByte.
-func validCookieValueByte(b byte) bool {
-	return 0x20 <= b && b < 0x7f && b != '"' && b != ';' && b != '\\'
 }
 
 // setContentLength sets Content-Length on the http.Request for known body types.
@@ -1527,6 +990,12 @@ func validCookieValueByte(b byte) bool {
 func (p *requestProcessor) setContentLength(req *http.Request, body io.Reader) {
 	if v, ok := body.(*pooledBody); ok {
 		req.ContentLength = int64(v.Len())
+		return
+	}
+	// Streamed multipart bodies carry an exact stat-derived size as int64
+	// (avoiding 32-bit int overflow for large multi-file uploads).
+	if v, ok := body.(interface{ Len() int64 }); ok {
+		req.ContentLength = v.Len()
 		return
 	}
 	// net/http parity (http.NewRequest): the three concrete reader types
@@ -1544,51 +1013,6 @@ func (p *requestProcessor) setContentLength(req *http.Request, body io.Reader) {
 	case *bytes.Buffer:
 		req.ContentLength = int64(v.Len())
 	}
-}
-
-// escapeQuotes escapes backslashes and double quotes in filenames per RFC 7578.
-// Optimized to use a pooled buffer (see stringBuilderPool).
-func escapeQuotes(s string) string {
-	// Fast path: no escapes needed - use direct byte scanning
-	var hasEscape bool
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' || s[i] == '"' {
-			hasEscape = true
-			break
-		}
-	}
-	if !hasEscape {
-		return s
-	}
-
-	// Slow path: build escaped string using the pooled buffer
-	sb, ok := stringBuilderPool.Get().(*bytes.Buffer)
-	if !ok || sb == nil {
-		sb = &bytes.Buffer{}
-	}
-	sb.Reset()
-	sb.Grow(len(s) + len(s)/10) // Pre-allocate ~10% extra for escapes
-
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\\':
-			sb.WriteString("\\\\")
-		case '"':
-			sb.WriteString("\\\"")
-		default:
-			sb.WriteByte(s[i])
-		}
-	}
-
-	// Copy before pooling: bytes.Buffer's String aliases the live buffer.
-	result := strings.Clone(sb.String())
-	// Discard oversized buffers so a malicious multipart filename (user-controlled,
-	// full of escape chars) can't grow the pooled backing array and bloat memory.
-	// Mirrors putQueryBuilder's cap guard.
-	if sb.Cap() <= 4096 {
-		stringBuilderPool.Put(sb)
-	}
-	return result
 }
 
 // FormatQueryParam converts a value to string for query parameters.

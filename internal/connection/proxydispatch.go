@@ -2,9 +2,11 @@ package connection
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 )
 
 // perProxyRoundTripper routes every request through a dedicated *http.Transport
@@ -28,8 +30,8 @@ type perProxyRoundTripper struct {
 	pm   *PoolManager
 	base *http.Transport // fallback when no proxy is selected
 
-	mu    sync.Mutex
-	byKey map[string]*http.Transport // proxy URL string → transport
+	mu    sync.Mutex                                 // serializes inserts and close
+	byKey atomic.Pointer[map[string]*http.Transport] // proxy URL string → transport; COW snapshot, readers lock-free
 }
 
 // newPerProxyRoundTripper builds a dispatcher over pm. base is the shared
@@ -37,9 +39,8 @@ type perProxyRoundTripper struct {
 // fallbacks and CloseIdleConnections compatibility.
 func newPerProxyRoundTripper(pm *PoolManager, base *http.Transport) *perProxyRoundTripper {
 	return &perProxyRoundTripper{
-		pm:    pm,
-		base:  base,
-		byKey: make(map[string]*http.Transport),
+		pm:   pm,
+		base: base,
 	}
 }
 
@@ -63,7 +64,7 @@ func (d *perProxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		// nil request, above); delegate rather than duplicate the message.
 		return d.base.RoundTrip(req)
 	}
-	proxyURL, err := d.pm.SelectProxy(req.Context(), req.URL)
+	proxyURL, err := d.pm.SelectProxy(req)
 	if err != nil {
 		return nil, err
 	}
@@ -75,14 +76,25 @@ func (d *perProxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 
 // transportFor returns the transport pinned to proxyURL, creating it lazily on
 // first use. Transports are never removed while the manager is open — the pool
-// is bounded by its configured size.
+// is bounded by its configured size. The map is read-mostly: hits take no
+// lock (atomic COW snapshot); inserts serialize on mu and replace the map.
 func (d *perProxyRoundTripper) transportFor(proxyURL *url.URL) *http.Transport {
 	key := proxyURL.String()
 
+	if m := d.byKey.Load(); m != nil {
+		if t, ok := (*m)[key]; ok {
+			return t
+		}
+	}
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if t, ok := d.byKey[key]; ok {
-		return t
+	// Re-check under the insert lock: a concurrent miss for the same proxy
+	// may have finished the build between the unlocked check and here.
+	if m := d.byKey.Load(); m != nil {
+		if t, ok := (*m)[key]; ok {
+			return t
+		}
 	}
 
 	// HTTP/2 is the point of the dispatcher (it is only activated when
@@ -97,7 +109,15 @@ func (d *perProxyRoundTripper) transportFor(proxyURL *url.URL) *http.Transport {
 	u := proxyURL
 	t.Proxy = d.pm.ssrfGuardProxyFunc(func(*http.Request) (*url.URL, error) { return u, nil })
 
-	d.byKey[key] = t
+	var m map[string]*http.Transport
+	if cur := d.byKey.Load(); cur != nil {
+		m = make(map[string]*http.Transport, len(*cur)+1)
+		maps.Copy(m, *cur)
+	} else {
+		m = make(map[string]*http.Transport, 1)
+	}
+	m[key] = t
+	d.byKey.Store(&m)
 	return t
 }
 
@@ -107,7 +127,9 @@ func (d *perProxyRoundTripper) transportFor(proxyURL *url.URL) *http.Transport {
 func (d *perProxyRoundTripper) closeIdleConnections() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for _, t := range d.byKey {
-		t.CloseIdleConnections()
+	if m := d.byKey.Load(); m != nil {
+		for _, t := range *m {
+			t.CloseIdleConnections()
+		}
 	}
 }

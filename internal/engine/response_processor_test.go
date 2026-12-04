@@ -405,6 +405,37 @@ func TestResponseProcessor_HeadContentLengthOverLimit(t *testing.T) {
 	ReleaseResponse(resp)
 }
 
+// TestResponseProcessor_HeadHugeDeclaredLength pins the HEAD branch of the
+// direct-read ceiling: a HEAD response may declare a Content-Length far beyond
+// any body it will deliver, so the pre-sized fast read must not allocate the
+// declared size for it — past maxBufferSize the request takes the buffered
+// slow path, whose read of the empty body returns (0, EOF) and yields an
+// empty result.
+func TestResponseProcessor_HeadHugeDeclaredLength(t *testing.T) {
+	config := &Config{
+		Timeout:             30 * time.Second,
+		MaxResponseBodySize: 1024,
+	}
+	processor := newResponseProcessor(config)
+
+	httpResponse := &http.Response{
+		StatusCode:    200,
+		Header:        http.Header{},
+		Body:          io.NopCloser(strings.NewReader("")), // no body follows
+		ContentLength: 50 << 30,                            // 50GB declared, no body to read
+		Request:       &http.Request{Method: "HEAD"},
+	}
+
+	resp, err := processor.Process(httpResponse)
+	if err != nil {
+		t.Fatalf("HEAD with huge declared Content-Length must not be rejected: %v", err)
+	}
+	if len(resp.RawBody()) != 0 {
+		t.Errorf("HEAD body = %d bytes, want 0", len(resp.RawBody()))
+	}
+	ReleaseResponse(resp)
+}
+
 // TestResponseProcessor_CompressedUsesDecompressedCap pins Plan A semantics:
 // a compressed response is judged by MaxDecompressedBodySize even when the
 // inflated size exceeds MaxResponseBodySize — the identity cap introduced by

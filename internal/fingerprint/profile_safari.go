@@ -49,16 +49,9 @@ func safariBaseHeaders(p *browserProfile, os osKey) []headerField {
 }
 
 // safariInsertGet adds the navigation (GET) header values (Safari 26
-// captures: the plain Accept list, priority u=0, i).
-var safariInsertGet = []headerField{
-	{Name: "Accept", Value: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
-	{Name: "Priority", Value: "u=0, i"},
-	{Name: "Sec-Fetch-Dest", Value: "document"},
-	{Name: "Sec-Fetch-Mode", Value: "navigate"},
-	{Name: "Sec-Fetch-Site", Value: "none"},
-	{Name: "Sec-Fetch-User", Value: "?1"},
-	{Name: "Upgrade-Insecure-Requests", Value: "1"},
-}
+// captures: the plain Accept list); the shared navigation rows come from
+// navigationInsertGet.
+var safariInsertGet = navigationInsertGet("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
 // safariInsertPost adds the fetch/XHR (POST) header values (Safari 26
 // captures send priority u=3, i on both fetch and XHR requests).

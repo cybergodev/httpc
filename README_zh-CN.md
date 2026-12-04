@@ -8,7 +8,7 @@
 [![Dependencies](https://img.shields.io/badge/deps-minimal-brightgreen.svg)](go.mod)
 [![Thread Safe](https://img.shields.io/badge/thread%20safe-%E2%9C%93-brightgreen.svg)](docs/09_concurrency-safety.md)
 
-一个快速、安全的 Go HTTP 客户端库，具备合理的默认配置、精简的依赖集和内置弹性机制。
+一个安全的 Go HTTP 客户端库，具备合理的默认配置、精简的依赖集和内置弹性机制。
 
 **[English Documentation](README.md)** | **[www.cybergo.dev/httpc](https://www.cybergo.dev/httpc)**
 
@@ -44,11 +44,10 @@
 | 特性 | 描述 |
 |------|------|
 | **默认安全** | TLS 1.2+、SSRF 防护、CRLF 注入防护、路径遍历阻断 |
-| **高性能** | 连接池、HTTP/2、goroutine 安全、`sync.Pool` 优化 |
-| **内置弹性** | 智能重试，支持指数退避和抖动 —— 非幂等请求（POST/PATCH）默认仅执行一次 |
-| **自动解压缩** | 透明的 gzip/deflate 处理，带 Zip 炸弹防护 |
-| **开发者友好** | 简洁的 API、直观的选项模式、完善的文档 |
-| **依赖** | 7 个直接模块 —— 标准路径用 `golang.org/x/net` + `golang.org/x/sys`；brotli / compress / uTLS / tls-client / fhttp 仅供 `Security.TLSFingerprint` 使用 |
+| **性能** | 连接池、HTTP/2、goroutine 安全、`sync.Pool` 复用 |
+| **内置弹性** | 重试机制，支持指数退避和抖动 —— 非幂等请求（POST/PATCH）默认仅执行一次 |
+| **自动解压缩** | 透明的 gzip/deflate/brotli/zstd 处理，带 Zip 炸弹防护 |
+| **依赖** | 7 个直接模块 —— 标准路径用 `golang.org/x/net` + `golang.org/x/sys` + brotli / compress（响应解压）；uTLS / tls-client / fhttp 仅供 `Security.TLSFingerprint` 使用 |
 | **Cookie 管理** | 完整的 Cookie Jar 支持，带安全验证 |
 | **文件操作** | 安全的文件下载，支持进度跟踪和断点续传 |
 | **流式传输** | `io.Reader` 请求体、零拷贝 `io.Pipe` 上传、磁盘流式下载 |
@@ -58,7 +57,7 @@
 ## 安装
 
 ```bash
-go get -u github.com/cybergodev/httpc
+go get github.com/cybergodev/httpc
 ```
 
 ```go
@@ -95,7 +94,7 @@ result, err := client.Get("https://api.example.com/users",
 )
 ```
 
-完整可运行程序：[examples/01_basic_usage.go](examples/01_basic_usage.go) ·
+完整可运行程序：[examples/01_basic_usage/main.go](examples/01_basic_usage/main.go) ·
 [docs/01_getting-started.md](docs/01_getting-started.md)。
 
 ---
@@ -127,6 +126,8 @@ result, _ := httpc.Options(url)
 result, _ := httpc.Request(ctx, "PROPFIND", url)
 ```
 
+> 以下片段为简洁起见省略错误处理 —— 完整模式见[快速开始](#快速开始)。
+
 ---
 
 ## 请求选项
@@ -137,12 +138,12 @@ result, _ := httpc.Request(ctx, "PROPFIND", url)
 | 类别 | 选项 |
 |------|------|
 | **请求头** | `WithHeader(key, value)`, `WithHeaderMap(map)`, `WithUserAgent(ua)` |
-| **认证** | `WithBearerToken(token)`, `WithBasicAuth(user, pass)` |
+| **认证** | `WithBearerToken(token)`, `WithBasicAuth(user, pass)`, `WithAuthFunc(func(ctx, req))`（逐次尝试的动态认证），无状态 Digest 辅助（`ParseWWWAuthenticate`、`BuildDigestAuthorization`、`NewDigestCNonce`） |
 | **查询参数** | `WithQuery(key, value)`, `WithQueryMap(map)` |
-| **请求体** | `WithJSON(data)`, `WithXML(data)`, `WithForm(map)`, `WithFormData(*FormData)`, `WithFile(field, filename, content)`, `WithBody(data, ...BodyKind)`, `WithBinary([]byte, ...contentType)`, `WithStreamBody(bool)` |
+| **请求体** | `WithJSON(data)`, `WithXML(data)`, `WithForm(map)`, `WithFormData(*FormData)`, `WithFile(field, filename, content)`, `WithFileFromPath(field, path)` / `WithFileStream(field, filename, reader)`（常量内存流式上传）, `WithBody(data, ...BodyKind)`, `WithBinary([]byte, ...contentType)`, `WithStreamBody(bool)` |
 | **Cookie** | `WithCookies([]http.Cookie)`, `WithCookieMap(map)`, `WithCookieString("a=1; b=2")`, `WithSecureCookie(config)` |
 | **控制** | `WithTimeout(dur)`, `WithNoTimeout()`, `WithMaxRetries(n)`, `WithRetryNonIdempotent(bool)`, `WithContext(ctx)`, `WithAllowPrivateIPs(bool)` |
-| **重定向** | `WithFollowRedirects(bool)`, `WithMaxRedirects(n)` |
+| **重定向** | `WithFollowRedirects(bool)`, `WithMaxRedirects(n)` —— `n` = 0 对该请求禁用重定向跟随 |
 | **路由** | `WithProxy(url)`, `WithSystemProxy()`, `WithTLSFingerprint(preset)` — 仅包级函数 |
 | **回调** | `WithOnRequest(fn)`, `WithOnResponse(fn)` |
 
@@ -180,10 +181,12 @@ fmt.Println(result.String())      // 可安全打日志 —— 敏感请求头�
 
 ### 自动解压缩
 
-`gzip` / `deflate` 响应会被透明解压（解压缩炸弹防护将解压后大小限制在
-`Security.MaxDecompressedBodySize`，默认 100 MB）。其他任何
-`Content-Encoding`（如 `br`、`zstd` 或 `gzip, br` 列表）都会直接返回错误，
-而不是把原始压缩字节当正文返回 —— 通常仅在手动设置 `Accept-Encoding` 时发生。
+`gzip` / `deflate` / `br`（brotli）/ `zstd` 响应会被透明解压（解压缩炸弹防护
+将解压后大小限制在 `Security.MaxDecompressedBodySize`，默认 100 MB）。请求
+默认声明 `Accept-Encoding: gzip, deflate`；如需接收 brotli/zstd，请显式声明
+（如 `WithHeader("Accept-Encoding", "gzip, deflate, br, zstd")`），响应会自动
+解码。其他任何 `Content-Encoding`（如 `gzip, br` 列表）都会直接返回错误，
+而不是把原始压缩字节当正文返回。
 
 完整检查 API（Cookie、`SaveToFile`、重定向链、请求元数据）：
 [docs/08_request-inspection.md](docs/08_request-inspection.md)。
@@ -222,6 +225,8 @@ result, err := httpc.Download(ctx, "https://example.com/large.zip", opts)
 `Download` 直接接收 `context.Context`，也接受请求选项：
 `httpc.Download(ctx, url, opts, httpc.WithBearerToken(...))`。配置与结果字段：
 [docs/07_file-download.md](docs/07_file-download.md)。
+校验和支持 SHA-256（默认）、SHA-1、SHA-512 与 MD5
+（`DownloadConfig.ChecksumAlgorithm`，用于仅提供旧式校验清单的源）。
 
 ---
 
@@ -383,6 +388,9 @@ result, err := httpc.Get("http://localhost:8080/health",
 经代理时，httpc 会在请求进入代理前本地解析并校验目标主机名。两个注意点：
 **本地 DNS 失败即拒绝**（本进程无法解析的主机名会被拒绝，即使代理能解析 ——
 请用 `SSRFExemptCIDRs` 豁免）；**无 DNS 重绑定保证**（代理会做自己的第二次解析）。
+高并发的客户端如果反复命中少数主机名，可以用少量信任窗口换取逐请求 DNS
+成本：`Security.SSRFResolveCacheEnabled = true` 会为校验层缓存"解析并过滤"
+的判定结果（默认 60s TTL、1024 条）；拨号层解析始终保持新鲜，DNS 错误永不缓存。
 
 ### 证书固定
 
@@ -457,7 +465,8 @@ if err != nil {
 `ClientError` 携带 `Type` / `Message` / `Cause`（用 `%w` 解包）/ `URL` /
 `Method` / `Attempts` / `StatusCode`。常见类型：`ErrorTypeNetwork`、
 `ErrorTypeTimeout`、`ErrorTypeTLS`、`ErrorTypeDNS`、`ErrorTypeHTTP`；重试耗尽时
-保留最后一次错误的类型 —— 请用 `Attempts` / `IsRetryable()` 判断。供
+返回 `ErrorTypeRetryExhausted`，其 `Cause` 保留最后一次的具体错误
+（`errors.Is`/`errors.As` 仍可到达）—— 请用 `Attempts` / `IsRetryable()` 判断。供
 `errors.Is` 使用的哨兵包括 `ErrClientClosed`、`ErrFileExists`、
 `ErrStreamBodyRequiresDownload`（请用 `Download`）、`ErrProxyConnectionFailed`
 及配置校验的 `ErrInvalid*` 系列。完整参考：
@@ -538,34 +547,31 @@ func (m *MockClient) Get(url string, options ...httpc.RequestOption) (*httpc.Res
 | [浏览器传输指纹](docs/10_tls-fingerprinting.md) | 浏览器传输指纹详解 |
 | [中间件](docs/11_middleware.md) | 内置与自定义中间件 |
 | [代理](docs/12_proxy.md) | 代理池、轮换、熔断 |
+| [迁移指南](docs/13_migrations.md) | 跨版本升级与破坏性变更 |
 | [安全](SECURITY.md) | 安全特性和最佳实践 |
 
 ### 示例代码
 
-24 个可运行示例，按从基础到高级排序。每个都是带 `//go:build examples` 标签的
-独立 `package main`（不进入常规构建），需逐个运行：
+25 个可运行示例，按从基础到高级排序，每个示例独立一个目录。目录内是带
+`//go:build examples` 标签的独立 `package main`（不进入常规构建），需逐个运行：
 
 ```bash
-go run -tags examples examples/01_basic_usage.go
+go run -tags examples ./examples/01_basic_usage
 ```
 
 | 类别 | 示例 |
 |------|------|
-| **基础** | [01_basic_usage](examples/01_basic_usage.go), [02_http_methods](examples/02_http_methods.go), [03_response_handling](examples/03_response_handling.go), [04_compression](examples/04_compression.go) |
-| **核心功能** | [05_request_options](examples/05_request_options.go), [06_error_handling](examples/06_error_handling.go), [07_timeout_retry](examples/07_timeout_retry.go), [08_client_configuration](examples/08_client_configuration.go), [09_redirects](examples/09_redirects.go), [10_cookies_advanced](examples/10_cookies_advanced.go) |
-| **有状态客户端** | [11_session](examples/11_session.go), [12_domain_client](examples/12_domain_client.go), [13_proxy_configuration](examples/13_proxy_configuration.go), [14_doh](examples/14_doh.go) |
-| **高级** | [15_middleware](examples/15_middleware.go), [16_concurrent_requests](examples/16_concurrent_requests.go), [17_file_operations](examples/17_file_operations.go), [18_rest_api_client](examples/18_rest_api_client.go), [19_advanced_patterns](examples/19_advanced_patterns.go) |
-| **安全** | [20_certificate_pinning](examples/20_certificate_pinning.go), [21_ssrf_protection](examples/21_ssrf_protection.go) |
-| **流式传输** | [22_streaming_bodies](examples/22_streaming_bodies.go) |
-| **指纹** | [23_tls_fingerprint](examples/23_tls_fingerprint.go) |
-| **包级路由** | [24_package_routing](examples/24_package_routing.go) |
+| **基础** | [01_basic_usage](examples/01_basic_usage/main.go), [02_http_methods](examples/02_http_methods/main.go), [03_response_handling](examples/03_response_handling/main.go), [04_compression](examples/04_compression/main.go) |
+| **核心功能** | [05_request_options](examples/05_request_options/main.go), [06_error_handling](examples/06_error_handling/main.go), [07_timeout_retry](examples/07_timeout_retry/main.go), [08_client_configuration](examples/08_client_configuration/main.go), [09_redirects](examples/09_redirects/main.go), [10_cookies_advanced](examples/10_cookies_advanced/main.go), [25_digest_auth](examples/25_digest_auth/main.go) |
+| **有状态客户端** | [11_session](examples/11_session/main.go), [12_domain_client](examples/12_domain_client/main.go), [13_proxy_configuration](examples/13_proxy_configuration/main.go), [14_doh](examples/14_doh/main.go) |
+| **高级** | [15_middleware](examples/15_middleware/main.go), [16_concurrent_requests](examples/16_concurrent_requests/main.go), [17_file_operations](examples/17_file_operations/main.go), [18_rest_api_client](examples/18_rest_api_client/main.go), [19_advanced_patterns](examples/19_advanced_patterns/main.go) |
+| **安全** | [20_certificate_pinning](examples/20_certificate_pinning/main.go), [21_ssrf_protection](examples/21_ssrf_protection/main.go) |
+| **流式传输** | [22_streaming_bodies](examples/22_streaming_bodies/main.go) |
+| **指纹** | [23_tls_fingerprint](examples/23_tls_fingerprint/main.go) |
+| **包级路由** | [24_package_routing](examples/24_package_routing/main.go) |
 
 ---
 
 ## 许可证
 
 MIT License - 详见 [LICENSE](LICENSE) 文件。
-
----
-
-如果这个项目对你有帮助，请给一个 Star！

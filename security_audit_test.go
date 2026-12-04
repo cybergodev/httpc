@@ -3,6 +3,7 @@ package httpc
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -456,6 +457,58 @@ func Test_WithAllowPrivateIPs_FalseReEnablesProtection(t *testing.T) {
 	}
 }
 
+// Test_DisablePerRequestSSRFOverride_IgnoresOverride pins the config-level
+// gate: with Security.DisablePerRequestSSRFOverride set, per-request
+// WithAllowPrivateIPs overrides are ignored in BOTH directions — the
+// configured stance applies no matter what the request options say.
+func Test_DisablePerRequestSSRFOverride_IgnoresOverride(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	t.Run("locked client stays blocked despite WithAllowPrivateIPs(true)", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Security.DisablePerRequestSSRFOverride = true
+
+		client, err := New(cfg)
+		if err != nil {
+			t.Fatalf("Failed to create client: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		_, err = client.Get(server.URL, WithAllowPrivateIPs(true), WithTimeout(5*time.Second))
+		if err == nil {
+			t.Fatal("SECURITY ISSUE: override option must be ignored when DisablePerRequestSSRFOverride is set")
+		}
+		if !strings.Contains(err.Error(), "blocked") && !strings.Contains(err.Error(), "localhost") {
+			t.Errorf("Expected SSRF blocking error, got: %v", err)
+		}
+	})
+
+	t.Run("locked permissive client stays permissive despite WithAllowPrivateIPs(false)", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Security.AllowPrivateIPs = true
+		cfg.Security.DisablePerRequestSSRFOverride = true
+
+		client, err := New(cfg)
+		if err != nil {
+			t.Fatalf("Failed to create client: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		// Without the gate the false override would block this request; the
+		// gate ignores it, so the permissive client stance applies.
+		result, err := client.Get(server.URL, WithAllowPrivateIPs(false), WithTimeout(5*time.Second))
+		if err != nil {
+			t.Fatalf("Expected request to succeed on a locked permissive client, got: %v", err)
+		}
+		if result.StatusCode() != http.StatusOK {
+			t.Errorf("Expected status 200, got %d", result.StatusCode())
+		}
+	})
+}
+
 // Test_WithAllowPrivateIPs_RedirectOverride verifies the per-request override
 // also permits following a redirect to a localhost target, exercising the
 // transport's redirect-target SSRF check in addition to the dialer.
@@ -614,5 +667,49 @@ func Test_SensitiveHeaders_Validation(t *testing.T) {
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("invalid entry %q accepted", bad)
 		}
+	}
+}
+
+// ============================================================================
+// SECURITY WARNING OUTPUT — SetSecurityWarnOutput normalization
+// (from the former warnings_test.go; warnings.go feeds New()'s insecure-config
+// warnings, so the output-writer contract belongs with the security suite)
+// ============================================================================
+
+// TestSetSecurityWarnOutput_NormalizesNil pins the nil guard: storing a nil
+// writer would make the next New() panic inside fmt.Fprintf, far from the
+// misconfigured SetSecurityWarnOutput(nil) call site (and gated behind a
+// sync.Once, so the panic fires at most once per process, at a distance).
+func TestSetSecurityWarnOutput_NormalizesNil(t *testing.T) {
+	orig := getSecurityWarnOutput()
+	defer SetSecurityWarnOutput(orig)
+
+	SetSecurityWarnOutput(nil)
+	if got := getSecurityWarnOutput(); got != io.Discard {
+		t.Errorf("getSecurityWarnOutput() = %v, want io.Discard", got)
+	}
+}
+
+// Test_SSRF_BlockBenchmarkRange pins the config propagation end to end:
+// Security.BlockBenchmarkRange=true makes the URL-validation layer reject a
+// 198.18.0.0/15 target that the default policy allows — the range is real
+// internal infrastructure in enterprise networks and would otherwise bypass
+// SSRF filtering (see validation.IsBenchmarkIP).
+func Test_SSRF_BlockBenchmarkRange(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Security.BlockBenchmarkRange = true
+	cfg.Security.AllowPrivateIPs = false
+
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	_, err = client.Get("http://198.18.0.5/x", WithTimeout(5*time.Second))
+	if err == nil {
+		t.Error("SECURITY ISSUE: BlockBenchmarkRange must reject 198.18.0.0/15 targets at URL validation")
+	} else if !strings.Contains(err.Error(), "blocked") {
+		t.Errorf("Expected SSRF blocking error, got: %v", err)
 	}
 }

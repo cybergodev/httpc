@@ -41,9 +41,11 @@ type proxyRecorderKey struct{}
 
 // ProxyRecorder captures the proxy URL chosen by the transport's Proxy
 // callback for a single logical request. net/http invokes the Proxy callback
-// on every request — including redirects and idle-connection reuse — so the
-// value recorded after an attempt completes is the proxy that actually
-// carried it. A zero value is ready to use and safe for concurrent access.
+// when dialing a NEW connection (including each redirect hop that needs one);
+// a request served over an already-dialed pooled connection does not re-invoke
+// it. The value recorded after an attempt completes is therefore the proxy
+// that dialed the connection carrying it. A zero value is ready to use and
+// safe for concurrent access.
 type ProxyRecorder struct {
 	mu  sync.Mutex
 	url string

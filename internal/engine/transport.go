@@ -48,6 +48,19 @@ func (s *redirectSettings) addRedirect(url string) {
 	s.chainLen++
 }
 
+// chainView returns the stored redirect URLs as a read-only view.
+// INVARIANT: checkRedirect calls addRedirect(via[len(via)-1].URL.String())
+// before reading the view, so chainView()[i] == via[i].URL.String() for every
+// i < len(via) — the cycle check compares stored strings instead of
+// re-rendering via[i].URL.String() per hop. Callers must not mutate or retain
+// the result: the backing storage is recycled with the settings object.
+func (s *redirectSettings) chainView() []string {
+	if s.chainLen <= maxInlineRedirects {
+		return s.inlineChain[:s.chainLen]
+	}
+	return s.overflowChain[:s.chainLen]
+}
+
 // getChain returns the redirect chain as a slice.
 // Returns a freshly allocated copy to prevent mutation.
 func (s *redirectSettings) getChain() []string {
@@ -119,6 +132,7 @@ type transport struct {
 	config            *Config
 	allowPrivateIPs   bool                      // Cached for performance in redirect checks
 	exemptNets        []*net.IPNet              // SSRF exempt CIDR ranges
+	blockBenchmark    bool                      // Also block 198.18.0.0/15 (mirrors Connection config)
 	redirectWhitelist *security.DomainWhitelist // Whitelist for redirect domains
 	// sensitiveHeaders is the effective cross-origin strip set: the built-in
 	// redirectSensitiveHeaders plus Config.SensitiveHeaders (canonicalized,
@@ -150,6 +164,7 @@ func newTransport(config *Config, pool *connection.PoolManager) (*transport, err
 		config:            config,
 		allowPrivateIPs:   config.Connection.AllowPrivateIPs,
 		exemptNets:        config.Connection.ExemptNets,
+		blockBenchmark:    config.Connection.BlockBenchmarkRange,
 		redirectWhitelist: config.RedirectWhitelist,
 		sensitiveHeaders:  mergeSensitiveHeaders(config.SensitiveHeaders),
 	}
@@ -192,10 +207,12 @@ func newTransport(config *Config, pool *connection.PoolManager) (*transport, err
 			AllowPrivateIPs:       config.Connection.AllowPrivateIPs,
 			EnableHTTP2:           config.Connection.EnableHTTP2,
 			ExemptNets:            config.Connection.ExemptNets,
+			BlockBenchmarkRange:   config.Connection.BlockBenchmarkRange,
 			CertPinner:            config.CertificatePinner,
 			DisableSessionTickets: config.TLSFingerprintDisableSessionTickets,
 			Pool:                  pool,
 			DNSLookup:             pool.DoHLookup(),
+			ResolveCache:          pool.SSRFResolveCache(),
 		})
 		httpClient.Transport = t.fingerprintAdapter
 	}
@@ -286,15 +303,30 @@ func (t *transport) checkRedirect(req *http.Request, via []*http.Request) error 
 	// are excluded because the server may return different responses per visit.
 	targetURL := req.URL.String()
 	if len(via) >= 2 {
+		// priorURL(i) == via[i].URL.String(): the chain is kept in lockstep
+		// with via by addRedirect above (see chainView's invariant), so each
+		// stored URL was rendered exactly once per hop instead of re-rendered
+		// for every via entry on every hop — O(n²) URL.String() allocations
+		// across a redirect chain become O(n). A chain that is NOT in
+		// lockstep (possible only when checkRedirect is invoked directly with
+		// a hand-built via, e.g. tests) falls back to rendering on demand.
+		chain := settings.chainView()
+		inSync := len(chain) == len(via)
+		priorURL := func(i int) string {
+			if inSync {
+				return chain[i]
+			}
+			return via[i].URL.String()
+		}
 		for i := 0; i < len(via); i++ {
-			if via[i].URL.String() == targetURL {
+			if priorURL(i) == targetURL {
 				// Exclude consecutive same-URL redirects (A→A)
 				prevIdx := i - 1
-				if prevIdx >= 0 && via[prevIdx].URL.String() == targetURL {
+				if prevIdx >= 0 && priorURL(prevIdx) == targetURL {
 					continue
 				}
 				// Also exclude if the immediate predecessor (last via entry) is the target
-				if via[len(via)-1].URL.String() == targetURL {
+				if priorURL(len(via)-1) == targetURL {
 					continue
 				}
 				// SECURITY (SEC-001 M-1): the redirect target can carry
@@ -305,11 +337,17 @@ func (t *transport) checkRedirect(req *http.Request, via []*http.Request) error 
 		}
 	}
 
-	// Redirect limit. WithMaxRedirects requires 1..50 and the config default is
-	// 10. Any value <= 0 — the "not explicitly set" sentinel, or a negative
-	// value handed in by an internal caller — falls back to the default cap
-	// of 10; there is no unlimited mode.
-	if limit := settings.maxRedirects; limit > 0 {
+	// Redirect limit. The engine client normalizes an unset config-level cap
+	// to the default 10 before the per-request override, so a zero here is
+	// always an explicit per-request WithMaxRedirects(0) — disable redirect
+	// following. CheckRedirect only runs when a redirect is about to be
+	// followed, so limit 0 stops on the first hop and net/http returns the
+	// redirect response with a "stopped after 0 redirects" error, identical
+	// in shape to WithMaxRedirects(1). executeRequest's normalization also
+	// rewrites non-positive config values, so negatives cannot arrive through
+	// the client either; the fallback branch below is defensive only. There
+	// is no unlimited mode.
+	if limit := settings.maxRedirects; limit >= 0 {
 		if len(via) >= limit {
 			return fmt.Errorf("stopped after %d redirects", limit)
 		}
@@ -347,7 +385,7 @@ func (t *transport) validateRedirectTarget(targetURL *url.URL) error {
 	// createDialer → resolveAndValidateAddress) performs full SSRF validation
 	// with DNS rebinding prevention (resolves once, validates, dials IP directly).
 	// Skipping DNS here avoids a redundant resolution and a TOCTOU window.
-	return validation.ValidateSSRFHost(host, t.exemptNets)
+	return validation.ValidateSSRFHost(host, t.exemptNets, t.blockBenchmark)
 }
 
 // redirectSensitiveHeaders are the request header names stripped on a
@@ -456,10 +494,15 @@ type cookieOverlayJar struct {
 // newCookieOverlayJar builds the overlay from an already-parsed cookie list
 // (callers parse the Cookie header once and pass the result in).
 func newCookieOverlayJar(base http.CookieJar, req *http.Request, requestCookies []*http.Cookie) *cookieOverlayJar {
-	manual := make([]*http.Cookie, 0, len(requestCookies))
-	for _, c := range requestCookies {
-		cc := *c
-		manual = append(manual, &cc)
+	// Cookie values share one backing array with the pointer slice pointing
+	// into it (resultBundle pattern): N+1 allocations collapse to 2. Entries
+	// are read-only downstream (name match + pointer copy into the merged
+	// slice), so co-location cannot alias anything mutable.
+	values := make([]http.Cookie, len(requestCookies))
+	manual := make([]*http.Cookie, len(requestCookies))
+	for i, c := range requestCookies {
+		values[i] = *c
+		manual[i] = &values[i]
 	}
 	return &cookieOverlayJar{
 		base:   base,

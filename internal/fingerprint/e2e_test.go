@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cybergodev/httpc"
+	"github.com/cybergodev/httpc/internal/fingerprint"
 )
 
 // newFingerprintClient builds a public-API client with full-stack
@@ -190,6 +192,30 @@ func TestFingerprintRedirectFollowedByEngine(t *testing.T) {
 	}
 }
 
+// TestFingerprintPerRequestRedirectLimitZero pins the per-request
+// WithMaxRedirects(0) disable on the fingerprint path: the engine's
+// CheckRedirect reads the same context-carried redirect settings for the
+// standard transport and this adapter, so the explicit zero stops the chain
+// on the first hop with exactly one server hit — the parity guard that keeps
+// the engine-driven redirect split intact if the backend ever grew its own
+// following policy (the backend is built WithNotFollowRedirects today).
+func TestFingerprintPerRequestRedirectLimitZero(t *testing.T) {
+	var hops int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hops++
+		http.Redirect(w, r, "/final", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	client := newFingerprintClient(t, "chrome")
+	if _, err := client.Get(srv.URL+"/start", httpc.WithMaxRedirects(0)); err == nil || !strings.Contains(err.Error(), "stopped after 0 redirects") {
+		t.Fatalf("error = %v, want \"stopped after 0 redirects\"", err)
+	}
+	if hops != 1 {
+		t.Errorf("hops = %d, want exactly 1 (no redirect followed)", hops)
+	}
+}
+
 // TestFingerprintUserAgentRule verifies the UA coherence rule: the preset's
 // browser UA is authoritative on the fingerprint path. With the default
 // httpc UA it is dropped so the preset applies; an explicitly set UA is also
@@ -305,9 +331,14 @@ func TestFingerprintSSRFBlocked(t *testing.T) {
 		t.Fatal("loopback request must be blocked with SSRF protection on")
 	}
 	// Either layer may fire first: the engine's URL validation or the
-	// adapter's resolve-and-validate pre-flight. Both are SSRF protection.
+	// adapter's resolve-and-validate pre-flight. Both are SSRF protection,
+	// and their block messages all carry "blocked" ("localhost access
+	// blocked for security", "private/reserved IP address blocked", "legacy
+	// IP literal notation blocked for security") — loopback literals now
+	// route through the exemption-aware check, which reports the
+	// private/reserved wording.
 	msg := err.Error()
-	if !strings.Contains(msg, "SSRF") && !strings.Contains(msg, "blocked for security") {
+	if !strings.Contains(msg, "SSRF") && !strings.Contains(msg, "blocked") {
 		t.Errorf("error should come from an SSRF layer, got: %v", err)
 	}
 }
@@ -495,4 +526,128 @@ func TestFingerprintRedirectSecFetchCoherence(t *testing.T) {
 			t.Errorf("hop 2 sec-fetch-user = %q, want it dropped after the first hop", second.user)
 		}
 	})
+}
+
+// ============================================================================
+// TLS SESSION RESUMPTION (external package: exported API only)
+// (from the former session_resumption_test.go; drift_version_test.go stays a
+// separate file — it carries the fingerprint_e2e build tag for the weekly
+// canary, which a shared file cannot scope)
+// ============================================================================
+
+// TestSessionResumption pins the session-ticket behavior end to end against
+// a local TLS server, observed SERVER-side (Request.TLS.DidResume): with the
+// cache on (the default) a fresh connection to the same host resumes the
+// session with a PSK the way a real browser does; with DisableSessionTickets
+// every connection is a full handshake.
+//
+// Each request is followed by CloseIdleConnections so the next request must
+// dial fresh — an idle-connection reuse would never exercise the ticket
+// cache. The ticket arrives asynchronously in TLS 1.3 (NewSessionTicket
+// after the handshake), so the resuming case gets several attempts and must
+// observe at least one resumed connection; the disabled case must observe
+// none, ever. The client-side response TLS state is not used as the signal:
+// the transport fork does not reliably populate Response.TLS.
+func TestSessionResumption(t *testing.T) {
+	var mu sync.Mutex
+	seen := make(map[string]bool) // RemoteAddr of connections already counted
+	var connections, resumed int
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !seen[r.RemoteAddr] {
+			seen[r.RemoteAddr] = true
+			connections++
+			if r.TLS != nil && r.TLS.DidResume {
+				resumed++
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	tests := []struct {
+		name       string
+		disable    bool
+		wantResume bool
+	}{
+		{"session tickets on (default)", false, true},
+		{"session tickets disabled", true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mu.Lock()
+			seen = make(map[string]bool)
+			connections, resumed = 0, 0
+			mu.Unlock()
+
+			adapter := fingerprint.NewAdapter(fingerprint.Config{
+				PresetName:            "chrome",
+				InsecureSkipVerify:    true, // httptest self-signed cert
+				AllowPrivateIPs:       true, // 127.0.0.1
+				EnableHTTP2:           false,
+				DisableSessionTickets: tt.disable,
+			})
+			defer func() { _ = adapter.Close() }()
+
+			client := &http.Client{Transport: adapter}
+
+			for range 5 {
+				resp, err := client.Get(server.URL)
+				if err != nil {
+					t.Fatalf("request: %v", err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+
+				// Force the next request onto a fresh connection.
+				adapter.CloseIdleConnections()
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if connections < 2 {
+				t.Fatalf("connection recycling failed: %d connections for 5 forced dials", connections)
+			}
+			gotResume := resumed > 0
+			if gotResume != tt.wantResume {
+				t.Errorf("resumed connections = %d of %d, want resumed>0 = %v", resumed, connections, tt.wantResume)
+			}
+		})
+	}
+}
+
+// BenchmarkFingerprintClient_SimpleGET measures the full fingerprint path end
+// to end (engine → adapter → profile header pipeline → fingerprinted backend)
+// against a local TLS server. This is the E2E gate for the header-plan
+// precompute and the report-request shallow copy.
+func BenchmarkFingerprintClient_SimpleGET(b *testing.B) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("bench"))
+	}))
+	defer srv.Close()
+
+	cfg := httpc.DefaultConfig()
+	cfg.Security.TLSFingerprint = "chrome"
+	cfg.Security.InsecureSkipVerify = true // httptest self-signed cert
+	cfg.Security.AllowPrivateIPs = true    // loopback target
+	cfg.Timeouts.Request = 30 * time.Second
+	cfg.Retry.MaxRetries = 0
+	client, err := httpc.New(cfg)
+	if err != nil {
+		b.Fatalf("httpc.New: %v", err)
+	}
+	b.Cleanup(func() { _ = client.Close() })
+
+	b.ReportAllocs()
+	for b.Loop() {
+		res, err := client.Get(srv.URL)
+		if err != nil {
+			b.Fatalf("GET: %v", err)
+		}
+		if res.StatusCode() != http.StatusOK {
+			b.Fatalf("status = %d, want 200", res.StatusCode())
+		}
+	}
 }

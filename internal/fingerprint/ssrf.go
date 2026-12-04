@@ -29,14 +29,17 @@ func (a *Adapter) preflightSSRF(req *http.Request) error {
 		return nil
 	}
 
-	host := req.URL.Hostname()
+	// Punycode-convert like net/http at dial time (see validateProxiedTarget):
+	// resolvers reject non-ASCII labels, so a raw IDN host would fail the
+	// pre-flight for a URL the transport itself would have served.
+	host := validation.ASCIIFromIDN(req.URL.Hostname())
 	if host == "" {
 		return fmt.Errorf("fingerprint: SSRF pre-flight: empty request host")
 	}
 
 	// Literal IPs validate directly; no DNS, no window at all.
 	if ip := net.ParseIP(host); ip != nil {
-		if err := validation.ValidateIPWithExemptions(ip, a.cfg.ExemptNets); err != nil {
+		if err := validation.ValidateIPWithExemptions(ip, a.cfg.ExemptNets, a.cfg.BlockBenchmarkRange); err != nil {
 			return fmt.Errorf("fingerprint: SSRF protection: %w", err)
 		}
 		return nil
@@ -46,8 +49,19 @@ func (a *Adapter) preflightSSRF(req *http.Request) error {
 	// the same implementation the standard path's dialer and proxied-target
 	// check and the validating dialer below use; dialTimeout 0 keeps the
 	// 10s cap this pre-flight always applied. DNSLookup (nil = system
-	// resolver) keeps the check on the same resolver the dials use.
-	allowed, err := validation.ResolveFilteredIPs(req.Context(), host, a.cfg.ExemptNets, 0, a.cfg.DNSLookup)
+	// resolver) keeps the check on the same resolver the dials use. The
+	// opt-in cache (nil = always resolve) fronts the rule for repeat hosts;
+	// the validating dialer below never caches, so dial-time resolution
+	// stays fresh per connection.
+	var (
+		allowed []net.IP
+		err     error
+	)
+	if a.cfg.ResolveCache != nil {
+		allowed, err = a.cfg.ResolveCache.Filtered(req.Context(), host, a.cfg.ExemptNets, a.cfg.BlockBenchmarkRange, 0, a.cfg.DNSLookup)
+	} else {
+		allowed, err = validation.ResolveFilteredIPs(req.Context(), host, a.cfg.ExemptNets, a.cfg.BlockBenchmarkRange, 0, a.cfg.DNSLookup)
+	}
 	if err != nil {
 		return fmt.Errorf("fingerprint: SSRF pre-flight: DNS resolution failed for %s: %w", host, err)
 	}

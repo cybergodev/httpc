@@ -2,7 +2,10 @@ package httpc
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"fmt"
 	"hash"
@@ -32,6 +35,18 @@ type ChecksumAlgorithm string
 const (
 	// ChecksumSHA256 uses SHA-256 for integrity verification.
 	ChecksumSHA256 ChecksumAlgorithm = "sha256"
+
+	// ChecksumSHA1 uses SHA-1 for integrity verification. Intended for legacy
+	// feeds that only publish SHA-1 manifests; SHA-256 is preferred.
+	ChecksumSHA1 ChecksumAlgorithm = "sha1"
+
+	// ChecksumSHA512 uses SHA-512 for integrity verification.
+	ChecksumSHA512 ChecksumAlgorithm = "sha512"
+
+	// ChecksumMD5 uses MD5 for integrity verification. MD5 is collision-broken
+	// and detects accidental corruption only — never use it to detect a
+	// malicious attacker; it exists for legacy mirror manifests.
+	ChecksumMD5 ChecksumAlgorithm = "md5"
 
 	// maxDrainBodySize caps how many response-body bytes are read and discarded
 	// on error paths to allow connection reuse. Bounded to avoid spending
@@ -74,8 +89,9 @@ type DownloadConfig struct {
 	// truncated back to the offset the session started at — preserving the
 	// previously downloaded prefix for the next resume attempt.
 	Checksum string
-	// ChecksumAlgorithm specifies the hash algorithm for verification.
-	// Currently only "sha256" is supported. Default: "sha256".
+	// ChecksumAlgorithm specifies the hash algorithm for verification:
+	// "sha256" (default, also when empty), "sha1", "sha512", or "md5".
+	// See the Checksum* constants.
 	ChecksumAlgorithm ChecksumAlgorithm
 }
 
@@ -106,7 +122,11 @@ type DownloadResult struct {
 	// the resumed prefix plus BytesWritten (the final ProgressCallback
 	// invocation reports that total).
 	BytesWritten int64
-	// Duration is the total time taken for the download.
+	// Duration is the time spent streaming and verifying the body — from the
+	// response headers being received through the checksum comparison.
+	// Connection setup (DNS/TCP/TLS), time-to-first-byte, the final
+	// ProgressCallback, and the atomic rename run outside this window;
+	// measure around the Download call yourself for end-to-end timing.
 	Duration time.Duration
 	// AverageSpeed is the average download speed in bytes/second.
 	AverageSpeed float64
@@ -137,22 +157,22 @@ type DownloadResult struct {
 // default client with the given context and request options.
 //
 // Download is the single canonical download entry point across the package,
-// the Client interface, and DomainClient: one signature collapses the former
-// {config} × {context} variant matrix. Callers that already hold a client or
-// DomainClient use the Download method of the same signature.
+// the Client interface, and DomainClient, all sharing this one signature.
+// Callers that already hold a client or DomainClient use the Download
+// method instead.
 //
 // cfg must be non-nil; cfg.FilePath must be set (ErrEmptyFilePath otherwise).
 // Use context.Background() when no cancellation or timeout is required. Pass
 // options for headers, authentication, query parameters, etc.
 // The download is subject to the client's Security.MaxResponseBodySize
 // (default 10 MB); oversize bodies fail with an error — see DownloadConfig.
+// Error semantics: see Client.
 //
 // NOTE on unsolicited 206 responses: a server that answers a plain (no-Range)
 // download with "206 Partial Content" is taken at face value — the partial
-// body is saved and reported as a successful download (deliberate, pinned by
-// TestDownloadUnsolicited206Accepted). A non-conforming or malicious server
-// can therefore silently truncate content; supply DownloadConfig.Checksum to
-// detect it.
+// body is saved and reported as a successful download (deliberate). A
+// non-conforming or malicious server can therefore silently truncate
+// content; supply DownloadConfig.Checksum to detect it.
 func Download(ctx context.Context, url string, cfg *DownloadConfig, options ...RequestOption) (*DownloadResult, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("download config cannot be nil")
@@ -179,22 +199,69 @@ func (c *clientImpl) Download(ctx context.Context, url string, cfg *DownloadConf
 // not grow the map unboundedly.
 var downloadLocks sync.Map // map[string]*sync.Mutex
 
+// downloadHeldFiles records the identity (os.FileInfo for os.SameFile) of
+// each destination currently under a download lock, keyed by the same
+// normalized key acquireDownloadLock uses. It closes the cross-spelling
+// residual the path-keyed mutexes cannot see: two spellings of one EXISTING
+// physical file — its generated 8.3 short name ("DATA~1.BIN") or a hard
+// link — take different keys while os.Stat resolves to one identity, so
+// appending through both would interleave with no error to either writer.
+// Destinations that do not exist yet are skipped: a short-name spelling of
+// a nonexistent file creates a DISTINCT file, so no alias exists to
+// serialize.
+var downloadHeldFiles struct {
+	sync.Mutex
+	byKey map[string]os.FileInfo
+}
+
+// claimFileIdentity registers path's identity under key once the path locks
+// are held. ok is false when another live claim already holds the SAME
+// physical file under a different key — the caller must release its path
+// locks and report the slot taken. The returned func removes the
+// registration; for not-yet-existing destinations it is a no-op.
+func claimFileIdentity(key, path string) (remove func(), ok bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return func() {}, true // no existing file: no identity to clash on
+	}
+	downloadHeldFiles.Lock()
+	defer downloadHeldFiles.Unlock()
+	for k, held := range downloadHeldFiles.byKey {
+		if k != key && os.SameFile(fi, held) {
+			return nil, false
+		}
+	}
+	if downloadHeldFiles.byKey == nil {
+		downloadHeldFiles.byKey = make(map[string]os.FileInfo, 4)
+	}
+	downloadHeldFiles.byKey[key] = fi
+	return func() {
+		downloadHeldFiles.Lock()
+		delete(downloadHeldFiles.byKey, key)
+		downloadHeldFiles.Unlock()
+	}, true
+}
+
 // acquireDownloadLock tries to claim the download slot for path — and, for
 // fresh downloads' benefit, its predictable "<path>.httpc-tmp" sibling: a
 // download to file.bin WRITES file.bin.httpc-tmp, so a concurrent download
 // (or SaveToFile) whose destination is literally file.bin.httpc-tmp would
 // otherwise O_TRUNC/rename that same path under the first writer's feet
-// while holding a different lock key. ok is false when either slot is taken,
-// in which case no lock is held and release is nil.
+// while holding a different lock key. ok is false when either slot is taken
+// — or when the same-file identity check (8.3 alias / hard link, see
+// downloadHeldFiles) finds the destination already under a lock — in which
+// case no lock is held and release is nil.
 func acquireDownloadLock(path string) (release func(), ok bool) {
 	key, err := filepath.Abs(path)
 	if err != nil {
 		key = filepath.Clean(path)
 	}
-	if runtime.GOOS == "windows" {
-		// Windows paths are case-insensitive: without normalizing, two
-		// spellings of one path ("FILE.bin" vs "file.bin") would take
-		// different locks and bypass the serialization.
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		// Windows and macOS (default APFS/HFS+) resolve paths
+		// case-insensitively — the same case rule file_security.go applies to
+		// its system-path comparisons. Without normalizing, two spellings of
+		// one path ("FILE.bin" vs "file.bin") would take different locks and
+		// bypass the serialization.
 		key = strings.ToLower(key)
 	}
 	// The suffix has no path separators, so appending it to the normalized
@@ -203,26 +270,63 @@ func acquireDownloadLock(path string) (release func(), ok bool) {
 
 	var held [2]*sync.Mutex
 	for i, k := range keys {
-		v, _ := downloadLocks.LoadOrStore(k, &sync.Mutex{})
-		mu := v.(*sync.Mutex)
-		if !mu.TryLock() {
-			for j := 0; j < i; j++ { // release what was already claimed
-				held[j].Unlock()
-				downloadLocks.CompareAndDelete(keys[j], held[j])
+		for {
+			v, _ := downloadLocks.LoadOrStore(k, &sync.Mutex{})
+			mu, ok := v.(*sync.Mutex)
+			if !ok {
+				// Unreachable while the map stores only *sync.Mutex; treat as
+				// busy rather than panic. Release anything already claimed
+				// for the earlier key, mirroring the TryLock-failure path
+				// below, so this exit can never strand a held slot.
+				for j := range i {
+					downloadLocks.CompareAndDelete(keys[j], held[j]) // delete while still held (see release below)
+					held[j].Unlock()
+				}
+				return nil, false
 			}
-			return nil, false
+			if !mu.TryLock() {
+				for j := range i { // release what was already claimed
+					downloadLocks.CompareAndDelete(keys[j], held[j]) // delete while still held (see release below)
+					held[j].Unlock()
+				}
+				return nil, false
+			}
+			// A mutex detached from the map must not grant the slot: its
+			// holder deletes the entry before unlocking, so a mutex acquired
+			// between that delete and the unlock is orphaned — a later
+			// acquirer would mint a fresh entry and write the same path
+			// concurrently. The entry must still point at mu while we hold
+			// its lock; on mismatch drop the orphan and retry on the current
+			// map state.
+			if cur, loaded := downloadLocks.Load(k); loaded && cur == v {
+				held[i] = mu
+				break
+			}
+			mu.Unlock()
 		}
-		held[i] = mu
+	}
+	// Release ordering is delete-while-held, then unlock. LoadOrStore on an
+	// existing key keeps the stored value, so deleting AFTER the unlock would
+	// remove an entry a new holder is already using (it got this same mutex
+	// from LoadOrStore) and let a third acquirer mint a second mutex for the
+	// same path — two concurrent writers with no error to either. While we
+	// hold the lock no other goroutine can be a verified holder of this
+	// entry, so the delete always succeeds; later acquirers see a map miss
+	// and mint a fresh, exclusively owned mutex. Releases run from deferred
+	// calls after all file I/O, so the brief map-miss window is unobservable.
+	removeID, idOK := claimFileIdentity(key, path)
+	if !idOK {
+		for i, mu := range held {
+			downloadLocks.CompareAndDelete(keys[i], mu)
+			mu.Unlock()
+		}
+		return nil, false
 	}
 	return func() {
+		removeID()
 		for i, mu := range held {
-			mu.Unlock()
-			// Best-effort entry cleanup: if another goroutine LoadOrStore'd
-			// this same entry while the lock was held, CompareAndDelete fails
-			// and that goroutine keeps using it — a later acquirer then
-			// creates a fresh entry, degrading (only for that pair) to the
-			// pre-lock behavior. It can never block or deadlock.
 			downloadLocks.CompareAndDelete(keys[i], mu)
+			mu.Unlock()
 		}
 	}, true
 }
@@ -232,10 +336,27 @@ func acquireDownloadLock(path string) (release func(), ok bool) {
 // writeDownloadBody (before touching the destination file — a configuration
 // error must not truncate an existing one).
 func validateChecksumAlgorithm(opts *DownloadConfig) error {
-	if opts.ChecksumAlgorithm != "" && opts.ChecksumAlgorithm != ChecksumSHA256 {
+	switch opts.ChecksumAlgorithm {
+	case "", ChecksumSHA256, ChecksumSHA1, ChecksumSHA512, ChecksumMD5:
+		return nil
+	default:
 		return fmt.Errorf("unsupported checksum algorithm: %s", opts.ChecksumAlgorithm)
 	}
-	return nil
+}
+
+// newChecksumHasher returns the hasher for a pre-validated algorithm.
+// The empty value maps to SHA-256, matching DefaultDownloadConfig.
+func newChecksumHasher(alg ChecksumAlgorithm) hash.Hash {
+	switch alg {
+	case ChecksumSHA1:
+		return sha1.New()
+	case ChecksumSHA512:
+		return sha512.New()
+	case ChecksumMD5:
+		return md5.New()
+	default:
+		return sha256.New()
+	}
 }
 
 func (c *clientImpl) downloadFile(ctx context.Context, url string, opts *DownloadConfig, options ...RequestOption) (result *DownloadResult, err error) {
@@ -447,8 +568,9 @@ type downloadFields struct {
 
 // extractDownloadFields extracts download-relevant fields from an engine Response.
 // Transfers body reader and header ownership to the caller, avoiding Clone
-// allocations — ReleaseResponse will zero the Response afterward, so the
-// transferred maps are the sole surviving reference. The caller must call
+// allocations — TransferHeaders/TransferRequestHeaders nil the response's
+// references, and the pooled object is zeroed only on take (getResponse),
+// which never touches the transferred maps. The caller must call
 // engine.ReleaseResponse(engResp) after the body reader is no longer needed.
 func extractDownloadFields(engResp *engine.Response) downloadFields {
 	// Transfer body reader ownership; nil prevents ReleaseResponse from closing it.
@@ -492,9 +614,8 @@ func handleDownloadStatus(statusCode int, bodyReader io.Reader, resumeOffset int
 		var bodyPreview string
 		if bodyReader != nil {
 			// io.ReadAll handles short reads; a single Read may legally
-			// return fewer bytes than requested, which used to leave the
-			// preview empty on fragmented network bodies.
-			preview, _ := io.ReadAll(io.LimitReader(bodyReader, 512))
+			// return fewer bytes than requested.
+			preview, _ := io.ReadAll(io.LimitReader(bodyReader, 512)) // best-effort preview: a read error just yields no preview
 			if len(preview) > 0 {
 				bodyPreview = string(preview)
 				if len(bodyPreview) > 200 {
@@ -565,9 +686,7 @@ type downloadWriteParams struct {
 // atomic replace: the symlink defense runs against the exact name being
 // opened (O_CREATE|O_TRUNC would follow a symlink planted at that name), with
 // the shared filePermissions. The single implementation for
-// writeDownloadBody's fresh-download path and Result.SaveToFile — the ladder
-// was previously maintained as two hand-synced copies and had already
-// drifted once.
+// writeDownloadBody's fresh-download path and Result.SaveToFile.
 func atomicTempFile(dst string) (*os.File, string, error) {
 	tmpPath := dst + downloadTmpSuffix
 	if err := rejectSymlink(tmpPath); err != nil {
@@ -608,9 +727,9 @@ func writeDownloadBody(p downloadWriteParams) (*DownloadResult, error) {
 	// Validate checksum algorithm BEFORE touching the destination file.
 	// A configuration error must not truncate (O_TRUNC) an existing file.
 	// Unconditional in Checksum: a typo'd algorithm with no Checksum set
-	// previously passed silently, leaving the caller believing a checksum
-	// would be verified. (downloadFile already ran this check before the
-	// request; this gate protects direct writeDownloadBody callers.)
+	// must fail loudly, not pass as silently verified. (downloadFile already
+	// ran this check before the request; this gate protects direct
+	// writeDownloadBody callers.)
 	if err := validateChecksumAlgorithm(opts); err != nil {
 		return nil, err
 	}
@@ -620,9 +739,8 @@ func writeDownloadBody(p downloadWriteParams) (*DownloadResult, error) {
 	// handle (which locks the file on Windows until the GC finalizer runs).
 	var hasher hash.Hash
 	if opts.Checksum != "" {
-		// Algorithm already validated above; both SHA-256 and the empty
-		// default map to SHA-256.
-		hasher = sha256.New()
+		// Algorithm already validated above; the empty default maps to SHA-256.
+		hasher = newChecksumHasher(opts.ChecksumAlgorithm)
 		// When resuming, seed the hasher with the already-downloaded prefix so
 		// the final sum covers the complete file — opts.Checksum is by
 		// convention the hash of the whole content, while the response body
@@ -647,6 +765,13 @@ func writeDownloadBody(p downloadWriteParams) (*DownloadResult, error) {
 	var file *os.File
 	var err error
 	if resumed {
+		// Re-check immediately before open: prepareFilePath validated this
+		// path before the network transfer, so a symlink swapped in during
+		// that window is rejected here rather than appended through. The
+		// check-then-open pair is not atomic; see file_security.go.
+		if err := rejectSymlink(writePath); err != nil {
+			return nil, err
+		}
 		file, err = os.OpenFile(writePath, os.O_WRONLY|os.O_APPEND, filePermissions)
 	} else {
 		// Shared ladder with Result.SaveToFile (symlink defense + open
@@ -726,8 +851,15 @@ func writeDownloadBody(p downloadWriteParams) (*DownloadResult, error) {
 		} else {
 			_ = os.Remove(writePath)
 		}
-		return nil, fmt.Errorf("server sent %d bytes; Content-Range declared %d total — download truncated",
-			resumeOffset+bytesWritten, contentRangeTotal)
+		// The mismatch goes both ways (a short body AND a server that
+		// over-sends or misdeclares the total); "truncated" would point the
+		// operator at the wrong half of that.
+		mismatch := "truncated"
+		if resumeOffset+bytesWritten > contentRangeTotal {
+			mismatch = "exceeds declared total"
+		}
+		return nil, fmt.Errorf("server sent %d bytes; Content-Range declared %d total — download %s",
+			resumeOffset+bytesWritten, contentRangeTotal, mismatch)
 	}
 
 	// Compute actual checksum if hashing was enabled
@@ -817,8 +949,7 @@ type progressWriter struct {
 // downloadTotalSize computes the total size reported to progress callbacks:
 // the response Content-Length (negative for chunked responses) plus the
 // pre-existing resumed prefix, when the server reports a total at all.
-// Shared by the streaming progressWriter setup and the final callback —
-// previously two identical copies that could drift.
+// Shared by the streaming progressWriter setup and the final callback.
 func downloadTotalSize(contentLength, resumeOffset int64, resumed bool) int64 {
 	total := contentLength
 	if resumed && total > 0 {

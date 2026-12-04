@@ -3,6 +3,7 @@ package httpc
 import (
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cybergodev/httpc/internal/types"
 )
 
 // ============================================================================
@@ -124,6 +127,9 @@ func TestConfig_Defaults(t *testing.T) {
 	if config.Retry.MaxRetryDelay != 30*time.Second {
 		t.Errorf("Retry.MaxRetryDelay = %v, want 30s", config.Retry.MaxRetryDelay)
 	}
+	if config.Retry.MaxRetryBodySize != 100*1024*1024 {
+		t.Errorf("Retry.MaxRetryBodySize = %d, want 100MB", config.Retry.MaxRetryBodySize)
+	}
 	if config.Retry.RetryNonIdempotent {
 		t.Error("Retry.RetryNonIdempotent = true, want false")
 	}
@@ -165,6 +171,15 @@ func TestConfig_Presets(t *testing.T) {
 		}
 		if config.Security.AllowPrivateIPs {
 			t.Error("Secure config should not allow private IPs")
+		}
+		if !config.Security.BlockBenchmarkRange {
+			t.Error("Secure config should block 198.18.0.0/15 (RFC 2544 benchmarking range)")
+		}
+		if !config.Connection.EnableCookies {
+			t.Error("Secure config should enable the cookie jar (PSL-guarded)")
+		}
+		if config.Connection.PublicSuffixList == nil {
+			t.Error("Secure config should wire the public suffix list")
 		}
 		if config.Timeouts.Request != 15*time.Second {
 			t.Errorf("Expected Timeout=15s, got %v", config.Timeouts.Request)
@@ -664,6 +679,7 @@ func TestValidateConfig_AdditionalBoundaries(t *testing.T) {
 		{"negative max conns per host", func(c *Config) { c.Connection.MaxConnsPerHost = -1 }, true},
 		{"negative max response body size", func(c *Config) { c.Security.MaxResponseBodySize = -1 }, true},
 		{"negative retry delay", func(c *Config) { c.Retry.Delay = -1 * time.Second }, true},
+		{"negative retry body size", func(c *Config) { c.Retry.MaxRetryBodySize = -1 }, true},
 		{"invalid middleware headers", func(c *Config) { c.Defaults.Headers = map[string]string{"X-Bad": "value\r\nevil"} }, true},
 		{"retry delay zero", func(c *Config) { c.Retry.Delay = 0 }, false},
 		{"max retries at limit (10)", func(c *Config) { c.Retry.MaxRetries = 10 }, false},
@@ -706,8 +722,10 @@ func TestValidateConfig_AdditionalBoundaries(t *testing.T) {
 			c.Security.CertificatePinner = pinner
 		}, false},
 		{"empty TLS fingerprint (disabled)", func(c *Config) { c.Security.TLSFingerprint = "" }, false},
+		{"TLS min version TLS 1.0 rejected (below floor)", func(c *Config) { c.Security.MinTLSVersion = tls.VersionTLS10 }, true},
+		{"TLS min version TLS 1.1 rejected (below floor)", func(c *Config) { c.Security.MinTLSVersion = tls.VersionTLS11 }, true},
 		{"TLS versions valid explicit range", func(c *Config) {
-			c.Security.MinTLSVersion = tls.VersionTLS11
+			c.Security.MinTLSVersion = tls.VersionTLS12
 			c.Security.MaxTLSVersion = tls.VersionTLS12
 		}, false},
 	}
@@ -750,9 +768,6 @@ func TestConfigValidate(t *testing.T) {
 		t.Errorf("Validate() and ValidateConfig() disagree: %q vs %q", methodErr, funcErr)
 	}
 }
-
-// The "Boundary condition tests for config_convert helpers" section moved to
-// config_convert_test.go, alongside the other config_convert.go coverage.
 
 func TestIsTestEnvironment_BoundaryConditions(t *testing.T) {
 	t.Parallel()
@@ -862,4 +877,587 @@ func TestValidateConfig_TLSEffectivePair(t *testing.T) {
 			t.Errorf("Validate = %v, want nil for an explicit coherent pair", err)
 		}
 	})
+}
+
+// TestValidateConfig_SSRFResolveCache pins the opt-in cache knobs: ignored
+// while disabled (zero values are the defaults), range-checked once enabled,
+// and a fully defaulted enablement must construct a working client.
+func TestValidateConfig_SSRFResolveCache(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr bool
+	}{
+		{"disabled with zero values", func(c *Config) {}, false},
+		{"disabled ignores out-of-range ttl", func(c *Config) { c.Security.SSRFResolveCacheTTL = time.Hour }, false},
+		{"enabled with defaults", func(c *Config) { c.Security.SSRFResolveCacheEnabled = true }, false},
+		{"enabled ttl at lower bound", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheTTL = time.Second
+		}, false},
+		{"enabled ttl at upper bound", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheTTL = 10 * time.Minute
+		}, false},
+		{"enabled ttl below range", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheTTL = 500 * time.Millisecond
+		}, true},
+		{"enabled ttl above range", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheTTL = 11 * time.Minute
+		}, true},
+		{"enabled entries at lower bound", func(c *Config) { c.Security.SSRFResolveCacheEnabled = true; c.Security.SSRFResolveCacheMaxEntries = 1 }, false},
+		{"enabled entries at upper bound", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheMaxEntries = 65536
+		}, false},
+		{"enabled entries negative", func(c *Config) { c.Security.SSRFResolveCacheEnabled = true; c.Security.SSRFResolveCacheMaxEntries = -5 }, true},
+		{"enabled entries above range", func(c *Config) {
+			c.Security.SSRFResolveCacheEnabled = true
+			c.Security.SSRFResolveCacheMaxEntries = 65537
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			if tt.wantErr && err == nil {
+				t.Error("Validate = nil, want error")
+			}
+			if !tt.wantErr && err != nil {
+				t.Errorf("Validate = %v, want nil", err)
+			}
+		})
+	}
+
+	t.Run("enabled default constructs a client", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Security.SSRFResolveCacheEnabled = true
+		cfg.Security.AllowPrivateIPs = true
+		client, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+	})
+}
+
+// ============================================================================
+// CONFIG CONVERSION — convertToEngineConfig drift guard & derived defaults
+// (from the former config_convert_test.go)
+// ============================================================================
+
+func TestCalculateMaxRetries(t *testing.T) {
+	tests := []struct {
+		name            string
+		retryMaxRetries int
+		proxyPool       []string
+		rotateOnStatus  []int
+		expectedRetries int
+	}{
+		{
+			name:            "no proxy pool, no rotation",
+			retryMaxRetries: 3,
+			proxyPool:       nil,
+			rotateOnStatus:  nil,
+			expectedRetries: 3,
+		},
+		{
+			name:            "proxy pool without rotation — no adjustment",
+			retryMaxRetries: 2,
+			proxyPool:       []string{"http://p1:8080", "http://p2:8080", "http://p3:8080"},
+			rotateOnStatus:  nil,
+			expectedRetries: 2,
+		},
+		{
+			name:            "rotation with 2 proxies, MaxRetries=3 — no change needed",
+			retryMaxRetries: 3,
+			proxyPool:       []string{"http://p1:8080", "http://p2:8080"},
+			rotateOnStatus:  []int{403},
+			expectedRetries: 3, // 3 >= 2-1=1, no adjustment
+		},
+		{
+			name:            "rotation with 5 proxies, MaxRetries=2 — raised to 4",
+			retryMaxRetries: 2,
+			proxyPool: []string{
+				"http://p1:8080", "http://p2:8080", "http://p3:8080",
+				"http://p4:8080", "http://p5:8080",
+			},
+			rotateOnStatus:  []int{403},
+			expectedRetries: 4, // 5-1=4 > 2, raised
+		},
+		{
+			name:            "rotation with 12 proxies — capped at maxRetryAttempts(10)",
+			retryMaxRetries: 1,
+			proxyPool: []string{
+				"http://p1:8080", "http://p2:8080", "http://p3:8080",
+				"http://p4:8080", "http://p5:8080", "http://p6:8080",
+				"http://p7:8080", "http://p8:8080", "http://p9:8080",
+				"http://p10:8080", "http://p11:8080", "http://p12:8080",
+			},
+			rotateOnStatus:  []int{403},
+			expectedRetries: 10, // capped
+		},
+		{
+			name:            "single proxy with rotation — no adjustment",
+			retryMaxRetries: 3,
+			proxyPool:       []string{"http://p1:8080"},
+			rotateOnStatus:  []int{403},
+			expectedRetries: 3,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Retry.MaxRetries = tt.retryMaxRetries
+			cfg.Retry.Delay = 50 * time.Millisecond
+			cfg.Connection.ProxyPool = tt.proxyPool
+			cfg.Connection.ProxyRotateOnStatus = tt.rotateOnStatus
+
+			got := calculateMaxRetries(&cfg)
+			if got != tt.expectedRetries {
+				t.Errorf("calculateMaxRetries() = %d, want %d", got, tt.expectedRetries)
+			}
+		})
+	}
+}
+
+// ============================================================================
+// Boundary condition tests for config_convert helpers
+// ============================================================================
+
+func TestParseExemptCIDRs_TableDriven(t *testing.T) {
+	tests := []struct {
+		name    string
+		cidrs   []string
+		wantLen int
+		wantErr bool
+	}{
+		{"nil slice", nil, 0, false},
+		{"empty slice", []string{}, 0, false},
+		{"valid CIDR", []string{"10.0.0.0/8"}, 1, false},
+		{"multiple valid", []string{"10.0.0.0/8", "172.16.0.0/12"}, 2, false},
+		{"invalid CIDR", []string{"not-a-cidr"}, 0, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Security.SSRFExemptCIDRs = tt.cidrs
+
+			// ValidateConfig only checks CIDR format; parseSSRFExemptCIDRs
+			// does the actual parsing and fills parsedCIDRs.
+			err := ValidateConfig(&cfg)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateConfig with CIDRs %v error = %v, wantErr %v", tt.cidrs, err, tt.wantErr)
+				return
+			}
+			if tt.wantErr {
+				return
+			}
+
+			err = cfg.parseSSRFExemptCIDRs()
+			if err != nil {
+				t.Errorf("parseSSRFExemptCIDRs unexpected error: %v", err)
+				return
+			}
+			if len(cfg.parsedCIDRs) != tt.wantLen {
+				t.Errorf("parsedCIDRs for %v returned %d nets, want %d", tt.cidrs, len(cfg.parsedCIDRs), tt.wantLen)
+			}
+		})
+	}
+}
+
+func TestCalculateIdleConnsPerHost_TableDriven(t *testing.T) {
+	tests := []struct {
+		name            string
+		maxConnsPerHost int
+		want            int
+	}{
+		{"unlimited uses cap", 0, 10},
+		{"very small capped to max", 1, 1},
+		{"small rounds to min", 3, 2},
+		{"medium value halved", 8, 4},
+		{"large capped", 30, 10},
+		{"exact min", 4, 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := calculateIdleConnsPerHost(tt.maxConnsPerHost)
+			if got != tt.want {
+				t.Errorf("calculateIdleConnsPerHost(%d) = %d, want %d", tt.maxConnsPerHost, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCalculateMaxRetryDelay_TableDriven(t *testing.T) {
+	tests := []struct {
+		name          string
+		maxRetryDelay time.Duration
+		wantMin       time.Duration
+		wantMax       time.Duration
+	}{
+		{"default when not set", 0, 30 * time.Second, 30 * time.Second},
+		{"user override", 60 * time.Second, 60 * time.Second, 60 * time.Second},
+		{"short override", 5 * time.Second, 5 * time.Second, 5 * time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{Retry: RetryConfig{}}
+			cfg.Retry.MaxRetryDelay = tt.maxRetryDelay
+			got := calculateMaxRetryDelay(cfg)
+			if got < tt.wantMin || got > tt.wantMax {
+				t.Errorf("calculateMaxRetryDelay() = %v, want between %v and %v", got, tt.wantMin, tt.wantMax)
+			}
+		})
+	}
+}
+
+// TestConvertToEngineConfig_NilConfig was removed: despite its name it never
+// passed nil, and its three hollow assertions are the first three lines of
+// TestConvertToEngineConfig_DerivedDefaults below.
+
+// driftTestRetryPolicy is a no-op RetryPolicy used only to assert that
+// RetryConfig.CustomPolicy propagates through convertToEngineConfig.
+type driftTestRetryPolicy struct{}
+
+func (driftTestRetryPolicy) ShouldRetry(types.ResponseReader, error, int) bool { return false }
+func (driftTestRetryPolicy) GetDelay(int) time.Duration                        { return 0 }
+func (driftTestRetryPolicy) MaxRetries() int                                   { return 9 }
+
+// TestConvertToEngineConfig_PropagatesAllFields is the configuration drift guard.
+//
+// It sets every public Config field that maps into engine.Config to a distinctive
+// sentinel value and asserts the value arrives unchanged. A silently un-mapped
+// field is exactly the failure this test exists to catch.
+//
+// WHEN YOU ADD A NEW PUBLIC Config FIELD THAT MUST REACH THE ENGINE: add an
+// assertion here. New fields silently missing from convertToEngineConfig are
+// the top configuration risk this suite guards against.
+//
+// The engine now embeds a connection.Config, so transport/proxy/TLS fields are
+// asserted on engCfg.Connection.<Field> (mapped by buildConnectionSubConfig);
+// engine-only fields stay on engCfg.<Field>. Derived fields (with no 1:1 source
+// field) are asserted against their documented derivation rule:
+//   - KeepAlive: hard-coded defaultKeepAlive (30s) — no public knob
+//   - MaxIdleConnsPerHost: derived from MaxConnsPerHost via calculateIdleConnsPerHost
+//   - MinTLSVersion/MaxTLSVersion: defaulted to TLS 1.2/1.3 when zero
+//   - MaxRetryDelay: defaulted to 30s when zero
+//   - CookieJar: created when EnableCookies is true
+//   - ExemptNets: parsed from SSRFExemptCIDRs via parseSSRFExemptCIDRs
+//   - RedirectWhitelist: built from Security.RedirectWhitelist when non-empty
+func TestConvertToEngineConfig_PropagatesAllFields(t *testing.T) {
+	cfg := DefaultConfig()
+
+	// --- Distinctive sentinel values (chosen to differ from DefaultConfig) ---
+	cfg.Timeouts.Request = 111 * time.Second
+	cfg.Timeouts.Dial = 112 * time.Second
+	cfg.Timeouts.TLSHandshake = 113 * time.Second
+	cfg.Timeouts.ResponseHeader = 114 * time.Second
+	cfg.Timeouts.IdleConn = 115 * time.Second
+
+	cfg.Connection.MaxIdleConns = 31
+	cfg.Connection.MaxConnsPerHost = 21
+	cfg.Connection.MaxResponseHeaderBytes = 2222
+	cfg.Connection.ProxyURL = "http://sentinel-proxy:8080"
+	cfg.Connection.EnableSystemProxy = true
+	cfg.Connection.EnableHTTP2 = false
+	cfg.Connection.EnableCookies = true
+	cfg.Connection.EnableDoH = true
+	cfg.Connection.DoHCacheTTL = 77 * time.Second
+
+	sentinelTLS := &tls.Config{MinVersion: tls.VersionTLS13}
+	cfg.Security.TLSConfig = sentinelTLS
+	cfg.Security.MinTLSVersion = tls.VersionTLS12
+	cfg.Security.MaxTLSVersion = tls.VersionTLS13
+	cfg.Security.InsecureSkipVerify = true
+	cfg.Security.MaxResponseBodySize = 9991
+	cfg.Security.MaxRequestBodySize = 9992
+	cfg.Security.MaxDecompressedBodySize = 9993
+	cfg.Security.ValidateURL = false
+	cfg.Security.ValidateHeaders = false
+	cfg.Security.AllowPrivateIPs = true
+	cfg.Security.StrictContentLength = false
+	pinner, err := NewSPKIHashPinner(testSPKIHash)
+	if err != nil {
+		t.Fatalf("NewSPKIHashPinner: %v", err)
+	}
+	cfg.Security.CertificatePinner = pinner
+	cfg.Security.SSRFExemptCIDRs = []string{"10.0.0.0/8"}
+	cfg.Security.RedirectWhitelist = []string{"sentinel.example.com"}
+
+	cfg.Retry.MaxRetries = 7
+	cfg.Retry.Delay = 9 * time.Second
+	cfg.Retry.MaxRetryDelay = 13 * time.Second
+	cfg.Retry.BackoffFactor = 3.5
+	cfg.Retry.EnableJitter = false
+	cfg.Retry.CustomPolicy = driftTestRetryPolicy{}
+
+	cfg.Defaults.UserAgent = "sentinel-ua/9.9"
+	cfg.Defaults.Headers = map[string]string{"X-Sentinel": "v1", "X-Other": "v2"}
+	cfg.Security.FollowRedirects = false
+	cfg.Security.MaxRedirects = 4
+
+	// SSRFExemptCIDRs must be parsed into parsedCIDRs before conversion.
+	if err := cfg.parseSSRFExemptCIDRs(); err != nil {
+		t.Fatalf("parseSSRFExemptCIDRs: %v", err)
+	}
+
+	engCfg, err := convertToEngineConfig(&cfg)
+	if err != nil {
+		t.Fatalf("convertToEngineConfig error: %v", err)
+	}
+
+	// --- Direct 1:1 mappings (the drift guard proper) ---
+	assertions := []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"Timeouts.Request -> Timeout", engCfg.Timeout, cfg.Timeouts.Request},
+		{"Timeouts.Dial -> Connection.DialTimeout", engCfg.Connection.DialTimeout, cfg.Timeouts.Dial},
+		{"Timeouts.TLSHandshake -> Connection.TLSHandshakeTimeout", engCfg.Connection.TLSHandshakeTimeout, cfg.Timeouts.TLSHandshake},
+		{"Timeouts.ResponseHeader -> Connection.ResponseHeaderTimeout", engCfg.Connection.ResponseHeaderTimeout, cfg.Timeouts.ResponseHeader},
+		{"Timeouts.IdleConn -> Connection.IdleConnTimeout", engCfg.Connection.IdleConnTimeout, cfg.Timeouts.IdleConn},
+
+		{"Connection.MaxIdleConns", engCfg.Connection.MaxIdleConns, cfg.Connection.MaxIdleConns},
+		{"Connection.MaxConnsPerHost", engCfg.Connection.MaxConnsPerHost, cfg.Connection.MaxConnsPerHost},
+		{"Connection.MaxResponseHeaderBytes", engCfg.Connection.MaxResponseHeaderBytes, cfg.Connection.MaxResponseHeaderBytes},
+		{"Connection.ProxyURL", engCfg.Connection.ProxyURL, cfg.Connection.ProxyURL},
+		{"Connection.EnableSystemProxy", engCfg.Connection.EnableSystemProxy, cfg.Connection.EnableSystemProxy},
+		{"Connection.EnableHTTP2", engCfg.Connection.EnableHTTP2, cfg.Connection.EnableHTTP2},
+		{"Connection.EnableCookies", engCfg.EnableCookies, cfg.Connection.EnableCookies},
+		{"Connection.EnableDoH", engCfg.Connection.EnableDoH, cfg.Connection.EnableDoH},
+		{"Connection.DoHCacheTTL", engCfg.Connection.DoHCacheTTL, cfg.Connection.DoHCacheTTL},
+
+		{"Security.InsecureSkipVerify", engCfg.Connection.InsecureSkipVerify, cfg.Security.InsecureSkipVerify},
+		{"Security.MaxResponseBodySize", engCfg.MaxResponseBodySize, cfg.Security.MaxResponseBodySize},
+		{"Security.MaxRequestBodySize", engCfg.MaxRequestBodySize, cfg.Security.MaxRequestBodySize},
+		{"Security.MaxDecompressedBodySize", engCfg.MaxDecompressedBodySize, cfg.Security.MaxDecompressedBodySize},
+		{"Security.ValidateURL", engCfg.ValidateURL, cfg.Security.ValidateURL},
+		{"Security.ValidateHeaders", engCfg.ValidateHeaders, cfg.Security.ValidateHeaders},
+		{"Security.AllowPrivateIPs", engCfg.Connection.AllowPrivateIPs, cfg.Security.AllowPrivateIPs},
+		{"Security.StrictContentLength", engCfg.StrictContentLength, cfg.Security.StrictContentLength},
+		{"Security.MinTLSVersion (explicit)", engCfg.Connection.MinTLSVersion, cfg.Security.MinTLSVersion},
+		{"Security.MaxTLSVersion (explicit)", engCfg.Connection.MaxTLSVersion, cfg.Security.MaxTLSVersion},
+
+		{"Retry.MaxRetries", engCfg.MaxRetries, cfg.Retry.MaxRetries},
+		{"Retry.Delay -> RetryDelay", engCfg.RetryDelay, cfg.Retry.Delay},
+		{"Retry.MaxRetryDelay (explicit)", engCfg.MaxRetryDelay, cfg.Retry.MaxRetryDelay},
+		{"Retry.BackoffFactor", engCfg.BackoffFactor, cfg.Retry.BackoffFactor},
+		{"Retry.EnableJitter -> Jitter", engCfg.Jitter, cfg.Retry.EnableJitter},
+
+		{"Middleware.UserAgent", engCfg.UserAgent, cfg.Defaults.UserAgent},
+		{"Security.FollowRedirects", engCfg.FollowRedirects, cfg.Security.FollowRedirects},
+		{"Security.MaxRedirects", engCfg.MaxRedirects, cfg.Security.MaxRedirects},
+	}
+	for _, a := range assertions {
+		if a.got != a.want {
+			t.Errorf("%s: got %v, want %v", a.name, a.got, a.want)
+		}
+	}
+
+	// --- Pointer / interface / map identity (not comparable via the table above) ---
+	if engCfg.Connection.TLSConfig != sentinelTLS {
+		t.Errorf("TLSConfig pointer not propagated: got %p, want %p", engCfg.Connection.TLSConfig, sentinelTLS)
+	}
+	if engCfg.CertificatePinner != pinner {
+		t.Error("CertificatePinner not propagated (interface identity mismatch)")
+	}
+	if engCfg.CustomRetryPolicy != cfg.Retry.CustomPolicy {
+		t.Error("CustomRetryPolicy not propagated (interface identity mismatch)")
+	}
+	if len(engCfg.Headers) != 2 || engCfg.Headers["X-Sentinel"] != "v1" {
+		t.Errorf("Middleware.Headers not propagated: got %v", engCfg.Headers)
+	}
+
+	// --- Derived fields (documented derivation rules) ---
+	if engCfg.Connection.KeepAlive != 30*time.Second {
+		t.Errorf("KeepAlive (hard-coded default): got %v, want 30s", engCfg.Connection.KeepAlive)
+	}
+	if wantIdle := calculateIdleConnsPerHost(cfg.Connection.MaxConnsPerHost); engCfg.Connection.MaxIdleConnsPerHost != wantIdle {
+		t.Errorf("MaxIdleConnsPerHost: got %d, want %d (derived from MaxConnsPerHost=%d)",
+			engCfg.Connection.MaxIdleConnsPerHost, wantIdle, cfg.Connection.MaxConnsPerHost)
+	}
+	if engCfg.Connection.CookieJar == nil {
+		t.Error("CookieJar should be non-nil when EnableCookies=true")
+	}
+	if len(engCfg.Connection.ExemptNets) != 1 || engCfg.Connection.ExemptNets[0].String() != "10.0.0.0/8" {
+		t.Errorf("ExemptNets not parsed from SSRFExemptCIDRs: got %+v", engCfg.Connection.ExemptNets)
+	}
+	if engCfg.RedirectWhitelist == nil {
+		t.Error("RedirectWhitelist should be built when Security.RedirectWhitelist is non-empty")
+	}
+}
+
+// TestConvertToEngineConfig_DerivedDefaults covers the zero-value defaulting
+// paths for TLS version, retry delay, and cookie jar.
+func TestConvertToEngineConfig_DerivedDefaults(t *testing.T) {
+	t.Run("TLS versions default to 1.2/1.3", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Security.MinTLSVersion = 0
+		cfg.Security.MaxTLSVersion = 0
+		engCfg, err := convertToEngineConfig(&cfg)
+		if err != nil {
+			t.Fatalf("convertToEngineConfig: %v", err)
+		}
+		if engCfg.Connection.MinTLSVersion != tls.VersionTLS12 || engCfg.Connection.MaxTLSVersion != tls.VersionTLS13 {
+			t.Errorf("TLS defaults: got min=%d max=%d, want TLS1.2/TLS1.3", engCfg.Connection.MinTLSVersion, engCfg.Connection.MaxTLSVersion)
+		}
+	})
+
+	t.Run("MaxRetryDelay defaults to 30s", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Retry.MaxRetryDelay = 0
+		engCfg, err := convertToEngineConfig(&cfg)
+		if err != nil {
+			t.Fatalf("convertToEngineConfig: %v", err)
+		}
+		if engCfg.MaxRetryDelay != 30*time.Second {
+			t.Errorf("MaxRetryDelay default: got %v, want 30s", engCfg.MaxRetryDelay)
+		}
+	})
+
+	t.Run("CookieJar nil when cookies disabled", func(t *testing.T) {
+		cfg := DefaultConfig()
+		engCfg, err := convertToEngineConfig(&cfg)
+		if err != nil {
+			t.Fatalf("convertToEngineConfig: %v", err)
+		}
+		if engCfg.Connection.CookieJar != nil {
+			t.Error("CookieJar should be nil when EnableCookies=false")
+		}
+	})
+}
+
+// ============================================================================
+// CONFIG VALIDATION BOUNDARIES — connection/proxy ladder, CIDR cache, and
+// String() rendering edges
+// ============================================================================
+
+// TestValidateConfig_ConnectionProxyBoundaries table-drives the
+// connection/proxy error ladder of ValidateConfig that no other test reaches:
+// an invalid static proxy URL, an invalid pool entry (echoed sanitized, since
+// the entry may carry userinfo), and the negative/out-of-range proxy knobs.
+func TestValidateConfig_ConnectionProxyBoundaries(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(cfg *Config)
+		wantErr string // substring of the expected error
+	}{
+		{
+			name:    "invalid static proxy URL",
+			mutate:  func(cfg *Config) { cfg.Connection.ProxyURL = "://not-a-proxy" },
+			wantErr: "Connection.ProxyURL",
+		},
+		{
+			name:    "invalid pool entry echoed sanitized",
+			mutate:  func(cfg *Config) { cfg.Connection.ProxyPool = []string{"http://user:pw@%zz[invalid:8080"} },
+			wantErr: "Connection.ProxyPool entry",
+		},
+		{
+			name:    "pool entry with credentials must not leak them",
+			mutate:  func(cfg *Config) { cfg.Connection.ProxyPool = []string{"http://user:superscretecret@bad host:8080"} },
+			wantErr: "Connection.ProxyPool entry",
+		},
+		{
+			name:    "negative failure threshold",
+			mutate:  func(cfg *Config) { cfg.Connection.ProxyFailureThreshold = -1 },
+			wantErr: "ProxyFailureThreshold",
+		},
+		{
+			name:    "cooldown above maximum",
+			mutate:  func(cfg *Config) { cfg.Connection.ProxyCooldown = maxTimeout + time.Second },
+			wantErr: "ProxyCooldown",
+		},
+		{
+			name:    "rotate status below 100",
+			mutate:  func(cfg *Config) { cfg.Connection.ProxyRotateOnStatus = []int{99} },
+			wantErr: "ProxyRotateOnStatus",
+		},
+		{
+			name:    "rotate status above 599",
+			mutate:  func(cfg *Config) { cfg.Connection.ProxyRotateOnStatus = []int{600} },
+			wantErr: "ProxyRotateOnStatus",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tt.mutate(&cfg)
+			err := ValidateConfig(&cfg)
+			if err == nil {
+				t.Fatal("expected a validation error, got nil")
+			}
+			if strings.Contains(err.Error(), "superscretecret") {
+				t.Fatalf("error echoes proxy credentials: %v", err)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %v, want it to mention %q", err, tt.wantErr)
+			}
+			if !errors.Is(err, ErrInvalidConnection) {
+				t.Errorf("error = %v, want it to wrap ErrInvalidConnection", err)
+			}
+		})
+	}
+}
+
+// TestParseSSRFExemptCIDRs_DirectError pins the unexported parser's own error
+// return (ValidateConfig reports invalid CIDRs first, so the parser's branch
+// is otherwise unreachable through the public surface).
+func TestParseSSRFExemptCIDRs_DirectError(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Security.SSRFExemptCIDRs = []string{"10.0.0.0/8", "not-a-cidr"}
+	err := cfg.parseSSRFExemptCIDRs()
+	if err == nil {
+		t.Fatal("expected an error for the invalid CIDR")
+	}
+	if !strings.Contains(err.Error(), "invalid CIDR") {
+		t.Errorf("error = %v, want an invalid-CIDR message", err)
+	}
+	if !errors.Is(err, ErrInvalidSecurity) {
+		t.Errorf("error = %v, want it to wrap ErrInvalidSecurity", err)
+	}
+}
+
+// TestNew_WithSSRFExemptCIDRs pins the end-to-end wiring the direct parser
+// test cannot see: valid exempt CIDRs survive validatedCopy's copyConfig and
+// the client constructs (the copy arm is dead if this starts failing — the
+// engine would silently lose the exemptions).
+func TestNew_WithSSRFExemptCIDRs(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Security.SSRFExemptCIDRs = []string{"10.0.0.0/8", "192.168.0.0/16"}
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New with valid SSRFExemptCIDRs: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
+// TestConfig_String_EdgeRendering pins the String() edges: a nil receiver
+// renders as a placeholder instead of panicking, and TLSFingerprint renders
+// as <disabled> when unset and verbatim when configured.
+func TestConfig_String_EdgeRendering(t *testing.T) {
+	var nilCfg *Config
+	if got := nilCfg.String(); got != "Config{<nil>}" {
+		t.Errorf("nil Config.String() = %q, want the nil placeholder", got)
+	}
+
+	cfg := DefaultConfig()
+	if s := cfg.String(); !strings.Contains(s, "TLSFingerprint: <disabled>") {
+		t.Errorf("unset TLSFingerprint rendering: %q", s)
+	}
+	cfg.Security.TLSFingerprint = "chrome"
+	if s := cfg.String(); !strings.Contains(s, "TLSFingerprint: chrome") {
+		t.Errorf("configured TLSFingerprint rendering: %q", s)
+	}
 }

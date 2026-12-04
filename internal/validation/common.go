@@ -164,7 +164,11 @@ func ValidateHeaderKeyValue(key, value string) error {
 		// Non-ASCII bytes fail here: the table only covers 0..127, and a
 		// multi-byte rune's lead byte is always >= 0x80.
 		if c >= 0x80 || !validHeaderCharTable[c] {
-			return fmt.Errorf("header key validation failed: invalid character in header key")
+			// Name the offending byte and its position: valid keys this
+			// layer rejects (see the table's DELIBERATELY NARROW note) arrive
+			// from real traffic, and "invalid character" alone sent users
+			// hunting through the whole header for it.
+			return fmt.Errorf("header key validation failed: invalid character %#02x at offset %d", c, i)
 		}
 	}
 
@@ -188,7 +192,13 @@ func ValidateHeaderKeyValue(key, value string) error {
 }
 
 // validHeaderCharTable is a lookup table for valid HTTP header characters.
-// Valid characters are: a-z, A-Z, 0-9, and '-' (hyphen)
+// Valid characters are: a-z, A-Z, 0-9, and '-' (hyphen).
+//
+// DELIBERATELY NARROWER than RFC 9110's tchar set ("!#$%&'*+-.^_`|~" plus
+// alphanumerics): underscore-header names real traffic carries ("X_Custom_Header",
+// nginx's underscores-as-dashes world) are REJECTED here, fail-closed. The
+// list is a security policy, not an RFC mirror — widening it to full tchar is
+// a deliberate (non-breaking, validation-relaxing) change, not a bug fix.
 var validHeaderCharTable = [128]bool{
 	// Digits 0-9 (0x30-0x39)
 	0x30: true, true, true, true, true, true, true, true, true, true,

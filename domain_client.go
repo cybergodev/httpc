@@ -10,7 +10,9 @@ import (
 
 // DomainClient provides a client scoped to a specific domain with session management.
 // It maintains cookies and headers across requests and provides convenient methods
-// for making HTTP requests relative to a base URL.
+// for making HTTP requests relative to a base URL. Request methods share the
+// Client error semantics: execution failures are classified as a *ClientError,
+// and rejected options return their sentinel error (e.g. ErrInvalidTimeout).
 //
 // When a method receives an absolute URL pointing at a host other than the
 // base host, session headers and cookies are neither sent nor captured, so
@@ -57,7 +59,7 @@ type DomainClient struct {
 //	// Use custom configuration
 //	cfg := httpc.DefaultConfig()
 //	cfg.Timeouts.Request = 60 * time.Second
-//	dc, err := httpc.NewDomain("https://api.example.com", cfg)
+//	dc, err = httpc.NewDomain("https://api.example.com", cfg)
 //
 //	// Set session headers
 //	dc.SetHeader("Authorization", "Bearer token")
@@ -108,7 +110,7 @@ func NewDomain(baseURL string, cfg Config) (DomainClienter, error) {
 
 // NewDomainDefault creates a DomainClient scoped to baseURL using DefaultConfig().
 // It is a convenience shortcut for NewDomain(baseURL, DefaultConfig()), mirroring
-// NewDefault() for the main client.
+// NewDefault() for the main client; see NewDomain for error conditions.
 //
 // Example:
 //
@@ -119,59 +121,55 @@ func NewDomainDefault(baseURL string) (DomainClienter, error) {
 }
 
 // Get makes a GET request to the specified path relative to the base URL.
-// If path is a full http/https URL, it is used directly; other schemes
-// are not treated as absolute (see buildURL).
+// Path resolution follows Request: a full http/https URL is used directly.
 func (dc *DomainClient) Get(path string, options ...RequestOption) (*Result, error) {
 	return dc.request("GET", path, options...)
 }
 
 // Post makes a POST request to the specified path relative to the base URL.
-// If path is a full http/https URL, it is used directly; other schemes
-// are not treated as absolute (see buildURL).
+// Path resolution follows Request: a full http/https URL is used directly.
 func (dc *DomainClient) Post(path string, options ...RequestOption) (*Result, error) {
 	return dc.request("POST", path, options...)
 }
 
 // Put makes a PUT request to the specified path relative to the base URL.
-// If path is a full http/https URL, it is used directly; other schemes
-// are not treated as absolute (see buildURL).
+// Path resolution follows Request: a full http/https URL is used directly.
 func (dc *DomainClient) Put(path string, options ...RequestOption) (*Result, error) {
 	return dc.request("PUT", path, options...)
 }
 
 // Patch makes a PATCH request to the specified path relative to the base URL.
-// If path is a full http/https URL, it is used directly; other schemes
-// are not treated as absolute (see buildURL).
+// Path resolution follows Request: a full http/https URL is used directly.
 func (dc *DomainClient) Patch(path string, options ...RequestOption) (*Result, error) {
 	return dc.request("PATCH", path, options...)
 }
 
 // Delete makes a DELETE request to the specified path relative to the base URL.
-// If path is a full http/https URL, it is used directly; other schemes
-// are not treated as absolute (see buildURL).
+// Path resolution follows Request: a full http/https URL is used directly.
 func (dc *DomainClient) Delete(path string, options ...RequestOption) (*Result, error) {
 	return dc.request("DELETE", path, options...)
 }
 
 // Head makes a HEAD request to the specified path relative to the base URL.
-// If path is a full http/https URL, it is used directly; other schemes
-// are not treated as absolute (see buildURL).
+// Path resolution follows Request: a full http/https URL is used directly.
 func (dc *DomainClient) Head(path string, options ...RequestOption) (*Result, error) {
 	return dc.request("HEAD", path, options...)
 }
 
 // Options makes an OPTIONS request to the specified path relative to the base URL.
-// If path is a full http/https URL, it is used directly; other schemes
-// are not treated as absolute (see buildURL).
+// Path resolution follows Request: a full http/https URL is used directly.
 func (dc *DomainClient) Options(path string, options ...RequestOption) (*Result, error) {
 	return dc.request("OPTIONS", path, options...)
 }
 
 // Request makes an HTTP request with the specified method and path relative to the base URL.
-// If path is a full http/https URL, it is used directly; other schemes
-// are not treated as absolute (see buildURL).
-// The context parameter allows for timeout and cancellation control.
-// This method makes DomainClient compatible with the Client interface.
+// If path is a full http/https URL, it is used directly; URLs with any other
+// scheme are not treated as absolute and resolve against the base URL like a
+// relative path. The context parameter allows for timeout and cancellation
+// control. Errors follow the Client semantics documented on the DomainClient
+// type. This method makes DomainClient compatible with the Client
+// interface. The Get/Post/Put/Patch/Delete/Head/Options convenience methods
+// share this path resolution.
 func (dc *DomainClient) Request(ctx context.Context, method, path string, options ...RequestOption) (*Result, error) {
 	if err := dc.checkInit(); err != nil {
 		return nil, err
@@ -199,17 +197,27 @@ func (dc *DomainClient) Request(ctx context.Context, method, path string, option
 }
 
 // targetsBaseHost reports whether the fully built URL points at the client's
-// base origin (host:port, case-insensitive). Session headers are
+// base origin (authority: host:port, case-insensitive). Session headers are
 // origin-scoped, so a different port on the same hostname must not receive
-// them either. Unparseable URLs are treated as base-origin: buildURL already
-// validated them, so this only guards against regressions without withholding
-// session state on false alarms.
+// them either. Scheme is compared only in the downgrade direction: an https
+// base must not replay session state (Authorization headers have no Secure
+// -cookie-style scheme check) over a cleartext http URL on the same host,
+// while an http→https upgrade stays matched — that direction only
+// strengthens transport security. Unparseable URLs are treated as
+// base-origin: buildURL already validated them, so this only guards against
+// regressions without withholding session state on false alarms.
 func (dc *DomainClient) targetsBaseHost(fullURL string) bool {
 	u, err := url.Parse(fullURL)
 	if err != nil || u.Host == "" {
 		return true
 	}
-	return strings.EqualFold(u.Host, dc.parsedURL.Host)
+	if !strings.EqualFold(u.Host, dc.parsedURL.Host) {
+		return false
+	}
+	if strings.EqualFold(dc.parsedURL.Scheme, "https") && strings.EqualFold(u.Scheme, "http") {
+		return false // https→http downgrade: session headers must not go out in cleartext
+	}
+	return true
 }
 
 // targetsFinalURL reports whether the response landed on the base origin.
@@ -244,8 +252,8 @@ func (dc *DomainClient) scopedOptions(fullURL string, options []RequestOption) (
 
 // Download downloads a file from the specified path to cfg.FilePath.
 // Response cookies are captured into the session — only when the final
-// response landed on the base origin (result.RequestURL after redirects,
-// see targetsFinalURL). Like Request, session capture is static (see the
+// response landed on the base origin (result.RequestURL after redirects).
+// Like Request, session capture is static (see the
 // DomainClient type doc): request options run exactly once.
 //
 // cfg must be non-nil; cfg.FilePath must be set (ErrEmptyFilePath otherwise).
@@ -346,7 +354,16 @@ func (dc *DomainClient) buildURL(pathStr string) (string, error) {
 	// Clone the cached URL to avoid modifying the original
 	result := *dc.parsedURL
 
-	// Parse pathStr to separate path from query/fragment
+	// Parse pathStr to separate path from query/fragment.
+	// PATH FIDELITY NOTE: joining happens on the DECODED form (url.Parse
+	// hands us parsed.Path with %2F already decoded to "/"), so an encoded
+	// slash inside one segment ("/files/a%2Fb") is rejoined as a SEGMENT
+	// SEPARATOR ("/files/a/b"). Resource identifiers containing literal
+	// slashes are addressed as different resources — callers that need
+	// slash-preserving segments must pass the path pre-joined in a form the
+	// server accepts (or use Client.Request with the full URL, which does
+	// not re-join paths). Traversal defense is unaffected: a decoded ".."
+	// is cleaned by the Join below and scope-checked afterward.
 	parsed, err := url.Parse(pathStr)
 	if err != nil {
 		return "", fmt.Errorf("invalid path %q: %w", pathStr, err)
@@ -411,7 +428,7 @@ func (dc *DomainClient) Domain() string {
 	return dc.domain
 }
 
-// Session returns the underlying SessionManager for advanced session management.
+// Session returns the underlying SessionManager for direct session management.
 // Returns nil if the receiver is nil.
 func (dc *DomainClient) Session() *SessionManager {
 	if dc == nil {
@@ -427,7 +444,8 @@ var _ Client = (*DomainClient)(nil)
 var _ DomainClienter = (*DomainClient)(nil)
 
 // Close closes the underlying HTTP client and releases resources.
-// Returns nil if the receiver or underlying client is nil.
+// Returns nil if the receiver or underlying client is nil; otherwise
+// returns the underlying client's Close error.
 func (dc *DomainClient) Close() error {
 	if dc == nil || dc.client == nil {
 		return nil

@@ -150,6 +150,95 @@ func TestRedirectFactsFor(t *testing.T) {
 	})
 }
 
+// TestInitiatorSite pins the first-hop initiator derivation: a request that
+// declares where it comes from (an Origin header, or a Referer when Origin is
+// absent) must not ship the fetch table's static "same-origin" alongside a
+// contradictory declaration — a header pair no browser emits and a standard
+// bot-detection signal. A request with no declaration keeps the profile's
+// static value untouched.
+func TestInitiatorSite(t *testing.T) {
+	cases := []struct {
+		name   string
+		seed   map[string]string
+		target string
+		want   string // wanted override; "" keeps the POST profile's same-origin
+	}{
+		{
+			name:   "cross-origin Origin",
+			seed:   map[string]string{"Origin": "https://shop.example.com"},
+			target: "https://api.vendor.com/v1/charge",
+			want:   fetchSiteCrossSite,
+		},
+		{
+			name:   "same-site Origin (shared registrable domain)",
+			seed:   map[string]string{"Origin": "https://shop.example.com"},
+			target: "https://api.example.com/v1",
+			want:   fetchSiteSameSite,
+		},
+		{
+			name:   "same-origin Origin with explicit port",
+			seed:   map[string]string{"Origin": "https://app.example.com:8443"},
+			target: "https://app.example.com:8443/submit",
+			want:   fetchSiteSameOrigin,
+		},
+		{
+			name:   "opaque Origin null classifies cross-site",
+			seed:   map[string]string{"Origin": "null"},
+			target: "https://api.vendor.com/",
+			want:   fetchSiteCrossSite,
+		},
+		{
+			name:   "Referer fallback",
+			seed:   map[string]string{"Referer": "https://other.example.net/page"},
+			target: "https://api.example.com/",
+			want:   fetchSiteCrossSite,
+		},
+		{
+			name:   "no declaration keeps profile value",
+			seed:   nil,
+			target: "https://api.vendor.com/",
+			want:   "",
+		},
+		{
+			name:   "unparseable Origin ignored",
+			seed:   map[string]string{"Origin": "://not-a-url"},
+			target: "https://api.vendor.com/",
+			want:   "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.target, nil)
+			for k, v := range tc.seed {
+				req.Header.Set(k, v)
+			}
+
+			facts := redirectFactsFor(req)
+			if facts.hop {
+				t.Fatal("first-hop request classified as a redirect hop")
+			}
+
+			// Full pipeline: facts computed before the profile pass, the
+			// override applied after it (mirrors Adapter.RoundTrip's order).
+			h := ehttp.Header{}
+			for k, v := range tc.seed {
+				h[k] = []string{v}
+			}
+			applyProfileHeaders(&h, http.MethodPost, chrome152Desktop, osWindows)
+			applyRedirectOverrides(&h, facts)
+
+			want := tc.want
+			if want == "" {
+				want = "same-origin" // the POST table's static value
+			}
+			if got := wire(h, "Sec-Fetch-Site"); got != want {
+				t.Errorf("Sec-Fetch-Site = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // TestTableMethodFor pins the table selection: the request's own method,
 // except GET hops of a fetch chain (a 301/302/303 downgrade) keep the
 // fetch-style POST tables.

@@ -57,33 +57,33 @@ func TestCloneHeader(t *testing.T) {
 
 func TestQueryBuilder(t *testing.T) {
 	t.Run("GetAndReturn", func(t *testing.T) {
-		sb := getQueryBuilder()
+		sb := getTextBuffer()
 		sb.WriteString("test")
-		putQueryBuilder(sb)
+		putTextBuffer(sb, maxTextBufferCap)
 
-		sb2 := getQueryBuilder()
+		sb2 := getTextBuffer()
 		if sb2.Len() != 0 {
 			t.Error("Reused builder should be reset")
 		}
-		putQueryBuilder(sb2)
+		putTextBuffer(sb2, maxTextBufferCap)
 	})
 
 	t.Run("PutNil", func(t *testing.T) {
-		putQueryBuilder(nil) // should not panic
+		putTextBuffer(nil, maxTextBufferCap) // should not panic
 	})
 
 	t.Run("OversizeNotPooled", func(t *testing.T) {
-		sb := getQueryBuilder()
+		sb := getTextBuffer()
 		sb.Grow(5000)
 		sb.WriteString(strings.Repeat("x", 5000))
-		putQueryBuilder(sb) // should discard
+		putTextBuffer(sb, maxTextBufferCap) // should discard
 	})
 
 	t.Run("poisoned pools fall back to fresh values", func(t *testing.T) {
 		// Wrong-typed entries exercise the !ok fallback branches of
-		// getHTTPHeader and getQueryBuilder.
+		// getHTTPHeader and getTextBuffer.
 		httpHeaderPool.Put(new(int)) // wrong type, pointer-like for SA6002
-		queryBuilderPool.Put(42)     //nolint:staticcheck // intentional wrong-type poisoning
+		textBufferPool.Put(42)       //nolint:staticcheck // intentional wrong-type poisoning
 
 		h := getHTTPHeader()
 		if h == nil {
@@ -92,12 +92,12 @@ func TestQueryBuilder(t *testing.T) {
 		h.Set("X-Test", "v") // must be usable
 		putHTTPHeader(h)
 
-		qb := getQueryBuilder()
+		qb := getTextBuffer()
 		if qb == nil {
-			t.Fatal("getQueryBuilder returned nil from poisoned pool")
+			t.Fatal("getTextBuffer returned nil from poisoned pool")
 		}
 		qb.WriteString("ok")
-		putQueryBuilder(qb)
+		putTextBuffer(qb, maxTextBufferCap)
 	})
 }
 
@@ -426,7 +426,7 @@ func TestReleaseRequest_NilIsNoOp(t *testing.T) {
 }
 
 // TestTransferHeaders_OwnershipContract validates the header ownership-transfer
-// contract (client.go:387): TransferHeaders returns the map and severs the
+// contract (response.go:939): TransferHeaders returns the map and severs the
 // Response's reference, so a second call returns nil. This avoids a redundant
 // clone when the public layer takes ownership of response headers.
 func TestTransferHeaders_OwnershipContract(t *testing.T) {
@@ -447,7 +447,7 @@ func TestTransferHeaders_OwnershipContract(t *testing.T) {
 }
 
 // TestTransferRequestHeaders_OwnershipContract mirrors the above for request
-// headers (client.go:394).
+// headers (response.go:946).
 func TestTransferRequestHeaders_OwnershipContract(t *testing.T) {
 	t.Parallel()
 	resp := &Response{requestHeaders: http.Header{"Authorization": []string{"Bearer x"}}}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,7 +235,7 @@ func TestConstructorHostileInputsDoNotPanic(t *testing.T) {
 // transport activity in engine.Request.
 func hostileOptions() []RequestOption {
 	return []RequestOption{
-		nil, // skipped by design (panic_safety_test.go pins the wire path)
+		nil, // skipped by design (TestRequestNilOptionIsSkipped below pins the wire path)
 		WithHeader("", ""),
 		WithHeaderMap(nil),
 		WithUserAgent(""),
@@ -408,5 +409,85 @@ func TestRequestNilOptionIsSkipped(t *testing.T) {
 	}
 	if result.StatusCode() != http.StatusOK {
 		t.Errorf("status = %d, want 200", result.StatusCode())
+	}
+}
+
+// TestResultNilCookieElementsDoNotPanic pins that Result cookie accessors
+// tolerate nil *http.Cookie elements. Hand-built Results are blessed for
+// tests/mocks (see the Result doc), and a pre-sized make([]*http.Cookie, n)
+// naturally carries nil elements that client-produced Results never do.
+func TestResultNilCookieElementsDoNotPanic(t *testing.T) {
+	r := &Result{
+		Response: &ResponseInfo{Cookies: []*http.Cookie{nil, {Name: "real", Value: "v"}, nil}},
+		Request:  &RequestInfo{Cookies: []*http.Cookie{nil}},
+	}
+
+	if got := r.GetCookie("real"); got == nil || got.Value != "v" {
+		t.Errorf("GetCookie(%q) = %v, want the real cookie", "real", got)
+	}
+	if r.GetCookie("missing") != nil {
+		t.Error("GetCookie(missing) should be nil")
+	}
+	if !r.HasCookie("real") {
+		t.Error("HasCookie(real) = false, want true")
+	}
+	if r.HasCookie("missing") {
+		t.Error("HasCookie(missing) = true, want false")
+	}
+	if r.GetRequestCookie("anything") != nil {
+		t.Error("GetRequestCookie returned a match on an all-nil slice")
+	}
+	if r.HasRequestCookie("anything") {
+		t.Error("HasRequestCookie = true, want false")
+	}
+}
+
+// TestTimeoutMiddlewareNilContext pins that TimeoutMiddleware does not panic
+// when both the chain ctx and the request's context are nil: the engine
+// tolerates a nil ctx, but context.WithTimeout panics on a nil parent, so the
+// middleware must fall back to context.Background() and still apply the
+// deadline.
+func TestTimeoutMiddlewareNilContext(t *testing.T) {
+	mw := TimeoutMiddleware(&TimeoutMiddlewareConfig{Duration: 5 * time.Second})
+	handler := mw(func(ctx context.Context, req RequestMutator) (ResponseMutator, error) {
+		if ctx == nil {
+			t.Error("final handler received a nil ctx")
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("final handler ctx has no deadline; the timeout was lost")
+		}
+		return nil, nil
+	})
+
+	engineReq := engine.AcquireRequest()
+	defer engine.ReleaseRequest(engineReq)
+	if engineReq.Context() != nil {
+		t.Fatal("precondition: fresh engine request should carry no context")
+	}
+
+	assertNoPanic(t, "TimeoutMiddleware nil ctx", func() {
+		_, _ = handler(nil, engineReq)
+	})
+}
+
+// TestNewWithPanickingMiddlewareConstructor pins that a middleware factory
+// panicking during the construction-time wrapping pass is converted to an
+// error by New, not propagated as a panic: buildMiddlewareChain is the only
+// request-related code that runs outside the request-path recover nets.
+func TestNewWithPanickingMiddlewareConstructor(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Middleware.Middlewares = []MiddlewareFunc{
+		func(next Handler) Handler { panic("middleware bug at construction") },
+	}
+
+	client, err := New(cfg)
+	if err == nil {
+		if client != nil {
+			_ = client.Close()
+		}
+		t.Fatal("New() should fail for a panicking middleware constructor, got nil error")
+	}
+	if !strings.Contains(err.Error(), "panic recovered") {
+		t.Errorf("error should carry the panic marker, got: %v", err)
 	}
 }

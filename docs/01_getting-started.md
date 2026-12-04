@@ -223,24 +223,28 @@ result, err := client.Get(url,
 HTTPC supports all standard HTTP methods:
 
 ```go
-// Through client instance
+// Through client instance (each form is a standalone alternative)
 result, err := client.Put(url, httpc.WithJSON(data))
-result, err := client.Patch(url, httpc.WithJSON(data))
-result, err := client.Delete(url)
-result, err := client.Head(url)
-result, err := client.Options(url)
+// or:
+result, err = client.Patch(url, httpc.WithJSON(data))
+// or:
+result, err = client.Delete(url)
+// or:
+result, err = client.Head(url)
+// or:
+result, err = client.Options(url)
 
 // Low-level Request method with full control
-result, err := client.Request(ctx, "DELETE", url,
+result, err = client.Request(ctx, "DELETE", url,
     httpc.WithBearerToken(token),
 )
 
 // Package-level functions (use default client)
-result, err := httpc.Put(url, httpc.WithJSON(data))
-result, err := httpc.Delete(url)
+result, err = httpc.Put(url, httpc.WithJSON(data))
+result, err = httpc.Delete(url)
 
 // Package-level Request with full control
-result, err := httpc.Request(ctx, "DELETE", url,
+result, err = httpc.Request(ctx, "DELETE", url,
     httpc.WithBearerToken(token),
 )
 ```
@@ -533,7 +537,7 @@ Now that you understand the basics, explore these guides:
 
 - **[Request Options](03_request-options.md)** - Complete reference for all request options
 - **[Configuration](02_configuration.md)** - Client configuration and presets
-- **[Domain Client](../examples/12_domain_client.go)** - Domain-specific client with session management
+- **[Domain Client](../examples/12_domain_client/main.go)** - Domain-specific client with session management
 - **[Error Handling](04_error-handling.md)** - Advanced error handling patterns
 - **[Redirects](05_redirects.md)** - Handle HTTP redirects
 - **[Cookie Management](06_cookie-api.md)** - Automatic and manual cookie handling

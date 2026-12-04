@@ -37,7 +37,7 @@ resp, err := client.Get(url,
 
 **Key Concepts:**
 - Options are applied in order
-- Later options can override earlier ones
+- Later options can override earlier ones — with one exception: the routing options (`WithProxy`, `WithSystemProxy`, `WithTLSFingerprint`) are first-wins among their own kind (see [Package-Level Routing Options](#package-level-routing-options))
 - Options are reusable across requests
 - All options are optional (sensible defaults apply)
 
@@ -102,6 +102,53 @@ resp, err := client.Get(url,
     httpc.WithBasicAuth("username", "password"),
 )
 ```
+
+### Dynamic Auth (WithAuthFunc)
+
+`WithAuthFunc` runs a hook before the request is built and again on every
+retry attempt — the escape hatch for schemes the built-ins do not cover
+(HMAC signatures, AWS SigV4, time-based tokens). The hook receives the
+request's context and mutator; a `WithOnRequest` that also writes
+`Authorization` wins (it runs after).
+
+```go
+resp, err := client.Get(url,
+    httpc.WithAuthFunc(func(ctx context.Context, req httpc.RequestMutator) error {
+        req.SetHeader("Authorization", "Bearer "+mintToken(ctx))
+        return nil
+    }),
+)
+```
+
+Semantics: the closure is not captured into Session/DomainClient state;
+cross-origin redirects strip `Authorization` exactly as for static auth
+options.
+
+### Digest Authentication (RFC 7616)
+
+httpc ships stateless Digest helpers — the two-step challenge/response flow
+is driven by your code (the library does not track nonce counts):
+
+```go
+// 1. Draw the challenge (expect a 401).
+var challenge httpc.DigestChallenge
+client.Get(url, httpc.WithOnResponse(func(resp httpc.ResponseMutator) error {
+    challenge, _ = httpc.ParseWWWAuthenticate(resp.Headers().Get("WWW-Authenticate"))
+    return nil
+}))
+
+// 2. Answer it on the follow-up request.
+cnonce, _ := httpc.NewDigestCNonce()
+auth, err := httpc.BuildDigestAuthorization(challenge, "user", "pass",
+    "GET", "/protected", cnonce, 1)
+if err != nil { /* unknown algorithm, auth-int-only qop, ... */ }
+client.Get(url, httpc.WithHeader("Authorization", auth))
+```
+
+Supported algorithms: MD5 (default), MD5-sess, SHA-256, SHA-256-sess;
+`qop=auth` and the legacy no-qop form; `auth-int` (body hashing) is
+rejected. `ParseWWWAuthenticate` handles comma-separated multi-challenge
+headers and quoted-string escaping.
 
 ### API Key
 
@@ -257,6 +304,30 @@ resp, err := client.Post(url,
 )
 ```
 
+### Streamed Uploads (constant memory)
+
+`WithFile` buffers the whole file in memory. For large uploads, stream
+instead — content is read at send time and never buffered:
+
+```go
+// From disk: exact Content-Length, 307/308 redirect replay, retry-safe
+// (each attempt re-opens the file). The filename defaults to the file's
+// base name; a file that changes size between build and send fails the
+// request instead of uploading truncated content.
+resp, err := client.Post(url, httpc.WithFileFromPath("file", "/data/movie.mp4"))
+
+// From any io.Reader: sent chunked (no Content-Length). Single-shot —
+// 307/308 redirects are returned unfollowed, and enabling retries on the
+// request fails fast with an actionable error (use WithFileFromPath for
+// retryable uploads).
+resp, err := client.Post(url,
+    httpc.WithFileStream("file", "report.csv", bigReader))
+```
+
+Streamed parts merge with `WithFormData`/`WithFile` like `WithFile` does
+(fields, then buffered files, then streamed parts); a field name used by a
+buffered file cannot be reused by a stream and vice versa.
+
 ### Multiple Files with Form Fields
 
 ```go
@@ -317,8 +388,11 @@ result, err := httpc.Post("https://example.com/upload",
 )
 ```
 
-> **Security:** `WithBody(io.Reader)` **bypasses request-body-size validation**.
-> Wrap untrusted readers with `io.LimitReader` to enforce a cap:
+> **Security:** when `Security.MaxRequestBodySize > 0`, `io.Reader` bodies are
+> enforced at send time by a counting reader that aborts the transfer once the
+> limit is crossed (the pre-send validator can only size known body types).
+> The default limit is 0 — no limit; wrap untrusted readers with
+> `io.LimitReader` or set the config limit to enforce a cap:
 > `httpc.WithBody(io.LimitReader(reader, 10<<20))` limits the body to 10 MB.
 
 > **Response side:** regular `Get` / `Post` always buffer the full response
@@ -399,7 +473,7 @@ configuration is unchanged:
 | `WithTimeout(d)` | `Config.Timeouts.Request` — `d` must be > 0 (zero returns `ErrInvalidTimeout`; use `WithNoTimeout()` to disable the timeout for this request) |
 | `WithMaxRetries(n)` | `Config.Retry.MaxRetries` |
 | `WithFollowRedirects(b)` | `Config.Security.FollowRedirects` |
-| `WithMaxRedirects(n)` | `Config.Security.MaxRedirects` |
+| `WithMaxRedirects(n)` | `Config.Security.MaxRedirects` — per-request `n` = 0 disables following; the config-level 0 means "not configured" (default 10) |
 | `WithContext(ctx)` | the client's default background context |
 
 All other options (headers, body, query, auth, cookies, callbacks) are request-only
@@ -437,7 +511,9 @@ resp, err := client.Get(url,
 
 By default, HTTPC blocks connections to private/reserved IP ranges (SSRF protection).
 Use `WithAllowPrivateIPs` to override this for a single request — for example, to reach
-a localhost development server or internal service without relaxing the entire client:
+a localhost development server or internal service without relaxing the entire client.
+Clients built with `Security.DisablePerRequestSSRFOverride=true` ignore this option in
+both directions (the client's configured stance always applies):
 
 ```go
 // Client uses secure defaults (AllowPrivateIPs=false)
@@ -648,9 +724,11 @@ result, err = client.Post(url, httpc.WithBody(data, httpc.BodyMultipart))
 
 > **Note:** Only one `WithBody` (or body-setting option like `WithJSON`/`WithXML`)
 > should be used per request. If multiple are passed, the last one wins —
-> except `WithFile`, which **merges** into an existing `*FormData` body (a file
-> with the same field name overwrites the previous one) and only replaces the
-> body if none was set.
+> except `WithFile`/`WithFileStream`/`WithFileFromPath`, which **merge** into
+> an existing `*FormData` body (a buffered file with the same field name
+> overwrites the previous one; stream field names must be unique and cannot
+> collide with buffered file field names). If no form body exists yet, they
+> create one — replacing any earlier non-form body (e.g. a prior `WithJSON`).
 
 **Auto-detection rules:**
 - `string` → text/plain; charset=utf-8
@@ -690,8 +768,8 @@ result, err = client.Post(url, httpc.WithBody(data, httpc.BodyMultipart))
 | `WithCookieString(cookieStr)`    | Parse cookie string  | `WithCookieString("a=1; b=2")`          |
 | `WithSecureCookie(cfg)`          | Cookie security      | `WithSecureCookie(httpc.StrictCookieSecurityConfig())` |
 | `WithFollowRedirects(follow)`    | Redirect policy      | `WithFollowRedirects(false)`            |
-| `WithMaxRedirects(n)`            | Max redirects        | `WithMaxRedirects(5)`                   |
-| `WithAllowPrivateIPs(allow)`     | Per-request SSRF override | `WithAllowPrivateIPs(true)`        |
+| `WithMaxRedirects(n)`            | Max redirects (0 disables following for this request) | `WithMaxRedirects(0)`                   |
+| `WithAllowPrivateIPs(allow)`     | Per-request SSRF override (ignored when the client sets `Security.DisablePerRequestSSRFOverride`) | `WithAllowPrivateIPs(true)`        |
 | `WithProxy(url)`                 | Route through an explicit proxy (package-level functions only) | `WithProxy("http://127.0.0.1:7890")` |
 | `WithSystemProxy()`              | Route through the system proxy (package-level functions only) | `WithSystemProxy()` |
 | `WithTLSFingerprint(preset)`     | Route through a browser fingerprint client (package-level functions only) | `WithTLSFingerprint("chrome")` |

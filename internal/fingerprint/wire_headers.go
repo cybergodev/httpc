@@ -25,29 +25,57 @@ import (
 // wireHeaders returns the header map the fingerprint transport writes for one
 // request: every non-magic header from the fork request map, with the two
 // magic order keys (Header-Order: / PHeader-Order:) dropped. The copy is
-// defensive: the engine's Result retains the reported map independently of
-// the per-trip fork map (prepareWireRequest clones the engine request — and
+// defensive: the engine's Result retains the reported map independently of the
+// per-trip fork map (prepareWireRequest clones the engine request — and
 // therefore the fork map — fresh for every round trip, retries included).
 func wireHeaders(h ehttp.Header) http.Header {
 	if h == nil {
 		return nil
 	}
 
-	out := make(http.Header, len(h))
+	// Count pass over the non-magic entries only: the order keys' value lists
+	// (~25 header names + 4 pseudo-headers per profile) are dropped here
+	// rather than cloned-then-deleted, so the shared backing array is sized
+	// for the reported headers alone.
+	entries := 0
+	totalValues := 0
 	for k, v := range h {
 		if k == ehttp.HeaderOrderKey || k == ehttp.PHeaderOrderKey {
 			continue
 		}
-		out[k] = cloneHeaderValues(v)
+		entries++
+		totalValues += len(v)
 	}
-	return out
-}
 
-// cloneHeaderValues copies one header's value slice so the reconstructed map
-// owns its backing arrays.
-func cloneHeaderValues(v []string) []string {
-	if len(v) == 0 {
-		return nil
+	dst := make(http.Header, entries)
+
+	// make with zero length allocates nothing (runtime zerobase), so an
+	// all-empty map falls through to the fill loop, which must still record
+	// its keys with nil values (pinned by TestWireHeaders).
+	allValues := make([]string, totalValues)
+	valueIdx := 0
+	for k, v := range h {
+		if k == ehttp.HeaderOrderKey || k == ehttp.PHeaderOrderKey {
+			continue
+		}
+		switch len(v) {
+		case 0:
+			dst[k] = nil
+		case 1:
+			allValues[valueIdx] = v[0]
+			// Cap-1 window (3-index slice): a 2-index window's cap would reach
+			// into the neighboring header's values, so appending to this entry
+			// could clobber another header.
+			dst[k] = allValues[valueIdx : valueIdx+1 : valueIdx+1]
+			valueIdx++
+		default:
+			endIdx := valueIdx + len(v)
+			// 3-index window for the same reason as the single-value case.
+			window := allValues[valueIdx:endIdx:endIdx]
+			copy(window, v)
+			dst[k] = window
+			valueIdx = endIdx
+		}
 	}
-	return append([]string(nil), v...)
+	return dst
 }

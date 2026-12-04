@@ -43,7 +43,11 @@ const (
 	ErrorTypeResponseRead ErrorType = engine.ErrorTypeResponseRead
 	// ErrorTypeTransport indicates an HTTP transport-level error.
 	ErrorTypeTransport ErrorType = engine.ErrorTypeTransport
-	// ErrorTypeRetryExhausted indicates all retry attempts have been exhausted.
+	// ErrorTypeRetryExhausted indicates the retry budget was exhausted: the
+	// terminal error carries this type and wraps the LAST attempt's
+	// classified error (Timeout, Network, …) as its Cause — errors.Is/As
+	// still reach it. Attempts is the total attempts made; IsRetryable()
+	// is false.
 	ErrorTypeRetryExhausted ErrorType = engine.ErrorTypeRetryExhausted
 	// ErrorTypeTLS indicates a TLS handshake or protocol error.
 	ErrorTypeTLS ErrorType = engine.ErrorTypeTLS
@@ -72,7 +76,10 @@ var (
 	ErrInvalidHeader = errors.New("invalid header")
 
 	// ErrInvalidTimeout is returned when timeout is negative or exceeds limits.
-	// Timeout must be between 0 and 30 minutes.
+	// Scope-dependent: at the CONFIG level (Timeouts.Request) 0 is valid and
+	// means "no timeout", so the accepted range is [0, 30min]; the per-request
+	// WithTimeout additionally rejects 0 ("zero is not a valid request timeout
+	// — use WithNoTimeout"), making its accepted range (0, 30min].
 	ErrInvalidTimeout = errors.New("invalid timeout")
 
 	// ErrInvalidRetry is returned when retry configuration is invalid.
@@ -115,8 +122,10 @@ var (
 	// Check response.RawBody before calling Unmarshal() or other parsing methods.
 	ErrResponseBodyEmpty = errors.New("response body is empty")
 
-	// ErrResponseBodyTooLarge is returned when response body exceeds size limit.
-	// Increase MaxResponseBodySize in Config or reduce response size.
+	// ErrResponseBodyTooLarge is returned by Result.Unmarshal when the body
+	// exceeds the fixed 50MB JSON limit — not governed by
+	// Config.MaxResponseBodySize. Stream such bodies via Download or read
+	// RawBody directly.
 	ErrResponseBodyTooLarge = errors.New("response body too large")
 
 	// ErrStreamBodyRequiresDownload is returned when WithStreamBody is used

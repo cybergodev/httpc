@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -60,8 +61,8 @@ func TestReadBody_TruncatedBodyIsError(t *testing.T) {
 		t.Fatal("expected error for truncated response body, got nil")
 	}
 
-	// A declared length above maxBufferSize (512KB) exercises the buffered
-	// slow path and must keep failing as before.
+	// A declared length above the old 512KB fast-path ceiling (now covered by
+	// the direct pre-sized read) must keep failing as before when truncated.
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "1048576")
 		w.WriteHeader(http.StatusOK)
@@ -140,14 +141,25 @@ func TestReleaseResponseNilSafe(t *testing.T) {
 	ReleaseResponse(nil)
 	ReleaseResponse(&Response{})
 
-	// Normal release zeroes the response in place (folded in from the former
+	// Normal release arms the guard and hands the object to the pool with its
+	// data intact — zeroing happens on the take side (getResponse), keeping
+	// the released flag set for the object's entire pooled lifetime (see the
+	// windowless-guard note in ReleaseResponse; folded in from the former
 	// standalone TestReleaseResponse in coverage_test.go).
 	resp := &Response{}
 	resp.SetStatusCode(200)
 	resp.SetBody("test")
 	ReleaseResponse(resp)
-	if resp.StatusCode() != 0 {
-		t.Error("Expected zeroed response after release")
+	if !resp.released.Load() {
+		t.Error("Expected released flag set after release")
+	}
+
+	// The take side owns the zeroing: any object handed out by getResponse
+	// must not leak the previous user's data.
+	resp3 := getResponse()
+	defer ReleaseResponse(resp3)
+	if resp3.StatusCode() != 0 {
+		t.Error("Expected zeroed response from pool get")
 	}
 
 	resp2 := getResponse()
@@ -579,5 +591,89 @@ func TestStreamingBody_ExceedsLimit(t *testing.T) {
 	}
 	if len(read) > 1001 { // limit + the one over-read byte
 		t.Errorf("Read %d bytes, want at most limit+1", len(read))
+	}
+}
+
+// TestReleaseResponse_DoubleReleaseIsNoOp pins the released-flag guard: a
+// contract-violating second release must not Put the object into the pool
+// twice — that would hand the same pointer to two concurrent requests, whose
+// field writes would alias each other.
+func TestReleaseResponse_DoubleReleaseIsNoOp(t *testing.T) {
+	resp := getResponse()
+	resp.SetStatusCode(200)
+	ReleaseResponse(resp)
+	ReleaseResponse(resp) // must be a no-op
+
+	// Two successive gets must never return the same pointer: with the guard
+	// missing, the pool held the released object twice and both gets would
+	// alias it.
+	a := getResponse()
+	b := getResponse()
+	defer ReleaseResponse(a)
+	defer ReleaseResponse(b)
+	if a == b {
+		t.Fatal("double release put one object into the pool twice: two gets returned the same pointer")
+	}
+}
+
+// TestReleaseResponse_ConcurrentDoubleRelease stresses the windowless guard:
+// the pre-fix zero-and-re-arm sequence let a second release slip through
+// between the zeroing and the re-arm and Put the same pointer twice (one
+// object handed to two concurrent requests). Iterations can't deterministically
+// hit the scheduling window; the released-flag invariant and the final
+// distinct-pointer drain still pin the contract, and -race covers the field
+// accesses between the two releasers.
+func TestReleaseResponse_ConcurrentDoubleRelease(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		resp := getResponse()
+		resp.SetStatusCode(200)
+		resp.SetBody("payload")
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for g := 0; g < 2; g++ {
+			go func() {
+				defer wg.Done()
+				ReleaseResponse(resp)
+			}()
+		}
+		wg.Wait()
+
+		if !resp.released.Load() {
+			t.Fatalf("iteration %d: released flag not set after concurrent releases", i)
+		}
+	}
+
+	a := getResponse()
+	b := getResponse()
+	defer ReleaseResponse(a)
+	defer ReleaseResponse(b)
+	if a == b {
+		t.Fatal("pool poisoned by concurrent releases: two gets returned the same pointer")
+	}
+}
+
+// TestStreamBodyReader_ConcurrentReadClose pins the mu discipline between
+// Read and Close: a Close racing a Read must not pool the limit reader while
+// it is still in use — the pre-fix check-then-use window let a third request
+// reuse the reader mid-Read and read another response's bytes. Under -race
+// the unlocked interleaving reports the data race on the pooled reader's
+// fields directly.
+func TestStreamBodyReader_ConcurrentReadClose(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		source := &countingReadCloser{inner: strings.NewReader("streaming payload for the concurrent close test")}
+		s := &streamBodyReader{reader: getLimitReader(source, 1024), source: source}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = s.Read(make([]byte, 16))
+		}()
+		go func() {
+			defer wg.Done()
+			_ = s.Close()
+		}()
+		wg.Wait()
 	}
 }

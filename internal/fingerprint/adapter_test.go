@@ -12,12 +12,16 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	ehttp "github.com/bogdanfinn/fhttp"
+	tls_client "github.com/bogdanfinn/tls-client"
 	utls "github.com/bogdanfinn/utls"
 
 	"github.com/cybergodev/httpc/internal/connection"
+	"github.com/cybergodev/httpc/internal/validation"
 )
 
 // TestBackendForAfterClose verifies the post-Close guard: a request racing
@@ -450,6 +454,19 @@ func TestToStdResponse_FullFieldParity(t *testing.T) {
 	if origReq.Header.Get("User-Agent") != "httpc/1.0" {
 		t.Errorf("original request headers mutated: %v", origReq.Header)
 	}
+	// The redirect-chain link must pass through: redirectFactsFor walks
+	// reportReq.Response.Request hops to classify multi-hop fetch chains, so
+	// a dropped Response field misclassifies every hop after the next one.
+	prev := &http.Response{Request: origReq}
+	chainReq, _ := http.NewRequest(http.MethodPost, "https://example.com/login", nil)
+	chainReq.Response = prev
+	chainResp := toStdResponse(forkResp, chainReq, forkReqHeaders)
+	if chainResp.Request.Response != prev {
+		t.Error("report request lost the Response chain link")
+	}
+	if chainResp.Request.Response.Request != origReq {
+		t.Error("Response chain link does not resolve to the original request")
+	}
 }
 
 // TestToStdResponse_MinimalFields pins the zero-value conversion.
@@ -482,8 +499,8 @@ func TestAdapterRoundTrip_NilURL(t *testing.T) {
 // TestBackendFor_UnsupportedProxyScheme pins the per-proxy construction
 // error chain: backendFor → newBackend → newTransportBackend →
 // newProxyDialerFactory rejects an unsupported scheme and the error surfaces to
-// the caller (not a panic, no cache entry). http, https, socks4/4a and
-// socks5/5h are all supported, so the probe uses a scheme no dialer knows.
+// the caller (not a panic, no cache entry). http, https and socks5/5h are
+// supported, so the probe uses schemes no dialer knows.
 func TestBackendFor_UnsupportedProxyScheme(t *testing.T) {
 	a := NewAdapter(Config{PresetName: "chrome"})
 	if a.baseErr != nil {
@@ -499,8 +516,12 @@ func TestBackendFor_UnsupportedProxyScheme(t *testing.T) {
 			t.Errorf("error should name the proxy scheme, got: %v", err)
 		}
 	}
-	if len(a.perProxy) != 0 {
-		t.Errorf("failed backend must not be cached, got %d entries", len(a.perProxy))
+	var cached int
+	if m := a.perProxy.Load(); m != nil {
+		cached = len(*m)
+	}
+	if cached != 0 {
+		t.Errorf("failed backend must not be cached, got %d entries", cached)
 	}
 
 	// The supported schemes must construct cleanly (no dial happens here).
@@ -643,9 +664,15 @@ func TestPreflightSSRF(t *testing.T) {
 	})
 
 	t.Run("unresolvable hostname fails fast", func(t *testing.T) {
-		// The .invalid TLD is reserved to never resolve (RFC 6761): the
-		// pre-flight surfaces the resolver failure instead of passing it on.
+		// The pre-flight must surface a resolver failure, not pass the request
+		// on. The lookup is injected (RFC 6761's .invalid is not relied on):
+		// a fake-ip DNS (VPN/TUN stacks answer NXDOMAIN with a synthetic IP)
+		// would otherwise resolve the reserved name and flip the test on
+		// machines where one is active.
 		a := newAdapter(false)
+		a.cfg.DNSLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return nil, fmt.Errorf("no such host %q", host)
+		}
 		req := newReq("http://no-such-host.invalid/x")
 		if err := a.preflightSSRF(req); err == nil {
 			t.Error("unresolvable hostname should fail the pre-flight")
@@ -657,6 +684,44 @@ func TestPreflightSSRF(t *testing.T) {
 		req := newReq("http:///x")
 		if err := a.preflightSSRF(req); err == nil {
 			t.Error("empty host must be rejected")
+		}
+	})
+
+	t.Run("IDN hostname resolved via punycode form", func(t *testing.T) {
+		// Resolvers reject raw Unicode labels; the pre-flight must convert
+		// like net/http at dial time, or every IDN target fails here while
+		// the direct (non-fingerprint) path serves it.
+		a := newAdapter(false)
+		a.cfg.DNSLookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
+			if host != "xn--mnchen-3ya.example" {
+				return nil, fmt.Errorf("unexpected lookup host %q", host)
+			}
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		}
+		req := newReq("http://münchen.example/x")
+		if err := a.preflightSSRF(req); err != nil {
+			t.Errorf("punycode-converted IDN should resolve and pass: %v", err)
+		}
+	})
+
+	t.Run("opt-in resolve cache collapses repeat lookups", func(t *testing.T) {
+		a := newAdapter(false)
+		calls := 0
+		a.cfg.DNSLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			calls++
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		}
+		cache := validation.NewResolveCache(time.Minute, 16)
+		a.cfg.ResolveCache = cache
+
+		req := newReq("http://repeat.example.com/x")
+		for range 3 {
+			if err := a.preflightSSRF(req); err != nil {
+				t.Fatalf("cached preflight: %v", err)
+			}
+		}
+		if calls != 1 {
+			t.Errorf("lookups = %d, want 1 (cache must absorb repeats)", calls)
 		}
 	})
 }
@@ -672,5 +737,161 @@ func TestPreflightSSRF_PublicServer(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
 	if err := a.preflightSSRF(req); err != nil {
 		t.Fatalf("allowed target should pass pre-flight: %v", err)
+	}
+}
+
+// ============================================================================
+// ADAPTER BODY LIFECYCLE — error-path closes, double-close, success ownership
+// (from the former adapter_body_test.go)
+// ============================================================================
+
+// closeTrackingReader records Close calls on the request body.
+type closeTrackingReader struct {
+	r    io.Reader
+	seen *bool
+}
+
+func (c *closeTrackingReader) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *closeTrackingReader) Close() error               { *c.seen = true; return nil }
+
+// countingCloser records the number of Close calls (not just a bool) so tests
+// can assert exactly-once semantics.
+type countingCloser struct {
+	closes *atomic.Int64
+}
+
+func (c *countingCloser) Read(p []byte) (int, error) { return 0, io.EOF }
+func (c *countingCloser) Close() error               { c.closes.Add(1); return nil }
+
+// stubDoClient stubs the tls-client interface with a Do func; the embedded
+// nil interface panics on any other method, which no test here calls.
+type stubDoClient struct {
+	tls_client.HttpClient
+	do func(req *ehttp.Request) (*ehttp.Response, error)
+}
+
+func (s *stubDoClient) Do(req *ehttp.Request) (*ehttp.Response, error) { return s.do(req) }
+
+// RoundTripper contract: the transport owns the request body, and net/http
+// does not close it when a custom RoundTripper errors. Every early-error
+// arm of Adapter.RoundTrip (here: the SSRF pre-flight) must close it, or a
+// caller-supplied io.ReadCloser (an *os.File via WithBody) leaks a handle
+// until the GC finalizer runs.
+func TestAdapterRoundTrip_EarlyErrorClosesBody(t *testing.T) {
+	a := NewAdapter(Config{PresetName: "chrome"}) // AllowPrivateIPs unset
+
+	closed := false
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:1/x",
+		&closeTrackingReader{r: strings.NewReader("body"), seen: &closed})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.RoundTrip(req); err == nil {
+		t.Fatal("expected SSRF rejection of the loopback target")
+	}
+	if !closed {
+		t.Error("request body not closed on the early-error path")
+	}
+}
+
+// backendRoundTrip harness: one backend whose tls-client is a stub.
+func backendWithStub(do func(*ehttp.Request) (*ehttp.Response, error)) *backend {
+	return &backend{client: &stubDoClient{do: do}}
+}
+
+func forkReqWithBody(body io.ReadCloser) *ehttp.Request {
+	return &ehttp.Request{
+		Method: ehttp.MethodPost,
+		Header: make(ehttp.Header),
+		URL:    &url.URL{Scheme: "https", Host: "host.example.com", Path: "/p"},
+		Body:   body,
+	}
+}
+
+// TestBackendRoundTrip_ErrorClosesBody pins the pre-transport error leak:
+// tls-client does NOT close the request body on errors raised before its
+// inner transport runs (first-dial failures — connection refused, DNS, TLS
+// verification, cert pinning, SSRF dial rejection, proxy CONNECT failure),
+// and nothing above the adapter closes a custom RoundTripper's error return
+// either. backend.RoundTrip must close it, or an *os.File body leaks a
+// descriptor per failed attempt.
+func TestBackendRoundTrip_ErrorClosesBody(t *testing.T) {
+	var closes atomic.Int64
+	b := backendWithStub(func(*ehttp.Request) (*ehttp.Response, error) {
+		return nil, errors.New("simulated pre-transport dial failure")
+	})
+
+	if _, err := b.RoundTrip(forkReqWithBody(&countingCloser{closes: &closes})); err == nil {
+		t.Fatal("stubbed Do should fail")
+	}
+	if n := closes.Load(); n != 1 {
+		t.Errorf("body closed %d times on error, want exactly 1", n)
+	}
+}
+
+// TestBackendRoundTrip_DoubleCloseIsOnce pins the idempotence that makes the
+// unconditional error-path close safe: tls-client DOES close the body on its
+// post-send error paths, so backend.RoundTrip's own close must not deliver a
+// second Close to the underlying reader (pooled body readers must return to
+// their pool exactly once).
+func TestBackendRoundTrip_DoubleCloseIsOnce(t *testing.T) {
+	var closes atomic.Int64
+	b := backendWithStub(func(req *ehttp.Request) (*ehttp.Response, error) {
+		// Simulate tls-client's post-send error behavior: it closes the body
+		// itself, then errors.
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, errors.New("simulated post-send failure")
+	})
+
+	if _, err := b.RoundTrip(forkReqWithBody(&countingCloser{closes: &closes})); err == nil {
+		t.Fatal("stubbed Do should fail")
+	}
+	if n := closes.Load(); n != 1 {
+		t.Errorf("body closed %d times (transport closed + our close), want exactly 1", n)
+	}
+}
+
+// TestBackendRoundTrip_SuccessLeavesBodyToTransport pins the flip side: on
+// success the transport owns the body lifecycle (it closes it once the
+// request is fully sent) — the backend must not close it eagerly, which
+// would abort an in-flight upload.
+func TestBackendRoundTrip_SuccessLeavesBodyToTransport(t *testing.T) {
+	var closes atomic.Int64
+	b := backendWithStub(func(req *ehttp.Request) (*ehttp.Response, error) {
+		_, _ = io.Copy(io.Discard, req.Body) // transport consumes it
+		return &ehttp.Response{StatusCode: 200, Body: ehttp.NoBody, Header: make(ehttp.Header)}, nil
+	})
+
+	if _, err := b.RoundTrip(forkReqWithBody(&countingCloser{closes: &closes})); err != nil {
+		t.Fatalf("stubbed Do should succeed: %v", err)
+	}
+	if n := closes.Load(); n != 0 {
+		t.Errorf("backend closed the body %d times on success, want 0 (transport owns it)", n)
+	}
+}
+
+// BenchmarkPreflightSSRF_Hostname measures the SSRF pre-flight for a hostname
+// target with protection on: one full resolve-and-filter pass per request
+// through the injected stub (no real network). This is the before/after gate
+// for the opt-in resolve cache.
+func BenchmarkPreflightSSRF_Hostname(b *testing.B) {
+	a := NewAdapter(Config{
+		PresetName:      "chrome",
+		AllowPrivateIPs: false,
+		DNSLookup: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "https://bench.example.com/", nil)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := a.preflightSSRF(req); err != nil {
+			b.Fatalf("preflightSSRF: %v", err)
+		}
 	}
 }

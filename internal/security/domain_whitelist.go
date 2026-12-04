@@ -4,8 +4,6 @@ import (
 	"strings"
 	"sync"
 
-	"golang.org/x/net/idna"
-
 	"github.com/cybergodev/httpc/internal/validation"
 )
 
@@ -72,11 +70,10 @@ func normalizeDomainForCompare(domain string) string {
 	if domain == "" {
 		return ""
 	}
-	if !validation.IsASCII(domain) {
-		if ascii, err := idna.Lookup.ToASCII(domain); err == nil {
-			domain = ascii
-		}
-	}
+	// Shared conversion (validation.ASCIIFromIDN): punycode with idna.Lookup,
+	// keep the trimmed form verbatim on failure (fail-closed — an
+	// unconvertible name simply never matches).
+	domain = validation.ASCIIFromIDN(domain)
 	return prefix + domain
 }
 
@@ -177,94 +174,11 @@ func (w *DomainWhitelist) IsAllowed(hostname string) bool {
 // The wildcard matches strict subdomains only: "*.example.com" matches
 // "api.example.com" but not the bare apex "example.com". The leading "." in
 // pattern guarantees the suffix aligns to a label boundary, so "notexample.com"
-// cannot match ".example.com".
+// cannot match ".example.com". Bare whitelist domains are exact entries (see
+// NewDomainWhitelist) — stricter than the NO_PROXY / system-proxy bypass
+// matchers in internal/proxy, whose bare entry matches the apex and its
+// subdomains. Deliberate: a redirect whitelist must not silently widen.
 func (w *DomainWhitelist) matchWildcard(hostname, pattern string) bool {
 	// Subdomain match: hostname ends with .pattern (e.g. "api.example.com" / ".example.com")
 	return strings.HasSuffix(hostname, pattern)
-}
-
-// add adds a domain to the whitelist.
-// Thread-safe: can be called while the whitelist is in use.
-// Currently exercised only by tests; retained for a future public API.
-func (w *DomainWhitelist) add(domain string) {
-	if w == nil {
-		return
-	}
-
-	domain = normalizeDomainForCompare(domain)
-	if domain == "" {
-		return
-	}
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if strings.HasPrefix(domain, "*.") {
-		pattern := domain[1:] // "*." becomes "."
-		if len(pattern) > 1 {
-			for _, existing := range w.wildcards {
-				if existing == pattern {
-					return
-				}
-			}
-			w.wildcards = append(w.wildcards, pattern)
-		}
-	} else {
-		w.exact[domain] = true
-	}
-}
-
-// remove removes a domain from the whitelist.
-// Thread-safe: can be called while the whitelist is in use.
-// Currently exercised only by tests; retained for a future public API.
-func (w *DomainWhitelist) remove(domain string) {
-	if w == nil {
-		return
-	}
-
-	domain = normalizeDomainForCompare(domain)
-	if domain == "" {
-		return
-	}
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if strings.HasPrefix(domain, "*.") {
-		pattern := domain[1:] // "*." becomes "."
-		// Remove from wildcards
-		newWildcards := make([]string, 0, len(w.wildcards))
-		for _, p := range w.wildcards {
-			if p != pattern {
-				newWildcards = append(newWildcards, p)
-			}
-		}
-		w.wildcards = newWildcards
-	} else {
-		delete(w.exact, domain)
-	}
-}
-
-// domains returns a copy of all domains in the whitelist.
-// Returns two slices: exact matches and wildcard patterns.
-// Currently exercised only by tests; retained for a future public API.
-func (w *DomainWhitelist) domains() (exact []string, wildcards []string) {
-	if w == nil {
-		return nil, nil
-	}
-
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-
-	// Copy exact matches
-	exact = make([]string, 0, len(w.exact))
-	for domain := range w.exact {
-		exact = append(exact, domain)
-	}
-
-	// Copy wildcards
-	wildcards = make([]string, len(w.wildcards))
-	copy(wildcards, w.wildcards)
-
-	return exact, wildcards
 }

@@ -511,7 +511,7 @@ func TestRetryEngine_IsRetryableError(t *testing.T) {
 	}
 }
 
-// Note: mockNetError is defined in testing_test.go and shared across test files
+// Note: mockNetError is defined in helpers_test.go and shared across test files
 
 func TestRetryEngine_GetJitter(t *testing.T) {
 	t.Run("Random jitter within bounds", func(t *testing.T) {
@@ -777,10 +777,12 @@ func (retryableTimeoutErr) Error() string   { return "network timeout occurred" 
 func (retryableTimeoutErr) Timeout() bool   { return true }
 func (retryableTimeoutErr) Temporary() bool { return true }
 
-// TestExecuteWithRetry_RetryableErrorExhaustsRetries covers the error branch
-// of executeWithRetry (client.go:775-799): a retryable error is re-attempted
+// TestExecuteWithRetry_RetryableErrorExhaustsRetries covers the budget-
+// exhausted branch of executeWithRetry: a retryable error is re-attempted
 // until MaxRetries is exhausted. Asserts two transport calls (1 + 1 retry),
-// that the returned error is a *ClientError, and that Attempts==2.
+// that the terminal error is a *ClientError typed ErrorTypeRetryExhausted
+// with Attempts==2, and that the LAST attempt's classified error (Timeout)
+// stays reachable via Unwrap.
 func TestExecuteWithRetry_RetryableErrorExhaustsRetries(t *testing.T) {
 	mock := newMockTransport(200, "should not be reached")
 	mock.SetError(retryableTimeoutErr{}) // always fails, but is retryable
@@ -807,17 +809,43 @@ func TestExecuteWithRetry_RetryableErrorExhaustsRetries(t *testing.T) {
 		t.Errorf("expected 2 transport calls (1 + 1 retry), got %d", got)
 	}
 	var clientErr *ClientError
-	if errors.As(err, &clientErr) {
-		if clientErr.Attempts != 2 {
-			t.Errorf("expected Attempts=2, got %d", clientErr.Attempts)
-		}
-	} else {
-		t.Errorf("expected *ClientError, got %T: %v", err, err)
+	if !errors.As(err, &clientErr) {
+		t.Fatalf("expected *ClientError, got %T: %v", err, err)
+	}
+	if clientErr.Type != ErrorTypeRetryExhausted {
+		t.Errorf("expected Type=ErrorTypeRetryExhausted, got %v", clientErr.Type)
+	}
+	if clientErr.Attempts != 2 {
+		t.Errorf("expected Attempts=2, got %d", clientErr.Attempts)
+	}
+	if clientErr.IsRetryable() {
+		t.Error("exhausted error must not report IsRetryable()=true")
+	}
+	// The wrapper's message and the last attempt's diagnostic must both be
+	// present, with a single "(attempt N)" suffix.
+	msg := err.Error()
+	if !strings.Contains(msg, "retry budget exhausted") {
+		t.Errorf("error message missing exhaustion text: %q", msg)
+	}
+	if !strings.Contains(msg, "network timeout occurred") {
+		t.Errorf("error message missing last attempt's cause: %q", msg)
+	}
+	if strings.Count(msg, "(attempt ") != 1 {
+		t.Errorf("error message should carry exactly one attempt suffix: %q", msg)
+	}
+	// errors.As matches the exhaustion wrapper (first *ClientError in the
+	// chain); the last attempt's classified error is one Unwrap deeper.
+	inner, ok := errors.Unwrap(err).(*ClientError)
+	if !ok {
+		t.Fatalf("expected wrapped *ClientError cause, got %T", errors.Unwrap(err))
+	}
+	if inner.Type != ErrorTypeTimeout {
+		t.Errorf("expected inner Type=ErrorTypeTimeout, got %v", inner.Type)
 	}
 }
 
 // TestExecuteWithRetry_BodyBufferedForRetry covers the io.Reader body-buffering
-// path (client.go:748-768): a streaming (io.Reader) body is read into a []byte
+// path (client.go:641-693): a streaming (io.Reader) body is read into a []byte
 // once so every retry attempt re-sends the full payload instead of an exhausted
 // reader. Driven by a custom RequestOption that sets the body as a reader, with
 // a retryable error forcing the loop to iterate.
@@ -1154,3 +1182,32 @@ func TestExecuteWithRetry_CustomPolicyResponseDelay(t *testing.T) {
 // TestClient_MockTransportRetry, and the zero/per-request timeout tests) moved
 // to client_test.go, next to the other executeWithRetry-driven coverage.
 // ============================================================================
+
+// ============================================================================
+// RETRY IDEMPOTENCY CLASSIFICATION
+// (from the former origin_test.go; isIdempotentMethod lives in retry.go)
+// ============================================================================
+
+// TestIsIdempotentMethod covers the retry idempotency classification:
+// RFC 9110 §9.2.1 idempotent methods plus the fail-safe default for anything
+// else (POST, PATCH, custom methods).
+func TestIsIdempotentMethod(t *testing.T) {
+	t.Parallel()
+
+	idempotent := []string{
+		http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace,
+		http.MethodPut, http.MethodDelete,
+	}
+	for _, m := range idempotent {
+		if !isIdempotentMethod(m) {
+			t.Errorf("isIdempotentMethod(%q) = false, want true", m)
+		}
+	}
+
+	nonIdempotent := []string{http.MethodPost, http.MethodPatch, http.MethodConnect, "PURGE", ""}
+	for _, m := range nonIdempotent {
+		if isIdempotentMethod(m) {
+			t.Errorf("isIdempotentMethod(%q) = true, want false", m)
+		}
+	}
+}

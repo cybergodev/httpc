@@ -8,7 +8,7 @@
 [![Dependencies](https://img.shields.io/badge/deps-minimal-brightgreen.svg)](go.mod)
 [![Thread Safe](https://img.shields.io/badge/thread%20safe-%E2%9C%93-brightgreen.svg)](docs/09_concurrency-safety.md)
 
-A fast, secure HTTP client library for Go with sensible defaults, a lean dependency set, and built-in resilience.
+A secure HTTP client library for Go with sensible defaults, a lean dependency set, and built-in resilience.
 
 **[中文文档](README_zh-CN.md)** | **[www.cybergo.dev/httpc](https://www.cybergo.dev/httpc)**
 
@@ -44,11 +44,10 @@ A fast, secure HTTP client library for Go with sensible defaults, a lean depende
 | Feature | Description |
 |---------|-------------|
 | **Secure by Default** | TLS 1.2+, SSRF protection, CRLF injection prevention, path traversal blocking |
-| **High Performance** | Connection pooling, HTTP/2, goroutine-safe, `sync.Pool` optimization |
-| **Built-in Resilience** | Smart retry with exponential backoff and jitter — non-idempotent requests (POST/PATCH) execute exactly once by default |
-| **Automatic Decompression** | Transparent gzip/deflate handling with zip-bomb protection |
-| **Developer Friendly** | Clean API, intuitive options pattern, comprehensive documentation |
-| **Dependencies** | 7 direct modules — `golang.org/x/net` + `golang.org/x/sys` for the standard path, plus brotli / compress / uTLS / tls-client / fhttp pulled in only by `Security.TLSFingerprint` |
+| **Performance** | Connection pooling, HTTP/2, goroutine-safe, `sync.Pool` reuse |
+| **Built-in Resilience** | Retry with exponential backoff and jitter — non-idempotent requests (POST/PATCH) execute exactly once by default |
+| **Automatic Decompression** | Transparent gzip/deflate/brotli/zstd handling with zip-bomb protection |
+| **Dependencies** | 7 direct modules — `golang.org/x/net` + `golang.org/x/sys` + brotli / compress (response decompression), plus uTLS / tls-client / fhttp pulled in only by `Security.TLSFingerprint` |
 | **Cookie Management** | Full cookie jar support with security validation |
 | **File Operations** | Secure file download with progress tracking and resume support |
 | **Streaming** | `io.Reader` request bodies, zero-copy `io.Pipe` uploads, disk-streaming downloads |
@@ -58,7 +57,7 @@ A fast, secure HTTP client library for Go with sensible defaults, a lean depende
 ## Installation
 
 ```bash
-go get -u github.com/cybergodev/httpc
+go get github.com/cybergodev/httpc
 ```
 
 ```go
@@ -95,7 +94,7 @@ result, err := client.Get("https://api.example.com/users",
 )
 ```
 
-Full runnable programs: [examples/01_basic_usage.go](examples/01_basic_usage.go) ·
+Full runnable programs: [examples/01_basic_usage/main.go](examples/01_basic_usage/main.go) ·
 [docs/01_getting-started.md](docs/01_getting-started.md).
 
 ---
@@ -127,6 +126,9 @@ result, _ := httpc.Options(url)
 result, _ := httpc.Request(ctx, "PROPFIND", url)
 ```
 
+> The snippets below omit error handling for brevity — the pattern is shown
+> in [Quick Start](#quick-start).
+
 ---
 
 ## Request Options
@@ -138,12 +140,12 @@ proxy/fingerprint routing:
 | Category | Options |
 |----------|---------|
 | **Headers** | `WithHeader(key, value)`, `WithHeaderMap(map)`, `WithUserAgent(ua)` |
-| **Auth** | `WithBearerToken(token)`, `WithBasicAuth(user, pass)` |
+| **Auth** | `WithBearerToken(token)`, `WithBasicAuth(user, pass)`, `WithAuthFunc(func(ctx, req))` (dynamic per-attempt auth), stateless Digest helpers (`ParseWWWAuthenticate`, `BuildDigestAuthorization`, `NewDigestCNonce`) |
 | **Query** | `WithQuery(key, value)`, `WithQueryMap(map)` |
-| **Body** | `WithJSON(data)`, `WithXML(data)`, `WithForm(map)`, `WithFormData(*FormData)`, `WithFile(field, filename, content)`, `WithBody(data, ...BodyKind)`, `WithBinary([]byte, ...contentType)`, `WithStreamBody(bool)` |
+| **Body** | `WithJSON(data)`, `WithXML(data)`, `WithForm(map)`, `WithFormData(*FormData)`, `WithFile(field, filename, content)`, `WithFileFromPath(field, path)` / `WithFileStream(field, filename, reader)` (constant-memory streamed uploads), `WithBody(data, ...BodyKind)`, `WithBinary([]byte, ...contentType)`, `WithStreamBody(bool)` |
 | **Cookies** | `WithCookies([]http.Cookie)`, `WithCookieMap(map)`, `WithCookieString("a=1; b=2")`, `WithSecureCookie(config)` |
 | **Control** | `WithTimeout(dur)`, `WithNoTimeout()`, `WithMaxRetries(n)`, `WithRetryNonIdempotent(bool)`, `WithContext(ctx)`, `WithAllowPrivateIPs(bool)` |
-| **Redirects** | `WithFollowRedirects(bool)`, `WithMaxRedirects(n)` |
+| **Redirects** | `WithFollowRedirects(bool)`, `WithMaxRedirects(n)` — `n` = 0 disables redirect following for the request |
 | **Routing** | `WithProxy(url)`, `WithSystemProxy()`, `WithTLSFingerprint(preset)` — package-level functions only |
 | **Callbacks** | `WithOnRequest(fn)`, `WithOnResponse(fn)` |
 
@@ -182,11 +184,14 @@ fmt.Println(result.String())      // safe for logging — masks sensitive header
 
 ### Automatic Decompression
 
-`gzip` / `deflate` responses are decompressed transparently (a
-decompression-bomb guard caps the size at `Security.MaxDecompressedBodySize`,
-default 100 MB). Any other `Content-Encoding` (e.g. `br`, `zstd`, or a list
-like `gzip, br`) is rejected with an error rather than returned as raw bytes —
-normally only reachable by setting `Accept-Encoding` manually.
+`gzip` / `deflate` / `br` (brotli) / `zstd` responses are decompressed
+transparently (a decompression-bomb guard caps the size at
+`Security.MaxDecompressedBodySize`, default 100 MB). Requests advertise
+`Accept-Encoding: gzip, deflate` by default; to receive brotli/zstd, advertise
+them explicitly (e.g. `WithHeader("Accept-Encoding", "gzip, deflate, br, zstd")`)
+and the response is decoded automatically. Any other `Content-Encoding` (e.g. a
+list like `gzip, br`) is rejected with an error rather than returned as raw
+bytes.
 
 Full inspection API (cookies, `SaveToFile`, redirect chain, request
 metadata): [docs/08_request-inspection.md](docs/08_request-inspection.md).
@@ -226,6 +231,9 @@ result, err := httpc.Download(ctx, "https://example.com/large.zip", opts)
 `Download` takes a `context.Context` directly and also accepts request options:
 `httpc.Download(ctx, url, opts, httpc.WithBearerToken(...))`. Config and
 result fields: [docs/07_file-download.md](docs/07_file-download.md).
+Checksum verification supports SHA-256 (default), SHA-1, SHA-512, and MD5
+(`DownloadConfig.ChecksumAlgorithm`, for legacy feeds that only publish
+those manifests).
 
 ---
 
@@ -393,6 +401,11 @@ before the proxy carries the request. Two caveats: it is **fail-closed on
 local DNS** (unresolvable hostnames are rejected even if the proxy could
 resolve them — exempt them via `SSRFExemptCIDRs`) and carries **no
 DNS-rebinding guarantee** (the proxy performs its own second resolution).
+High-volume clients hitting the same few hostnames can trade a small trust
+window for the per-request DNS cost: `Security.SSRFResolveCacheEnabled =
+true` caches resolve-and-filter verdicts (default 60s TTL, 1024 entries) for
+the validation layers — dial-time resolution always stays fresh, and DNS
+errors are never cached.
 
 ### Certificate Pinning
 
@@ -477,7 +490,8 @@ if err != nil {
 `ClientError` carries `Type` / `Message` / `Cause` (unwrap with `%w`) / `URL` /
 `Method` / `Attempts` / `StatusCode`. Common types: `ErrorTypeNetwork`,
 `ErrorTypeTimeout`, `ErrorTypeTLS`, `ErrorTypeDNS`, `ErrorTypeHTTP`; retries
-exhaust with the last error's type kept — check `Attempts` / `IsRetryable()`.
+exhaust with `ErrorTypeRetryExhausted` wrapping the last classified error
+(`errors.Is`/`errors.As` still reach it) — check `Attempts` / `IsRetryable()`.
 Sentinels for `errors.Is` include `ErrClientClosed`, `ErrFileExists`,
 `ErrStreamBodyRequiresDownload` (use `Download`), `ErrProxyConnectionFailed`,
 and the `ErrInvalid*` config-validation family. Full reference:
@@ -560,35 +574,32 @@ func (m *MockClient) Get(url string, options ...httpc.RequestOption) (*httpc.Res
 | [TLS Fingerprinting](docs/10_tls-fingerprinting.md) | Browser transport fingerprinting in depth |
 | [Middleware](docs/11_middleware.md) | Built-in and custom middleware |
 | [Proxy](docs/12_proxy.md) | Pools, rotation, circuit breaking |
+| [Migrations](docs/13_migrations.md) | Upgrading between versions with breaking changes |
 | [Security](SECURITY.md) | Security features and best practices |
 
 ### Example Code
 
-24 runnable examples, ordered from basic to advanced. Each is a standalone
-`package main` behind a `//go:build examples` tag (kept out of the normal
-build); run them one at a time:
+25 runnable examples, ordered from basic to advanced, one directory per
+example. Each is a standalone `package main` behind a `//go:build examples`
+tag (kept out of the normal build); run one at a time:
 
 ```bash
-go run -tags examples examples/01_basic_usage.go
+go run -tags examples ./examples/01_basic_usage
 ```
 
 | Category | Examples |
 |----------|----------|
-| **Basics** | [01_basic_usage](examples/01_basic_usage.go), [02_http_methods](examples/02_http_methods.go), [03_response_handling](examples/03_response_handling.go), [04_compression](examples/04_compression.go) |
-| **Core Features** | [05_request_options](examples/05_request_options.go), [06_error_handling](examples/06_error_handling.go), [07_timeout_retry](examples/07_timeout_retry.go), [08_client_configuration](examples/08_client_configuration.go), [09_redirects](examples/09_redirects.go), [10_cookies_advanced](examples/10_cookies_advanced.go) |
-| **Stateful Clients** | [11_session](examples/11_session.go), [12_domain_client](examples/12_domain_client.go), [13_proxy_configuration](examples/13_proxy_configuration.go), [14_doh](examples/14_doh.go) |
-| **Advanced** | [15_middleware](examples/15_middleware.go), [16_concurrent_requests](examples/16_concurrent_requests.go), [17_file_operations](examples/17_file_operations.go), [18_rest_api_client](examples/18_rest_api_client.go), [19_advanced_patterns](examples/19_advanced_patterns.go) |
-| **Security** | [20_certificate_pinning](examples/20_certificate_pinning.go), [21_ssrf_protection](examples/21_ssrf_protection.go) |
-| **Streaming** | [22_streaming_bodies](examples/22_streaming_bodies.go) |
-| **Fingerprinting** | [23_tls_fingerprint](examples/23_tls_fingerprint.go) |
-| **Package-Level Routing** | [24_package_routing](examples/24_package_routing.go) |
+| **Basics** | [01_basic_usage](examples/01_basic_usage/main.go), [02_http_methods](examples/02_http_methods/main.go), [03_response_handling](examples/03_response_handling/main.go), [04_compression](examples/04_compression/main.go) |
+| **Core Features** | [05_request_options](examples/05_request_options/main.go), [06_error_handling](examples/06_error_handling/main.go), [07_timeout_retry](examples/07_timeout_retry/main.go), [08_client_configuration](examples/08_client_configuration/main.go), [09_redirects](examples/09_redirects/main.go), [10_cookies_advanced](examples/10_cookies_advanced/main.go), [25_digest_auth](examples/25_digest_auth/main.go) |
+| **Stateful Clients** | [11_session](examples/11_session/main.go), [12_domain_client](examples/12_domain_client/main.go), [13_proxy_configuration](examples/13_proxy_configuration/main.go), [14_doh](examples/14_doh/main.go) |
+| **Advanced** | [15_middleware](examples/15_middleware/main.go), [16_concurrent_requests](examples/16_concurrent_requests/main.go), [17_file_operations](examples/17_file_operations/main.go), [18_rest_api_client](examples/18_rest_api_client/main.go), [19_advanced_patterns](examples/19_advanced_patterns/main.go) |
+| **Security** | [20_certificate_pinning](examples/20_certificate_pinning/main.go), [21_ssrf_protection](examples/21_ssrf_protection/main.go) |
+| **Streaming** | [22_streaming_bodies](examples/22_streaming_bodies/main.go) |
+| **Fingerprinting** | [23_tls_fingerprint](examples/23_tls_fingerprint/main.go) |
+| **Package-Level Routing** | [24_package_routing](examples/24_package_routing/main.go) |
 
 ---
 
 ## License
 
 MIT License - see [LICENSE](LICENSE) file for details.
-
----
-
-If this project helps you, please give it a Star!

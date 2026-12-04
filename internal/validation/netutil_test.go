@@ -1,11 +1,13 @@
 package validation
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsPrivateOrReservedIP(t *testing.T) {
@@ -80,7 +82,7 @@ func TestIsPrivateOrReservedIP(t *testing.T) {
 			if ip == nil {
 				t.Fatalf("Failed to parse IP: %s", tt.ip)
 			}
-			result := isPrivateOrReservedIP(ip)
+			result := isPrivateOrReservedIP(ip, false)
 			if result != tt.expected {
 				t.Errorf("isPrivateOrReservedIP(%s) = %v, want %v", tt.ip, result, tt.expected)
 			}
@@ -288,7 +290,7 @@ func TestValidateIPWithExemptions(t *testing.T) {
 			if ip == nil {
 				t.Fatalf("Failed to parse IP: %s", tt.ip)
 			}
-			err := ValidateIPWithExemptions(ip, nets)
+			err := ValidateIPWithExemptions(ip, nets, false)
 			if tt.wantErr && err == nil {
 				t.Errorf("ValidateIPWithExemptions(%s) expected error, got nil", tt.ip)
 			}
@@ -309,23 +311,53 @@ func TestValidateSSRFHost(t *testing.T) {
 	}{
 		{"localhost blocked", "localhost", nil, true, "localhost"},
 		{"localhost with port blocked", "localhost:8080", nil, true, "localhost"},
-		{"127.0.0.1 blocked", "127.0.0.1", nil, true, "localhost"},
+		{"127.0.0.1 blocked", "127.0.0.1", nil, true, "private/reserved"},
 		{"private IP blocked", "192.168.1.1", nil, true, "private/reserved"},
 		{"public IP allowed", "8.8.8.8", nil, false, ""},
 		{"public IP with port allowed", "8.8.8.8:443", nil, false, ""},
 		{"exempt private IP allowed", "10.0.0.1", []string{"10.0.0.0/8"}, false, ""},
 		{"non-exempt private IP blocked", "192.168.1.1", []string{"10.0.0.0/8"}, true, "private/reserved"},
 		{"normal hostname allowed", "api.example.com", nil, false, ""},
+		// Loopback IP literals honor exemptNets exactly like the dial-layer IP
+		// checks (the pre-check previously hard-blocked them ahead of the
+		// exemption lookup, disagreeing with the execution layers); the bare
+		// "localhost" NAME stays hard-blocked regardless of exemptions.
+		{"exempt loopback literal allowed", "127.0.0.1", []string{"127.0.0.0/8"}, false, ""},
+		{"exempt IPv6 loopback literal allowed", "::1", []string{"::1/128"}, false, ""},
+		{"exempt bracketed IPv6 loopback allowed", "[::1]", []string{"::1/128"}, false, ""},
+		{"loopback literal under other exemption blocked", "127.0.0.1", []string{"10.0.0.0/8"}, true, "private/reserved"},
+		// Unspecified addresses rode isLocalhost's switch before the literal
+		// path moved ahead of it — pin that the exemption-aware path still
+		// classifies them as reserved (IsUnspecified / 0.0.0.0/8).
+		{"unspecified IPv4 blocked", "0.0.0.0", nil, true, "private/reserved"},
+		{"unspecified IPv6 blocked", "::", nil, true, "private/reserved"},
+		{"localhost name with exemption still blocked", "localhost", []string{"127.0.0.0/8"}, true, "localhost"},
+		// Zoned literals must reach the same verdict as their unzoned
+		// spelling: net.ParseIP rejects zones, so they previously skipped
+		// the literal branch entirely.
+		{"zoned link-local IPv6 blocked", "fe80::1%eth0", nil, true, "private/reserved"},
+		{"zoned loopback IPv6 blocked", "::1%eth0", nil, true, "private/reserved"},
+		{"zoned public IPv4 allowed", "8.8.8.8%eth0", nil, false, ""},
+		{"percent mid-name is not a zone", "a%b.example.com", nil, false, ""},
+		// Double-'%' spellings split at the FIRST '%', matching the
+		// resolver's zone handling (LookupIPAddr resolves the host part
+		// before the first '%' with the rest as the zone).
+		{"double-percent zone blocked at pre-check", "fe80::1%eth0%1", nil, true, "private/reserved"},
 		// Short-form inet_aton literals must be blocked: proxied requests
 		// resolve the host remotely where libc resolvers still accept them.
 		{"short-form two-part IP blocked", "10.1", nil, true, "legacy"},
 		{"short-form three-part IP blocked", "192.168.1", nil, true, "legacy"},
 		{"out-of-range octet blocked", "1.2.3.256", nil, true, "legacy"},
 		{"short-form with port blocked", "10.1:8080", nil, true, "legacy"},
-		// Trailing-dot FQDN spellings must not bypass hostname checks.
+		// Trailing-dot FQDN spellings must not bypass hostname checks;
+		// multi-dot spellings are trimmed too.
 		{"trailing-dot localhost blocked", "localhost.", nil, true, "localhost"},
-		{"trailing-dot loopback blocked", "127.0.0.1.", nil, true, "localhost"},
+		{"trailing-dot loopback blocked", "127.0.0.1.", nil, true, "private/reserved"},
 		{"trailing-dot private IP blocked", "10.0.0.1.", nil, true, "private/reserved"},
+		{"trailing-dot loopback literal exempt allowed", "127.0.0.1.", []string{"127.0.0.0/8"}, false, ""},
+		{"multi-dot localhost blocked", "localhost..", nil, true, "localhost"},
+		// UTS-46 folds full-width spellings to the ASCII name before the checks.
+		{"full-width localhost blocked", "ｌｏｃａｌｈｏｓｔ", nil, true, "localhost"},
 	}
 
 	for _, tt := range tests {
@@ -338,7 +370,7 @@ func TestValidateSSRFHost(t *testing.T) {
 					t.Fatalf("parseExemptCIDRs error: %v", err)
 				}
 			}
-			err := ValidateSSRFHost(tt.host, nets)
+			err := ValidateSSRFHost(tt.host, nets, false)
 			if tt.wantErr && err == nil {
 				t.Errorf("ValidateSSRFHost(%q) expected error, got nil", tt.host)
 			}
@@ -390,7 +422,7 @@ func TestIsPrivateOrReservedIP_BoundaryConditions(t *testing.T) {
 			if ip == nil {
 				t.Fatalf("Failed to parse IP: %s", tt.ip)
 			}
-			result := isPrivateOrReservedIP(ip)
+			result := isPrivateOrReservedIP(ip, false)
 			if result != tt.expected {
 				t.Errorf("isPrivateOrReservedIP(%s) = %v, want %v", tt.ip, result, tt.expected)
 			}
@@ -456,7 +488,7 @@ func TestFilterAllowedIPs(t *testing.T) {
 				ips = append(ips, ip)
 			}
 
-			result := FilterAllowedIPs(ips, tt.exempt)
+			result := FilterAllowedIPs(ips, tt.exempt, false)
 			if len(result) != tt.expected {
 				t.Errorf("FilterAllowedIPs returned %d IPs, want %d", len(result), tt.expected)
 			}
@@ -552,6 +584,10 @@ func TestValidateProxyURL(t *testing.T) {
 		// NOT part of u.Host, so it must not leak into proxyAddrs.
 		{"keeps userinfo out of host", "http://user:pass@proxy.example.com:8080", false, "", "http", "proxy.example.com:8080"},
 		{"missing host", "http://", true, "missing host", "", ""},
+		// Empty-hostname spellings: u.Host is ":3128" (non-empty), but net.Dial
+		// connects to loopback — rejected via the Hostname() accessor.
+		{"port-only host", "http://:3128", true, "missing host", "", ""},
+		{"port-only socks5", "socks5://:1080", true, "missing host", "", ""},
 		{"missing scheme", "//proxy.example.com:8080", true, "missing scheme", "", ""},
 		{"bad scheme ftp", "ftp://proxy.com", true, "unsupported proxy URL scheme", "", ""},
 		// socks5 is supported; socks4 is not — guards the accepted scheme set.
@@ -592,7 +628,7 @@ func TestValidateProxyURL(t *testing.T) {
 func TestValidateSSRFHost_BoundaryConditions(t *testing.T) {
 	t.Parallel()
 	t.Run("host with port", func(t *testing.T) {
-		err := ValidateSSRFHost("example.com:8080", nil)
+		err := ValidateSSRFHost("example.com:8080", nil, false)
 		if err != nil {
 			t.Errorf("public host with port should pass: %v", err)
 		}
@@ -600,7 +636,7 @@ func TestValidateSSRFHost_BoundaryConditions(t *testing.T) {
 	t.Run("domain without DNS resolution", func(t *testing.T) {
 		// ValidateSSRFHost no longer resolves DNS: hostname strings pass the
 		// pre-check, and the dialer validates the resolved IPs.
-		err := ValidateSSRFHost("example.com", nil)
+		err := ValidateSSRFHost("example.com", nil, false)
 		if err != nil {
 			t.Errorf("domain should pass pre-check without DNS resolution: %v", err)
 		}
@@ -690,7 +726,7 @@ func TestValidateSSRFHost_IPv6WithPort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateSSRFHost(tt.host, nil)
+			err := ValidateSSRFHost(tt.host, nil, false)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("ValidateSSRFHost(%q) err = %v, wantErr %v", tt.host, err, tt.wantErr)
 			}
@@ -720,7 +756,7 @@ func TestValidateSSRFHost_BareBracketedIPv6(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateSSRFHost(tt.host, nil)
+			err := ValidateSSRFHost(tt.host, nil, false)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("ValidateSSRFHost(%q) err = %v, wantErr %v", tt.host, err, tt.wantErr)
 			}
@@ -749,7 +785,7 @@ func TestValidateSSRFHost_EmbeddedIPv4Notation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateSSRFHost(tt.host, nil)
+			err := ValidateSSRFHost(tt.host, nil, false)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("ValidateSSRFHost(%q) err = %v, wantErr %v", tt.host, err, tt.wantErr)
 			}
@@ -835,4 +871,336 @@ func TestCanonicalProxyAddr_IDNA(t *testing.T) {
 	if got := CanonicalProxyAddr(u4); got != "proxy.internal:80" {
 		t.Errorf("ascii default port: got %q", got)
 	}
+}
+
+// TestASCIIFromIDN pins the shared IDNA conversion contract: ASCII passes
+// through untouched, IDNs punycode via idna.Lookup (the form net/http dials),
+// and conversion failure returns the input verbatim — the fail-verbatim rule
+// both CanonicalProxyAddr and the redirect whitelist rely on.
+func TestASCIIFromIDN(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty", "", ""},
+		{"ascii passthrough", "proxy.internal", "proxy.internal"},
+		{"idn punycodes", "münchen.de", "xn--mnchen-3ya.de"},
+		{"already punycode stays", "xn--mnchen-3ya.de", "xn--mnchen-3ya.de"},
+		// U+FFFD (the replacement rune) is disallowed by IDNA2008: Lookup
+		// rejects the label and the input must come back unchanged — never
+		// emptied, never partially converted.
+		{"unconvertible keeps verbatim", "�.example", "�.example"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ASCIIFromIDN(tc.in); got != tc.want {
+				t.Errorf("ASCIIFromIDN(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseSystemProxyURL_SOCKSCaseInsensitive pins the case-insensitive
+// socks:// normalization: "SOCKS://host:1080" previously missed the
+// case-sensitive prefix match, reached validation with scheme "socks"
+// (outside the allow-list) and silently yielded no proxy.
+func TestParseSystemProxyURL_SOCKSCaseInsensitive(t *testing.T) {
+	for _, raw := range []string{"socks://gw.corp:1080", "SOCKS://gw.corp:1080", "Socks://gw.corp:1080"} {
+		u, err := ParseSystemProxyURL(raw)
+		if err != nil {
+			t.Fatalf("ParseSystemProxyURL(%q): %v", raw, err)
+		}
+		if u.Scheme != "socks5" {
+			t.Errorf("ParseSystemProxyURL(%q) scheme = %q, want socks5", raw, u.Scheme)
+		}
+	}
+}
+
+// ============================================================================
+// LEGACY HOST PARSING (from the former netutil_legacy_host_test.go)
+// ============================================================================
+
+// Legal public hostnames whose labels merely LOOK like legacy IP notation
+// must not be blocked: inet_aton-family resolvers reinterpret a dotted name
+// as an address only when every label is numeric (or 0x-hex). A single
+// alphabetic label makes re-interpretation impossible, so flagging them
+// rejects real sites (0x.org, 007.com) on the default validation path.
+func TestLooksLikeLegacyIPLiteral_LegalHostnames(t *testing.T) {
+	legal := []string{
+		"0x.org",           // whole-string "0x" prefix, alphabetic TLD
+		"007.com",          // leading-zero label, alphabetic TLD
+		"0day.example.com", // leading-zero label mid-name
+		"0800.example.com", // multi-digit leading-zero label
+		"0.0.0.0.e.164.cn", // numeric labels + alphabetic labels (real TLD shape)
+		"www.0x.org",       // hex-looking label inside a hostname
+	}
+	for _, host := range legal {
+		if looksLikeLegacyIPLiteral(host) {
+			t.Errorf("looksLikeLegacyIPLiteral(%q) = true, want false (legal hostname)", host)
+		}
+	}
+
+	// True positives stay blocked.
+	blocked := []string{
+		"2130706433", // pure decimal integer
+		"0x7f000001", // whole-string hex
+		"0x7f.0.0.1", // per-octet hex
+		"0177.0.0.1", // octal leading zero
+		"10.1",       // short form
+		"192.168.1",  // short form
+		"1.2.3.256",  // out-of-range octet
+		"1.2.3.4.5",  // all-numeric, wrong arity
+		"0x.1.2.3",   // bare 0x octet
+	}
+	for _, host := range blocked {
+		if !looksLikeLegacyIPLiteral(host) {
+			t.Errorf("looksLikeLegacyIPLiteral(%q) = false, want true (legacy IP literal)", host)
+		}
+	}
+}
+
+// The hostname-level gate must accept the legal forms end to end.
+func TestValidateSSRFHost_LegalNumericPrefixedHostnames(t *testing.T) {
+	for _, host := range []string{"0x.org", "007.com", "0day.example.com"} {
+		if err := ValidateSSRFHost(host, nil, false); err != nil {
+			t.Errorf("ValidateSSRFHost(%q) = %v, want nil", host, err)
+		}
+	}
+}
+
+// ============================================================================
+// VALIDATED CANDIDATES — host:port to SSRF-validated ip:port dial candidates (from the former validated_candidates_test.go; ValidatedCandidates lives in netutil.go)
+// ============================================================================
+
+func stubLookup(ips ...string) func(context.Context, string) ([]net.IPAddr, error) {
+	return func(_ context.Context, host string) ([]net.IPAddr, error) {
+		out := make([]net.IPAddr, len(ips))
+		for i, s := range ips {
+			out[i] = net.IPAddr{IP: net.ParseIP(s)}
+		}
+		return out, nil
+	}
+}
+
+// TestValidatedCandidates pins the shared SSRF split→validate→candidate
+// sequence consumed by the standard dialer, its DoH variant, and the
+// fingerprint validating dialer: IP literals validate without DNS, mixed
+// records yield only the allowed literal, portless addresses fail closed
+// (the old pool copy silently assumed port 443), and the error message
+// shapes callers rely on stay stable.
+func TestValidatedCandidates(t *testing.T) {
+	t.Run("public IP literal passes through", func(t *testing.T) {
+		got, err := ValidatedCandidates(context.Background(), "93.184.216.34:443", nil, false, 0, nil)
+		if err != nil || len(got) != 1 || got[0] != "93.184.216.34:443" {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	})
+
+	t.Run("blocked IP literal rejected", func(t *testing.T) {
+		_, err := ValidatedCandidates(context.Background(), "10.0.0.8:443", nil, false, 0, nil)
+		if err == nil || !strings.Contains(err.Error(), "blocked IP address") {
+			t.Errorf("err = %v, want blocked-IP message", err)
+		}
+	})
+
+	t.Run("exempt CIDR admits private literal", func(t *testing.T) {
+		_, exempt, err := net.ParseCIDR("10.0.0.0/8")
+		if err != nil {
+			t.Fatalf("parse CIDR: %v", err)
+		}
+		got, err := ValidatedCandidates(context.Background(), "10.0.0.8:9443", []*net.IPNet{exempt}, false, 0, nil)
+		if err != nil || len(got) != 1 || got[0] != "10.0.0.8:9443" {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	})
+
+	t.Run("mixed records yield only the allowed literal", func(t *testing.T) {
+		got, err := ValidatedCandidates(context.Background(), "mixed.example:8080", nil, false, 0,
+			stubLookup("93.184.216.34", "10.0.0.8"))
+		if err != nil || len(got) != 1 || got[0] != "93.184.216.34:8080" {
+			t.Fatalf("got %v, %v; want only the public literal with the caller's port", got, err)
+		}
+	})
+
+	t.Run("all records blocked", func(t *testing.T) {
+		_, err := ValidatedCandidates(context.Background(), "blocked.example:443", nil, false, 0,
+			stubLookup("10.0.0.8"))
+		if err == nil || !strings.Contains(err.Error(), "resolves only to blocked addresses") {
+			t.Errorf("err = %v, want blocked-domain message", err)
+		}
+	})
+
+	t.Run("DNS failure", func(t *testing.T) {
+		lookup := func(context.Context, string) ([]net.IPAddr, error) {
+			return nil, &net.DNSError{Err: "no such host", Name: "nx.example"}
+		}
+		_, err := ValidatedCandidates(context.Background(), "nx.example:443", nil, false, 0, lookup)
+		if err == nil || !strings.Contains(err.Error(), "DNS resolution failed") {
+			t.Errorf("err = %v, want DNS-failure message", err)
+		}
+	})
+
+	t.Run("portless address fails closed", func(t *testing.T) {
+		_, err := ValidatedCandidates(context.Background(), "localhost", nil, false, time.Second, nil)
+		if err == nil || !strings.Contains(err.Error(), "must be host:port") {
+			t.Errorf("err = %v, want host:port failure (not a silent 443)", err)
+		}
+	})
+}
+
+// TestEffectivePort pins the origin-caliber port policy: explicit port wins,
+// scheme defaults normalize (https/wss→443, http/ws→80), and an unrecognized
+// scheme fails closed to "" rather than defaulting to 80.
+func TestEffectivePort(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"explicit port", "http://example.com:8080/", "8080"},
+		{"http default", "http://example.com/", "80"},
+		{"https default", "https://example.com/", "443"},
+		{"ws default", "ws://example.com/", "80"},
+		{"wss default", "wss://example.com/", "443"},
+		{"uppercase scheme folded", "HTTPS://example.com/", "443"},
+		{"unknown scheme fails closed", "ftp://example.com/", ""},
+		{"no scheme no port", "//example.com/", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u, err := url.Parse(tt.raw)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tt.raw, err)
+			}
+			if got := EffectivePort(u); got != tt.want {
+				t.Errorf("EffectivePort(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+		})
+	}
+	if got := EffectivePort(nil); got != "" {
+		t.Errorf("EffectivePort(nil) = %q, want \"\" (fail-closed)", got)
+	}
+}
+
+// TestSameOrigin pins RFC 6454 origin equality in-package: default-port
+// normalization, case folding of scheme and host, and the nil-operand
+// fail-closed contract shared with the engine and fingerprint consumers.
+func TestSameOrigin(t *testing.T) {
+	parse := func(t *testing.T, raw string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return u
+	}
+	tests := []struct {
+		name string
+		a, b string
+		want bool
+	}{
+		{"identical", "https://example.com/a", "https://example.com/b", true},
+		{"default port normalized", "http://example.com/", "http://example.com:80/", true},
+		{"https default vs explicit 443", "https://example.com/", "https://example.com:443/", true},
+		{"scheme differs", "http://example.com/", "https://example.com/", false},
+		{"port differs", "http://example.com:8080/", "http://example.com/", false},
+		{"host differs", "https://a.example/", "https://b.example/", false},
+		{"host case folded", "https://EXAMPLE.com/", "https://example.com/", true},
+		{"scheme case folded", "HTTP://example.com/", "http://example.com/", true},
+		{"path ignored", "https://example.com/x/y?q=1", "https://example.com/", true},
+		{"userinfo ignored", "https://user:pw@example.com/", "https://example.com/", true},
+		{"mixed default-port mismatch", "http://example.com/", "http://example.com:443/", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, b := parse(t, tt.a), parse(t, tt.b)
+			if got := SameOrigin(a, b); got != tt.want {
+				t.Errorf("SameOrigin(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+			}
+			// Symmetry: origin equality must not depend on argument order.
+			if got := SameOrigin(b, a); got != tt.want {
+				t.Errorf("SameOrigin(%q, %q) = %v, want %v (symmetry)", tt.b, tt.a, got, tt.want)
+			}
+		})
+	}
+	if SameOrigin(nil, parse(t, "https://example.com/")) {
+		t.Error("SameOrigin(nil, url) must be false (fail-closed)")
+	}
+	if SameOrigin(parse(t, "https://example.com/"), nil) {
+		t.Error("SameOrigin(url, nil) must be false (fail-closed)")
+	}
+	if SameOrigin(nil, nil) {
+		t.Error("SameOrigin(nil, nil) must be false")
+	}
+}
+
+// TestIsPrivateOrReservedIP_BlockBenchmarkMode pins the dual-mode policy for
+// 198.18.0.0/15 (RFC 2544): allowed by default (Clash/Surge fake-IP pools),
+// blocked when blockBenchmark is set, with exact /15 boundaries and the
+// exemption list still able to re-admit the range.
+func TestIsPrivateOrReservedIP_BlockBenchmarkMode(t *testing.T) {
+	tests := []struct {
+		ip       string
+		isBench  bool // inside 198.18.0.0/15
+		privDflt bool // isPrivateOrReservedIP(_, false)
+		privBlk  bool // isPrivateOrReservedIP(_, true)
+	}{
+		{"198.18.0.0", true, false, true},        // range start
+		{"198.18.1.42", true, false, true},       // interior
+		{"198.19.255.254", true, false, true},    // interior, high
+		{"198.19.255.255", true, false, true},    // range end (broadcast)
+		{"198.17.255.255", false, false, false},  // just below the range
+		{"198.20.0.1", false, false, false},      // just above the range
+		{"::ffff:198.18.2.9", true, false, true}, // IPv4-mapped form unwraps to the range
+		{"10.0.0.1", false, true, true},          // ordinary private: blocked in both modes
+		{"93.184.216.34", false, false, false},   // public in both modes
+	}
+	for _, tt := range tests {
+		ip := net.ParseIP(tt.ip)
+		if ip == nil {
+			t.Fatalf("parse %s", tt.ip)
+		}
+		if got := IsBenchmarkIP(ip); got != tt.isBench {
+			t.Errorf("IsBenchmarkIP(%s) = %v, want %v", tt.ip, got, tt.isBench)
+		}
+		if got := isPrivateOrReservedIP(ip, false); got != tt.privDflt {
+			t.Errorf("isPrivateOrReservedIP(%s, false) = %v, want %v", tt.ip, got, tt.privDflt)
+		}
+		if got := isPrivateOrReservedIP(ip, true); got != tt.privBlk {
+			t.Errorf("isPrivateOrReservedIP(%s, true) = %v, want %v", tt.ip, got, tt.privBlk)
+		}
+	}
+
+	t.Run("exemption re-admits the range under block mode", func(t *testing.T) {
+		_, bench, err := net.ParseCIDR("198.18.0.0/15")
+		if err != nil {
+			t.Fatalf("parse CIDR: %v", err)
+		}
+		ip := net.ParseIP("198.18.5.5")
+		if err := ValidateIPWithExemptions(ip, []*net.IPNet{bench}, true); err != nil {
+			t.Errorf("exempted benchmark IP must pass under block mode: %v", err)
+		}
+		if err := ValidateIPWithExemptions(ip, nil, true); err == nil {
+			t.Error("unexempted benchmark IP must be blocked under block mode")
+		}
+	})
+
+	t.Run("ValidateSSRFHost honors the flag for literals", func(t *testing.T) {
+		if err := ValidateSSRFHost("198.18.0.9:80", nil, false); err != nil {
+			t.Errorf("default mode must allow the benchmark literal: %v", err)
+		}
+		if err := ValidateSSRFHost("198.18.0.9:80", nil, true); err == nil {
+			t.Error("block mode must reject the benchmark literal")
+		}
+	})
+
+	t.Run("ValidatedCandidates honors the flag for literals", func(t *testing.T) {
+		if _, err := ValidatedCandidates(context.Background(), "198.18.0.9:443", nil, false, 0, nil); err != nil {
+			t.Errorf("default mode must allow the benchmark literal: %v", err)
+		}
+		if _, err := ValidatedCandidates(context.Background(), "198.18.0.9:443", nil, true, 0, nil); err == nil {
+			t.Error("block mode must reject the benchmark literal")
+		}
+	})
 }

@@ -31,6 +31,15 @@ var sensitiveQueryParamNames = map[string]bool{
 	// concise forms above miss (accessToken lowercased, OIDC code, client id).
 	"accesstoken": true, "auth_token": true, "authtoken": true,
 	"client_id": true, "clientid": true, "code": true,
+	// Concatenated spellings of the families above — separator-neutral
+	// coverage (refreshtoken/secretkey join accesstoken/apikey/...).
+	"refreshtoken": true, "secretkey": true,
+	// Hyphen spellings of the families above ("access-token", "client-id"):
+	// api-key/private-key already had theirs; the redaction must not hinge on
+	// which separator a given API chose.
+	"access-token": true, "refresh-token": true, "id-token": true,
+	"auth-token": true, "client-id": true, "session-id": true,
+	"secret-key": true,
 }
 
 // ASCIILower converts ASCII uppercase letters to lowercase in-place using a
@@ -88,23 +97,14 @@ func isSensitiveQueryParamDecoded(name string) bool {
 	return isSensitiveQueryParamCI(decoded)
 }
 
-// IsSensitiveQueryParam reports whether the given query parameter name is
-// considered sensitive and should be redacted from logs and cache keys.
-//
-// Currently exercised only by tests; the redaction paths use the
-// case-insensitive and percent-decoding variants directly. Retained as the
-// package's simple exported probe.
-func isSensitiveQueryParam(name string) bool {
-	return isSensitiveQueryParamCI(name)
-}
-
 // redactSensitiveParams replaces values of sensitive query parameters with
 // [REDACTED]. Operates directly on the raw query string to avoid url.Values
 // allocation. ';' is treated as a parameter separator alongside '&': legacy
 // PHP/servlet configurations parse it as one, and a redaction filter that
 // only splits on '&' lets sensitive values ride in ;-separated parameters
-// past it ("?a=1;password=hunter2" stayed verbatim). Separators are preserved
-// as written so non-sensitive values are byte-identical after redaction.
+// past it ("?a=1;password=hunter2" stayed verbatim). &-delimited segments
+// without any sensitive key are emitted byte-identical; see the body comment
+// for why a segment CONTAINING a sensitive key may drop a ;-delimited tail.
 func redactSensitiveParams(rawQuery string) string {
 	b := getSanitizeBuilder()
 	b.Grow(len(rawQuery) + 64)
@@ -170,7 +170,7 @@ func redactSensitiveParams(rawQuery string) string {
 		}
 	}
 
-	result := strings.Clone(b.String()) // copy: the buffer is pooled and reused
+	result := b.String() // String() copies; nothing aliases the pooled buffer
 	putSanitizeBuilder(b)
 	return result
 }
@@ -271,7 +271,7 @@ func SanitizeURL(urlStr string) string {
 		b.WriteByte('?')
 		b.WriteString(parsedURL.RawQuery)
 	}
-	result := strings.Clone(b.String()) // copy: the buffer is pooled and reused
+	result := b.String() // String() copies; nothing aliases the pooled buffer
 	putSanitizeBuilder(b)
 	return result
 }
@@ -315,6 +315,17 @@ func redactUnparseableURL(s string) string {
 		regionEnd = cut
 	}
 	relAt := strings.IndexByte(region[:regionEnd], '@')
+	if relAt < 0 && regionEnd < len(region) && region[regionEnd] == '?' {
+		// The cut was a '?', likely inside a password (illegal in well-formed
+		// userinfo but routine in real ones). Re-scan up to the first '/':
+		// userinfo cannot contain '/', so a later '@' still reads as userinfo.
+		if slash := strings.IndexByte(region, '/'); slash >= 0 {
+			regionEnd = slash
+		} else {
+			regionEnd = len(region)
+		}
+		relAt = strings.IndexByte(region[:regionEnd], '@')
+	}
 	if relAt < 0 {
 		// No userinfo-shaped credential, but a query string may still carry
 		// sensitive parameters. SEC-001 M-1: url.Parse errors quote the raw
@@ -373,9 +384,8 @@ func RedactURLInMessage(msg, rawURL string) (string, bool) {
 // sanitizeBuilderPool reduces buffer allocations in SanitizeURL and
 // redactSensitiveParams. It pools *bytes.Buffer — NOT strings.Builder (whose
 // Reset discards the backing array, retaining only the ~32-byte header);
-// bytes.Buffer.Reset keeps the backing slice. The result is COPIED out
-// (strings.Clone) before the Put — bytes.Buffer's String aliases the live
-// buffer, which the next pool user overwrites.
+// bytes.Buffer.Reset keeps the backing slice. String() itself returns an
+// independent copy — only Bytes() aliases the live buffer.
 var sanitizeBuilderPool = sync.Pool{
 	New: func() any {
 		return &bytes.Buffer{}

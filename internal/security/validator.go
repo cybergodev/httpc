@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 
@@ -32,6 +33,9 @@ type Config struct {
 	MaxRequestBodySize int64
 	AllowPrivateIPs    bool
 	ExemptNets         []*net.IPNet
+	// BlockBenchmarkRange mirrors the public Security.BlockBenchmarkRange:
+	// also block 198.18.0.0/15 in URL host validation (validation.IsBenchmarkIP).
+	BlockBenchmarkRange bool
 }
 
 // Request represents a security validation request with URL, headers, and body.
@@ -59,6 +63,13 @@ func newValidator() *Validator {
 }
 
 // NewValidatorWithConfig creates a new Validator with the given security configuration.
+//
+// The boolean fields use the struct's zero values as-is: a hand-built
+// Config{} runs with ValidateURL/ValidateHeaders OFF and AllowPrivateIPs
+// false — NOT the safe defaults newValidator() (nil config) selects. Start
+// from a fully-populated config (the facade seeds this from the public
+// DefaultConfig, which sets the validating booleans true) rather than a bare
+// struct literal.
 func NewValidatorWithConfig(config *Config) *Validator {
 	if config == nil {
 		return newValidator()
@@ -70,14 +81,15 @@ func NewValidatorWithConfig(config *Config) *Validator {
 		// caller free to mutate the shared *net.IPNet values concurrently
 		// with validation (CIDR.Contains reads IP and Mask), racing every
 		// in-flight request. Copy the pointed-to values so the validator
-		// owns its snapshot.
-		cfg.ExemptNets = make([]*net.IPNet, len(config.ExemptNets))
-		for i, n := range config.ExemptNets {
+		// owns its snapshot. nil entries are dropped, NOT positionally
+		// preserved — a nil slot would panic inside net.IPNet.Contains.
+		cfg.ExemptNets = make([]*net.IPNet, 0, len(config.ExemptNets))
+		for _, n := range config.ExemptNets {
 			if n == nil {
 				continue
 			}
 			cn := *n
-			cfg.ExemptNets[i] = &cn
+			cfg.ExemptNets = append(cfg.ExemptNets, &cn)
 		}
 	}
 
@@ -138,13 +150,15 @@ func (v *Validator) validateURL(urlStr string, override *bool) error {
 	}
 
 	// Only cache the result when it is stable for this client: no per-request
-	// override, and no embedded credentials or sensitive query parameters. The
-	// cache is keyed by the raw urlStr, so a URL carrying userinfo
-	// (user:pass@host) or a sensitive query (?token=…) would persist those
-	// values in the validatedURLs map and urlKeys slice; validation depends
-	// only on the host, so such URLs are simply revalidated on each call
-	// instead (same treatment userinfo already received).
-	if override != nil || parsedURL.User != nil ||
+	// override, and no embedded credentials, sensitive query parameters, or
+	// fragment. The cache is keyed by the raw urlStr, so a URL carrying
+	// userinfo (user:pass@host), a sensitive query (?token=…), or a fragment
+	// holding credentials (#access_token=… — OAuth implicit grants put bearer
+	// tokens there, the case SanitizeURL's fragment clear exists for) would
+	// persist those values in the validatedURLs map and urlKeys slice;
+	// validation depends only on the host, so such URLs are simply revalidated
+	// on each call instead (same treatment userinfo already received).
+	if override != nil || parsedURL.User != nil || parsedURL.Fragment != "" ||
 		(parsedURL.RawQuery != "" && validation.HasSensitiveQueryParams(parsedURL.RawQuery)) {
 		return nil
 	}
@@ -187,7 +201,7 @@ func (v *Validator) validateHost(host string, override *bool) error {
 
 	// Do not resolve DNS here; the connection pool dialer resolves and
 	// validates to prevent DNS rebinding TOCTOU.
-	return validation.ValidateSSRFHost(host, v.config.ExemptNets)
+	return validation.ValidateSSRFHost(host, v.config.ExemptNets, v.config.BlockBenchmarkRange)
 }
 
 func (v *Validator) validateHeader(key, value string) error {
@@ -297,6 +311,20 @@ func (v *Validator) validateRequestBodySize(body any) error {
 			}
 			// Account for: filename + content + MIME headers (~120 bytes per file part).
 			size += int64(len(f.Filename)) + int64(len(f.Content)) + 120
+		}
+		for _, sf := range b.Streams {
+			// Path sources are sized by stat here (the engine's open-time
+			// TOCTOU check rejects drift, so the pre-flight figure holds).
+			// Generic io.Reader sources cannot be sized without consuming
+			// them; the engine's counting bodyLimitReader enforces the limit
+			// at send time, exactly as for raw io.Reader bodies.
+			if sf.Reader == nil && sf.Path != "" {
+				info, err := os.Stat(sf.Path)
+				if err != nil {
+					return fmt.Errorf("multipart stream %q: stat %s: %w", sf.FieldName, sf.Path, err)
+				}
+				size += int64(len(sf.Filename)) + info.Size() + 120
+			}
 		}
 	default:
 		// io.Reader and other unknown types cannot be sized here without

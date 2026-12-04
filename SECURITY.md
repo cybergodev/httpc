@@ -35,7 +35,7 @@ HTTPC implements **two-layer SSRF protection**:
 
 #### Layer 1: Pre-DNS Validation
 Located in `internal/security/validator.go`:
-- Blocks obvious localhost patterns (`localhost`, `127.0.0.1`, `::1`)
+- Blocks the `localhost` hostname unconditionally; IP-literal loopback/private addresses (`127.0.0.1`, `::1`) are blocked unless their network is listed in `SSRFExemptCIDRs` — the same exemption rules the dial layer applies, so a loopback target validates identically whether spelled as a literal or resolved from a hostname (the bare `localhost` name stays blocked: a hostname has no IP an exemption could cover)
 - Validates direct IP addresses before DNS resolution
 - Rejects invalid URL schemes (only `http` and `https` allowed)
 
@@ -54,7 +54,7 @@ Located in `internal/connection/pool.go`:
 **Configuration:**
 ```go
 config := httpc.DefaultConfig()
-config.AllowPrivateIPs = false  // blocks private IPs (production)
+config.Security.AllowPrivateIPs = false  // blocks private IPs (production default)
 // Set to true only for development/testing environments
 ```
 
@@ -78,7 +78,9 @@ To close this, httpc wraps the transport's `Proxy` callback with a guard
 validates the target hostname locally before the proxy carries the request,
 rejecting it when every resolved address is blocked. This runs only while
 `Security.AllowPrivateIPs` is `false` (the default) and honors the per-request
-`WithAllowPrivateIPs` override.
+`WithAllowPrivateIPs` override — unless `Security.DisablePerRequestSSRFOverride`
+is set, which ignores per-request overrides in both directions and locks the
+client's configured SSRF stance.
 
 Known limitations (deliberate, security-first):
 
@@ -104,6 +106,17 @@ backend transport's dial hook. A request-time pre-flight
 re-runs on every redirect hop. Proxied fingerprint requests use the
 pre-flight as their enforcement, with exactly the proxied-target rule and
 residuals described above.
+
+#### The 198.18.0.0/15 benchmarking range
+
+The RFC 2544 benchmarking range is **allowed by default** across every SSRF
+layer: Clash/Surge-style proxy tools allocate their fake-IP pool there, and
+blocking it by default would break those setups. In enterprise networks the
+range can be real internal infrastructure that would otherwise bypass SSRF
+filtering entirely — `Security.BlockBenchmarkRange = true` (set by
+`SecureConfig()`) additionally blocks it in URL validation, dial validation,
+the proxied-target guard, the TLS-fingerprint pre-flight, and the resolve
+cache, with `SSRFExemptCIDRs` still able to re-admit specific hosts.
 
 ### 3. CRLF Injection Prevention
 
@@ -162,7 +175,7 @@ if err := prepareFilePath(filePath); err != nil {
 
 **Response Size Limits:**
 - Default: 10 MB per response
-- Configurable via `MaxResponseBodySize`
+- Configurable via `Security.MaxResponseBodySize`
 - JSON parsing limited to 50 MB
 - Prevents memory exhaustion attacks
 
@@ -234,12 +247,13 @@ client, err := httpc.New(httpc.SecureConfig())
 ```
 - TLS 1.2+ enforced
 - Certificate verification required
-- Private IPs blocked (SSRF protection)
+- Private IPs blocked (SSRF protection), including the 198.18.0.0/15 benchmarking range (`Security.BlockBenchmarkRange = true`)
+- Cookie jar with a Public Suffix List (`golang.org/x/net/publicsuffix`) — a compromised host cannot set cookies for sibling domains
 - Strict validation enabled
 - Redirects disabled
 - Conservative resource limits
 - **Use for:** Production, external APIs, financial services, healthcare
-- **Note:** For TLS 1.3-only, set `cfg.Security.MinTLSVersion = tls.VersionTLS13`
+- **Note:** For TLS 1.3-only, set `cfg.Security.MinTLSVersion = tls.VersionTLS13`. Explicit `MinTLSVersion` values below TLS 1.2 are rejected at construction (TLS 1.0/1.1 are deprecated per RFC 8996)
 
 ### DefaultConfig() - Balanced Security
 ```go
@@ -247,11 +261,11 @@ client, err := httpc.New(httpc.DefaultConfig())
 ```
 - TLS 1.2-1.3 supported
 - Certificate verification enabled
-- **Private IPs allowed** (for VPN/proxy/corporate network compatibility)
+- **Private IPs blocked** (`Security.AllowPrivateIPs` defaults to `false`)
 - Full validation enabled
 - Reasonable resource limits
 - **Use for:** Most applications, microservices, web services
-- **⚠️ If making requests to user-provided URLs, set `Security.AllowPrivateIPs = false` or use `SecureConfig()`**
+- **⚠️ Only opt into `Security.AllowPrivateIPs = true` when your deployment must reach intranet/VPN/corporate addresses; keep the default (`false`) for user-provided URLs or use `SecureConfig()`**
 
 ### TestingConfig() - Development Only
 ```go
@@ -292,7 +306,7 @@ client, err := httpc.New(httpc.TestingConfig())
 | A03:2021 - Injection                 | CRLF prevention, input validation                   |
 | A04:2021 - Insecure Design           | Secure defaults, defense-in-depth                   |
 | A05:2021 - Security Misconfiguration | Secure presets, validation enforcement              |
-| A06:2021 - Vulnerable Components     | Zero external dependencies                          |
+| A06:2021 - Vulnerable Components     | Pinned dependency set; govulncheck gate in CI       |
 | A07:2021 - Authentication Failures   | Secure auth helpers, credential validation          |
 | A08:2021 - Software/Data Integrity   | TLS verification, no insecure defaults              |
 | A09:2021 - Logging Failures          | Error classification, structured errors             |
@@ -313,17 +327,17 @@ resp, err := client.Get("http://api.example.com")
 ```go
 // ❌ NEVER do this in production
 config := httpc.DefaultConfig()
-config.InsecureSkipVerify = true  // Vulnerable to MITM attacks
+config.Security.InsecureSkipVerify = true  // Vulnerable to MITM attacks
 ```
 
 ### 3. Block Private IPs for External APIs
 ```go
 // ✅ Good for production
 config := httpc.DefaultConfig()
-config.AllowPrivateIPs = false
+config.Security.AllowPrivateIPs = false
 
 // ⚠️ Only for development/testing
-config.AllowPrivateIPs = true
+config.Security.AllowPrivateIPs = true
 ```
 
 ### 4. Set Appropriate Timeouts
@@ -341,7 +355,7 @@ resp, err := client.Get(url)  // Uses default, but be explicit
 ```go
 // ✅ Good - prevents memory exhaustion
 config := httpc.DefaultConfig()
-config.MaxResponseBodySize = 10 * 1024 * 1024  // 10 MB
+config.Security.MaxResponseBodySize = 10 * 1024 * 1024  // 10 MB
 ```
 
 ### 6. Validate User-Provided URLs
@@ -404,8 +418,8 @@ func makeRequest() {
 ```go
 // ✅ Good - limit concurrent requests
 config := httpc.DefaultConfig()
-config.MaxConnsPerHost = 10  // Limit per host
-config.MaxIdleConns = 50     // Total pool limit
+config.Connection.MaxConnsPerHost = 10  // Limit per host
+config.Connection.MaxIdleConns = 50     // Total pool limit
 ```
 
 ## Security Testing
@@ -440,6 +454,56 @@ go test -v -run TestSecurity ./...
 - [ ] Logging doesn't expose sensitive data
 - [ ] Authentication uses secure methods
 - [ ] HTTPS used for all external APIs
+
+## Dependency & Supply-Chain Policy
+
+### Pinned dependency set
+
+The library deliberately keeps a small, pinned dependency set
+(`go.mod`): `bogdanfinn/fhttp`, `bogdanfinn/tls-client`,
+`bogdanfinn/utls`, `bogdanfinn/quic-go-utls` (the TLS-fingerprint stack),
+`andybalholm/brotli` and `klauspost/compress` (content codings), and
+`golang.org/x/net`, `golang.org/x/sys` (no other runtime dependencies).
+Adding a dependency is a security decision, not a convenience one.
+
+### Fork-maintained stacks — patch-latency risk
+
+The TLS-fingerprint stack is built on **forks** of net/http, crypto/tls,
+and quic-go. This is what browser impersonation requires, and it carries a
+structural risk class the standard library does not:
+
+- **Upstream lag:** protocol-level fixes that land in Go's net/http (and
+  x/net/http2 — stream-concurrency and rapid-reset-class DoS hardening) or
+  crypto/tls (handshake parsing) reach these forks on the fork
+  maintainers' schedule, not Go's release schedule.
+- **Independent handshake state machine:** utls implements its own TLS
+  client handshake; a class of parsing/verification bugs the standard
+  library has hardened against must be fixed separately there.
+- **Bus factor:** the fork family has effectively one maintainer; extended
+  maintainer absence would leave the fingerprint stack frozen.
+
+Mitigations in place: the fingerprint stack is **opt-in**
+(`Security.TLSFingerprint` — the default transport is the standard
+library's), `govulncheck` runs as a blocking CI gate on every push, and the
+audit trail in `CHANGES.md` records each upstream bump.
+
+### Monitoring and upgrade procedure
+
+1. `govulncheck ./...` runs in CI against the current stable Go toolchain
+   and blocks merges on any reachable known vulnerability; run it locally
+   with the same tool after any dependency change:
+   `go run golang.org/x/vuln/cmd/govulncheck@latest ./...`
+2. Watch upstream releases: `golang.org/x/net` (imported directly —
+   security releases are frequent), the `bogdanfinn/*` forks, and Go
+   toolchain patch releases. A release containing protocol-level fixes is
+   an upgrade candidate, not an optional one.
+3. Upgrading: bump the module, run the full gate
+   (`go vet ./... && go test -race ./... && golangci-lint run`), and pay
+   particular attention to the TLS-fingerprint preset verification suite
+   (`internal/fingerprint`) — it pins JA4, HTTP/2 Akamai fingerprint, and
+   header-order coherence, which upstream changes can silently drift.
+4. The `198.18.0.0/15` carve-out documented above is the one intentional
+   default-open range; review it if the fake-IP proxy ecosystem moves.
 
 ## Additional Resources
 

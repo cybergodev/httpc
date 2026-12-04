@@ -563,8 +563,11 @@ func TestErrorHandling_IntegrationWithClient(t *testing.T) {
 				}
 			}),
 			expectedError: true,
-			expectedType:  ErrorTypeNetwork, // Connection close is classified as network error
-			expectedRetry: true,
+			// The failure is retryable and retries to exhaustion (MaxRetries=2):
+			// the terminal error is exhaustion-typed with the last attempt's
+			// Network error reachable as its Cause — see ErrorTypeRetryExhausted.
+			expectedType:  ErrorTypeRetryExhausted,
+			expectedRetry: false,
 		},
 	}
 
@@ -697,6 +700,83 @@ func TestClassifyError_UrlErrorWrapping(t *testing.T) {
 			}
 			if result.Message != tt.expectedMsg {
 				t.Errorf("Expected message %q, got %q", tt.expectedMsg, result.Message)
+			}
+		})
+	}
+}
+
+// TestClassifyError_URLSubstringDoesNotHijack pins the inner-error probing of
+// the *url.Error branches: *url.Error.Error() embeds the QUOTED request URL in
+// the composite message, so substring probes against the composite let the
+// URL itself hijack classification — a dial failure on any URL whose path
+// contains "parse" was misclassified as a non-retryable "URL validation
+// failed" (silently skipping retries), and a URL containing "http2" could
+// misfire the HTTP/2 header probe.
+func TestClassifyError_URLSubstringDoesNotHijack(t *testing.T) {
+	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+
+	cases := []struct {
+		name         string
+		err          error
+		expectedType ErrorType
+		expectedMsg  string
+	}{
+		{
+			name:         "URL path containing parse",
+			err:          &url.Error{Op: "Get", URL: "https://api.example.com/v1/parse?token=x", Err: dialErr},
+			expectedType: ErrorTypeNetwork,
+			expectedMsg:  "network operation failed",
+		},
+		{
+			name:         "URL host containing http2",
+			err:          &url.Error{Op: "Get", URL: "https://http2.example.com/guide", Err: errors.New("http: invalid Host header")},
+			expectedType: ErrorTypeNetwork,
+			expectedMsg:  "network error occurred",
+		},
+		{
+			// Genuine parse failures keep their Op-anchored classification.
+			name:         "Op parse still validates",
+			err:          &url.Error{Op: "parse", URL: "://missing-scheme", Err: errors.New("missing protocol scheme")},
+			expectedType: ErrorTypeValidation,
+			expectedMsg:  "URL validation failed",
+		},
+		{
+			// net/http's redirect Location failure: the inner url.Error text
+			// carries "invalid URL escape", matched on the INNER message.
+			name:         "nested Location parse failure still validates",
+			err:          &url.Error{Op: "Get", URL: "https://a.example/", Err: fmt.Errorf("failed to parse Location header %q: %w", "https://x%zz", &url.Error{Op: "parse", URL: "https://x%zz", Err: errors.New(`invalid URL escape "%zz"`)})},
+			expectedType: ErrorTypeValidation,
+			expectedMsg:  "URL validation failed",
+		},
+		{
+			// The re-review residual: a hostname satisfying http2∧invalid
+			// must not hijack a typed DNS failure into Validation. The name
+			// ends in "http2" so the DNSError's own "lookup %s:" formatting
+			// yields the literal "http2:" — this row pins the REORDER (typed
+			// checks before probes), not just the prefix anchor.
+			name:         "hostname satisfying http2+invalid keeps DNS type",
+			err:          &url.Error{Op: "Get", URL: "https://invalid.x.http2/", Err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Name: "invalid.x.http2", Err: "no such host"}}},
+			expectedType: ErrorTypeDNS,
+			expectedMsg:  "DNS resolution failed",
+		},
+		{
+			// Plain x509 errors embed both hostnames; the "http2:" prefix
+			// anchor keeps the probe from firing on hostname-borne "http2".
+			name:         "hostname satisfying http2+invalid keeps certificate type",
+			err:          &url.Error{Op: "Get", URL: "https://invalid-http2.example.com/", Err: errors.New("x509: certificate is valid for acme.test, not invalid-http2.example.com")},
+			expectedType: ErrorTypeCertificate,
+			expectedMsg:  "certificate validation error",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := classifyError(tc.err, "https://sanitized.example/", "GET", 1)
+			if result.Type != tc.expectedType {
+				t.Errorf("type = %v, want %v", result.Type, tc.expectedType)
+			}
+			if result.Message != tc.expectedMsg {
+				t.Errorf("message = %q, want %q", result.Message, tc.expectedMsg)
 			}
 		})
 	}
@@ -1127,5 +1207,52 @@ func TestRedactURLInError_ParseErrorsQuoteRawURL(t *testing.T) {
 
 	if red := redactURLInError(parseErr, raw).Error(); strings.Contains(red, "SECRETVALUE") || !strings.Contains(red, "token=[REDACTED]") {
 		t.Fatalf("parse error not redacted: %s", red)
+	}
+}
+
+// ============================================================================
+// ERROR REDACTION (from the former errors_redaction_test.go)
+// ============================================================================
+
+// TestClientErrorQuotedURLRedaction pins the engine-side %q redaction path
+// (SEC-001 M-1): net/url renders *url.Error with %q, so a URL whose sensitive
+// query value contains a character %q escapes (", \, control chars) reaches
+// the cause text in ESCAPED form. Before the quoted form was matched,
+// redactedCauseMessage's substring check missed it and ClientError.Error()
+// printed the raw cause with the sensitive value fully readable (escaped, but
+// readable).
+func TestClientErrorQuotedURLRedaction(t *testing.T) {
+	const rawURL = `https://host/p?token=a"b`
+	// Exactly how net/http surfaces a transport failure: *url.Error quotes the
+	// URL with %q — strconv.Quote semantics.
+	cause := &url.Error{Op: "Get", URL: rawURL, Err: errors.New("dial tcp: connection refused")}
+
+	clientErr := classifyErrorWithSanitizedURL(cause, validation.SanitizeURL(rawURL), "GET", 1)
+	msg := clientErr.Error()
+
+	for _, leak := range []string{`a"b`, `a\"b`} {
+		if strings.Contains(msg, leak) {
+			t.Errorf("ClientError.Error() leaks the sensitive value: %q", msg)
+		}
+	}
+	if !strings.Contains(msg, "[REDACTED]") {
+		t.Errorf("ClientError.Error() should carry the redacted form, got: %q", msg)
+	}
+}
+
+// TestClientErrorQuotedURLRedactionUserinfo extends the same guarantee to
+// userinfo credentials: the sanitized URL field and the redacted cause must
+// agree — neither may carry the password.
+func TestClientErrorQuotedURLRedactionUserinfo(t *testing.T) {
+	const rawURL = `https://user:se"cret@host/p`
+	cause := &url.Error{Op: "Get", URL: rawURL, Err: errors.New("connection refused")}
+
+	clientErr := classifyErrorWithSanitizedURL(cause, validation.SanitizeURL(rawURL), "GET", 1)
+	msg := clientErr.Error()
+
+	for _, leak := range []string{`se"cret`, `se\"cret`} {
+		if strings.Contains(msg, leak) {
+			t.Errorf("ClientError.Error() leaks the password: %q", msg)
+		}
 	}
 }

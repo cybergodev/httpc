@@ -121,6 +121,24 @@ func TestConnectDialer_DeadProxy(t *testing.T) {
 	}
 }
 
+// TestConnectDialer_PortlessProxyDefaultPorts pins the scheme-derived default
+// port for a proxy URL with none: https → 443, everything else → 80. The
+// selected port is exercised by the failing forward dial (nothing listens on
+// 80/443 here); the dialer must still report an error, not a nil conn with
+// nil error.
+func TestConnectDialer_PortlessProxyDefaultPorts(t *testing.T) {
+	for _, scheme := range []string{"http", "https"} {
+		d := newConnectDialer(url.URL{Scheme: scheme, Host: "127.0.0.1"}, nil, false)
+		conn, err := d.DialContext(context.Background(), "tcp", "example.com:443")
+		if err == nil {
+			if conn != nil {
+				_ = conn.Close() // best-effort: unexpected success
+			}
+			t.Errorf("%s portless proxy: dial succeeded, want default-port dial error", scheme)
+		}
+	}
+}
+
 // TestConnectDialer_HTTPSProxyTunnel pins the TLS-to-proxy leg: the tunnel is
 // established over TLS with ALPN http/1.1. The proxy serves a self-signed
 // certificate, so the dialer is built with InsecureSkipVerify set (the same

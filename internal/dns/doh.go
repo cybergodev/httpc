@@ -112,7 +112,11 @@ func NewDoHResolver(providers []*dohProvider, cacheTTL time.Duration) *DoHResolv
 	if len(providers) == 0 {
 		providers = defaultDoHProviders()
 	}
-	if cacheTTL == 0 {
+	// A NEGATIVE TTL is a constructor misuse (the public config layer rejects
+	// it, but this internal boundary must not trust that): every entry would
+	// expire immediately and evictions would spin on each admission. Treat any
+	// non-positive value as "use the default", matching NewResolveCache.
+	if cacheTTL <= 0 {
 		cacheTTL = 5 * time.Minute
 	}
 
@@ -120,10 +124,19 @@ func NewDoHResolver(providers []*dohProvider, cacheTTL time.Duration) *DoHResolv
 	// structs. The template pre-split below writes resolver-internal fields
 	// (urlPrefix/urlMiddle/urlSuffix) onto each provider, so operate on owned
 	// copies to avoid mutating the caller's input or aliasing across resolvers.
-	owned := make([]*dohProvider, len(providers))
-	for i := range providers {
-		cp := *providers[i]
-		owned[i] = &cp
+	// Nil elements are skipped — this constructor runs outside every recover
+	// net, and a nil deref here would crash the process; an all-nil slice
+	// falls back to the defaults, matching the documented empty-slice contract.
+	owned := make([]*dohProvider, 0, len(providers))
+	for _, p := range providers {
+		if p == nil {
+			continue
+		}
+		cp := *p
+		owned = append(owned, &cp)
+	}
+	if len(owned) == 0 {
+		owned = defaultDoHProviders()
 	}
 
 	// Query in Priority order (lower value = tried first) regardless of the
@@ -188,22 +201,23 @@ func (r *DoHResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAd
 		return []net.IPAddr{{IP: ip}}, nil
 	}
 
-	// DNS names are case-insensitive (RFC 1035 §3.1). Normalize the key so
-	// Example.com and example.com share one cache entry and one singleflight
-	// round-trip instead of duplicating provider queries and cache slots.
-	// strings.ToLower returns s unchanged (no allocation) when already lower.
-	host = strings.ToLower(host)
+	// Cache keys are the host EXACTLY as received. DNS case-insensitivity
+	// (RFC 1035 §3.1) is ASCII-only: normalizing with strings.ToLower applies
+	// full Unicode folding, which aliases DISTINCT DNS names onto one entry
+	// ("İ.example" with U+0130 folds onto "i.example") and would return one
+	// domain's addresses for another. Mixed-case spellings just spend
+	// separate cache slots and singleflight round-trips.
 
 	// Check cache — Load is safe since cacheEntry is read-only after creation.
 	if cached, ok := r.cache.Load(host); ok {
 		if entry, typeOk := cached.(*cacheEntry); typeOk && entry != nil {
 			if time.Now().Before(entry.Expires) {
-				// Shallow copy the slice header. net.IP values from DNS are
-				// treated as read-only by all callers, so sharing the underlying
-				// byte data is safe and avoids per-IP allocations.
-				ips := make([]net.IPAddr, len(entry.IPs))
-				copy(ips, entry.IPs)
-				return ips, nil
+				// Return the stored slice directly: cacheEntry is immutable
+				// after creation and callers treat the result as read-only
+				// (the singleflight path below documents the same contract),
+				// so sharing the slice — not just its byte data — is safe and
+				// saves one copy per cache hit.
+				return entry.IPs, nil
 			}
 			// Expired — delete only when the entry we saw is still the stored
 			// one. A keyed LoadAndDelete here could evict a FRESH entry that a
@@ -234,11 +248,27 @@ func (r *DoHResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAd
 		return nil, fmt.Errorf("DoH lookup for %s returned no addresses", host)
 	}
 
+	// A lookup that started before Close should not repopulate the cache
+	// Close just cleared: the resolver can never serve again, so stranded
+	// entries would only hold memory until the resolver is GC'd. The result
+	// still returns to this caller. Checked here and re-checked inside the
+	// admission loop — the store itself cannot be made atomic with
+	// ClearCache, so a lookup racing Close can still strand one entry for
+	// those few instructions (memory-only, dies with the resolver).
+	if r.closed.Load() {
+		return ips, nil
+	}
+
 	// SECURITY: Use CAS to atomically reserve cache slot before storing.
 	// Bounded retry prevents theoretical livelock under extreme contention
 	// where concurrent goroutines continuously fill and evict the cache.
 	const maxCacheRetryAttempts = 3
 	for range maxCacheRetryAttempts {
+		// Re-check at admission: Close can ClearCache between the pre-loop
+		// check and the store below.
+		if r.closed.Load() {
+			return ips, nil
+		}
 		current := r.cacheSize.Load()
 		if current >= maxDoHCacheSize {
 			// Cache full — evict expired entries first, then the oldest fresh
@@ -308,17 +338,24 @@ func (r *DoHResolver) lookupDedupOnce(ctx context.Context, host string, retrying
 		select {
 		case <-c.done:
 			// A leader cancelled mid-flight publishes context.Canceled to
-			// every waiter — including callers whose own contexts are
-			// perfectly healthy. That failure belongs to the leader, not to
-			// this caller, and the connection pool does not retry DoH
-			// failures, so without this guard one cancelled request cascades
-			// into unrelated concurrent lookups of the same host. Re-enter
-			// once as a fresh leader/waiter (the just-finished call is
-			// removed from the map, or already closed — in which case the
-			// retrying flag stops the loop). Only context.Canceled
-			// retriggers: provider and timeout errors are real lookup
-			// outcomes shared by every waiter.
-			if !retrying && c.err != nil && errors.Is(c.err, context.Canceled) && ctx.Err() == nil {
+			// every waiter, and a leader whose CALLER's deadline expired
+			// publishes context.DeadlineExceeded — in both cases including
+			// callers whose own contexts are perfectly healthy. That failure
+			// belongs to the leader, not to this caller, and the connection
+			// pool does not retry DoH failures, so without this guard one
+			// cancelled/expired request cascades into unrelated concurrent
+			// lookups of the same host. Re-enter once as a fresh leader/waiter
+			// (the just-finished call is removed from the map, or already
+			// closed — in which case the retrying flag stops the loop). Only
+			// the leader's CONTEXT errors retrigger, and only when this
+			// caller's own context is healthy: genuine provider errors are
+			// real lookup outcomes shared by every waiter. The healthy-context
+			// test is what distinguishes a leader-caller deadline from the
+			// resolver's own per-provider timeout — a waiter whose leader hit
+			// the 5s client timeout also gets one bounded fresh attempt,
+			// which is benign.
+			if !retrying && c.err != nil && ctx.Err() == nil &&
+				(errors.Is(c.err, context.Canceled) || errors.Is(c.err, context.DeadlineExceeded)) {
 				return nil, nil, true
 			}
 			return c.ips, c.err, false
@@ -362,12 +399,38 @@ func (r *DoHResolver) lookupDedupOnce(ctx context.Context, host string, retrying
 	return ips, err, false
 }
 
+// fallbackBudget is the time lookupViaProviders reserves for the
+// system-resolver fallback when the caller's context carries a deadline.
+// Validating callers wrap resolution in a 10s cap (see
+// validation.ResolveFilteredIPs) while each DoH provider query is bounded by
+// its own 5s HTTP timeout — three sequential timeout-failing providers
+// consume the whole cap and the fallback then inherits an already-expired
+// context, failing instantly despite a working system resolver. Reserving a
+// slice keeps the fallback reachable in exactly the degraded-network case it
+// exists for. No reservation happens when this much or less remains: the
+// caller asked for a very short budget and providers may use all of it.
+const fallbackBudget = 3 * time.Second
+
 // lookupViaProviders queries each configured DoH provider in priority order
 // until one returns addresses, falling back to the system resolver on failure.
 func (r *DoHResolver) lookupViaProviders(ctx context.Context, host string) ([]net.IPAddr, error) {
+	providerCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > fallbackBudget {
+			providerCtx, cancel = context.WithTimeout(ctx, remaining-fallbackBudget)
+			defer cancel()
+		}
+	}
 	var errs error
 	for _, provider := range r.providers {
-		ips, err := r.lookupWithProvider(ctx, provider, host)
+		// Stop issuing provider queries the moment the provider stage's
+		// budget is spent — a request that can only fail instantly against
+		// an expired context wastes the reserved fallback time.
+		if providerCtx.Err() != nil {
+			break
+		}
+		ips, err := r.lookupWithProvider(providerCtx, provider, host)
 		if err == nil && len(ips) > 0 {
 			return ips, nil
 		}
@@ -381,7 +444,7 @@ func (r *DoHResolver) lookupViaProviders(ctx context.Context, host string) ([]ne
 	return r.fallbackLookup(ctx, host, errs)
 }
 
-// CacheSize returns the current number of entries in the cache (O(1) via atomic counter).
+// cacheLen returns the current number of entries in the cache (O(1) via atomic counter).
 // Currently exercised only by tests; admission control reads the atomic directly.
 func (r *DoHResolver) cacheLen() int64 {
 	return r.cacheSize.Load()
@@ -515,7 +578,7 @@ func (r *DoHResolver) lookupRecordType(ctx context.Context, provider *dohProvide
 }
 
 // readDoHBody reads a DoH response body under the shared size cap; the +1
-// detects oversize. Split out of queryProvider so the cap's boundary
+// detects oversize. Split out of lookupRecordType so the cap's boundary
 // behavior (oversize rejection, mid-read transport errors) is directly
 // testable. On error the partially-read body is still returned so callers
 // can account for the budget already consumed.
@@ -531,7 +594,7 @@ func readDoHBody(resp *http.Response) ([]byte, error) {
 }
 
 // parseResponseBody parses an already-read, size-checked DoH body. The size
-// cap and the body read live in the caller (queryProvider) so the read and
+// cap and the body read live in the caller (lookupRecordType) so the read and
 // the keep-alive drain share one budget.
 //
 // The parser is selected by the response Content-Type, not by provider name. Every
@@ -695,8 +758,8 @@ func (r *DoHResolver) parseWireFormatResponse(body []byte, host string) ([]net.I
 		}
 
 		// Type 1 = A record (IPv4), Type 28 = AAAA record (IPv6)
-		// Copy IP bytes to avoid aliasing the response body slice,
-		// which would corrupt IP data if the body is GC'd or reused.
+		// Copy IP bytes so cached IPs (4/16 bytes, TTL-lifetime) do not pin
+		// the up-to-64KiB response body behind them.
 		if recordType == 1 && rdLength == 4 {
 			ip := make(net.IP, 4)
 			copy(ip, body[offset:offset+4])
@@ -819,7 +882,10 @@ func getUint16(b []byte) (uint16, error) {
 // DialTimeout. Mirrors the 10s cap the non-DoH dialer path applies to DNS
 // (connection/pool.go resolveAndValidateAddress) so both resolution paths
 // have consistent worst-case behavior. Note: the DoH stage itself is NOT
-// bounded by Config.DialTimeout — only by the per-request timeout above.
+// bounded by Config.DialTimeout — only by the per-request timeout above;
+// when the caller DOES carry a deadline, lookupViaProviders additionally
+// reserves fallbackBudget of the remaining time so this fallback runs with
+// live context instead of inheriting an expired one.
 const fallbackLookupTimeout = 10 * time.Second
 
 // fallbackLookup falls back to system DNS resolver
@@ -906,21 +972,6 @@ func (r *DoHResolver) evictOldestEntry() {
 			r.cacheSize.Add(-1)
 		}
 	}
-}
-
-// SetCacheTTL sets the cache TTL duration.
-// Thread-safe: can be called concurrently with other operations.
-// Currently exercised only by tests; construction uses the Config field.
-func (r *DoHResolver) setCacheTTL(ttl time.Duration) {
-	r.cacheTTL.Store(int64(ttl))
-	r.ClearCache()
-}
-
-// GetCacheTTL returns the current cache TTL duration.
-// Thread-safe: can be called concurrently with other operations.
-// Currently exercised only by tests; lookups read the atomic directly.
-func (r *DoHResolver) getCacheTTL() time.Duration {
-	return time.Duration(r.cacheTTL.Load())
 }
 
 // Close releases resources held by the DoHResolver.

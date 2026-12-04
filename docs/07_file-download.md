@@ -258,7 +258,7 @@ result, err := client.Download(context.Background(), url, opts)
 **DownloadResult Fields:**
 - `FilePath` (string) - Path where the file was saved
 - `BytesWritten` (int64) - Total bytes written to disk
-- `Duration` (time.Duration) - Time taken for the download
+- `Duration` (time.Duration) - Time from response headers received through checksum comparison (connection setup, TTFB, the final progress callback, and the atomic rename are excluded)
 - `AverageSpeed` (float64) - Average download speed in bytes/second
 - `StatusCode` (int) - HTTP status code from the response
 - `ContentLength` (int64) - Content-Length from the response header
@@ -319,7 +319,7 @@ The HTTPC download implementation:
 - Includes security checks to prevent path traversal attacks (UNC path blocking, symlink prevention, control character filtering)
 - Writes atomically: a fresh (non-resumed) download streams to a `<path>.httpc-tmp` sibling and is renamed into the final location only after the body completes and any checksum verifies. An interrupted or checksum-failing download never truncates or corrupts the destination file; a leftover `.httpc-tmp` from a crash is overwritten by the next attempt. Resumed downloads append to the destination itself (required by Range semantics) and preserve the partial file on failure for the next resume attempt — including on checksum mismatch, where the file is truncated back to the offset the session started at, so the previously downloaded prefix survives for the next resume
 - Serializes same-path downloads within one process: a second `Download` targeting a path already being downloaded fails fast with `ErrDownloadInProgress` instead of corrupting the first download's writes. `result.SaveToFile` participates in the same per-path lock — a concurrent `SaveToFile`/`Download` pair targeting one path can no longer interleave writes to the shared `.httpc-tmp` sibling. The guard is in-process only; coordinating downloads across separate processes is the caller's responsibility
-- Rejects compressed streaming responses: downloads request `Accept-Encoding: identity`, and a non-conforming server that sends `Content-Encoding: gzip` (or any other encoding) anyway causes an error rather than silently writing compressed bytes to disk. If you explicitly want the encoded bytes, set your own `Accept-Encoding` header via `WithHeader` on the download call
+- Rejects compressed streaming responses: downloads request `Accept-Encoding: identity`, and a non-conforming server that sends `Content-Encoding: gzip` (or any other encoding) anyway causes an error rather than silently writing compressed bytes to disk. If you explicitly want the encoded bytes, set your own `Accept-Encoding` header via `WithHeader` on the download call. Buffered, non-download requests decode `gzip`/`deflate`/`br`/`zstd` transparently instead.
 - Enforces `Security.MaxResponseBodySize` (default 10 MB): a download whose response body exceeds the limit fails with a "streamed response body exceeds size limit" error and leaves no file behind — it is never silently truncated. Raise the limit for large files (see below)
 
 ### Memory Considerations
@@ -405,7 +405,7 @@ speed := httpc.FormatSpeed(1048576.0)  // "1.00 MB/s"
 
 ## Examples
 
-See the [17_file_operations.go](../examples/17_file_operations.go) example for complete working code.
+See the [17_file_operations](../examples/17_file_operations/main.go) example for complete working code.
 
 
 ---

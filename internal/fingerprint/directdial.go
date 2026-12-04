@@ -60,6 +60,7 @@ func newValidatingDialerFactory(cfg Config) tls_client.ProxyDialerFactory {
 // use (net.Dialer is, and the config fields are read-only snapshots).
 type validatingDialer struct {
 	exemptNets      []*net.IPNet
+	blockBenchmark  bool
 	allowPrivateIPs bool
 	tcp             *net.Dialer
 	// lookupIPAddr is the resolution seam: net.DefaultResolver.LookupIPAddr
@@ -80,6 +81,7 @@ func newValidatingDialer(cfg Config, localAddr *net.TCPAddr) *validatingDialer {
 	}
 	return &validatingDialer{
 		exemptNets:      cfg.ExemptNets,
+		blockBenchmark:  cfg.BlockBenchmarkRange,
 		allowPrivateIPs: cfg.AllowPrivateIPs,
 		tcp:             &net.Dialer{LocalAddr: localAddr},
 		lookupIPAddr:    lookup,
@@ -104,10 +106,9 @@ func (d *validatingDialer) Dial(network, addr string) (net.Conn, error) {
 func (d *validatingDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	// Context-less H2 replacement dials carry no deadline; without a bound
 	// the TCP dial (and the uTLS handshake above it) hangs forever on an
-	// unreachable target. Apply the default only when the context has none.
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, contextlessDialTimeout)
+	// unreachable target (see withDialDeadline in proxydial.go).
+	ctx, cancel := withDialDeadline(ctx)
+	if cancel != nil {
 		defer cancel()
 	}
 	allowPrivateIPs := d.allowPrivateIPs
@@ -135,7 +136,7 @@ func (d *validatingDialer) DialContext(ctx context.Context, network, addr string
 // fingerprint prefix; dialTimeout 0 keeps the shared 10s DNS cap, and the
 // lookup seam preserves the test override.
 func (d *validatingDialer) resolveAndValidate(ctx context.Context, addr string) ([]string, error) {
-	candidates, err := validation.ValidatedCandidates(ctx, addr, d.exemptNets, 0, d.lookupIPAddr)
+	candidates, err := validation.ValidatedCandidates(ctx, addr, d.exemptNets, d.blockBenchmark, 0, d.lookupIPAddr)
 	if err != nil {
 		return nil, fmt.Errorf("fingerprint: SSRF protection: %w", err)
 	}

@@ -36,6 +36,11 @@ type Doer interface {
 
 // Client is the main interface for making HTTP requests.
 // It extends Doer with convenience methods and lifecycle management.
+//
+// All request methods share the same error semantics: a non-nil error is
+// returned when execution fails (network, timeout, TLS, HTTP transport) —
+// classified as a *ClientError, see ClientError — or when a request option
+// is rejected (e.g. ErrInvalidTimeout from WithTimeout).
 type Client interface {
 	Doer
 
@@ -67,7 +72,8 @@ type Client interface {
 	// truncation — see DownloadConfig.
 	Download(ctx context.Context, url string, cfg *DownloadConfig, options ...RequestOption) (*DownloadResult, error)
 
-	// Close releases resources held by the client
+	// Close releases resources held by the client. It returns an error if
+	// resource release fails.
 	Close() error
 }
 
@@ -82,9 +88,8 @@ type DomainClienter interface {
 	// URL returns the base URL this client was constructed with.
 	URL() string
 	// Domain returns the hostname of the base URL (without port). Origin
-	// scoping (host:port comparison) is enforced internally by
-	// targetsBaseHost — compare against url.URL.Host, not Domain(), when
-	// matching origins.
+	// scoping compares the full host:port — compare against url.URL.Host,
+	// not Domain(), when matching origins.
 	Domain() string
 
 	// Session header management
@@ -154,10 +159,10 @@ type clientImpl struct {
 //	// Use custom configuration
 //	cfg := httpc.DefaultConfig()
 //	cfg.Timeouts.Request = 60 * time.Second
-//	client, err := httpc.New(cfg)
+//	client, err = httpc.New(cfg)
 //
 //	// Use preset configuration
-//	client, err := httpc.New(httpc.SecureConfig())
+//	client, err = httpc.New(httpc.SecureConfig())
 func New(cfg Config) (Client, error) {
 	cfg, err := validatedCopy(cfg)
 	if err != nil {
@@ -247,7 +252,12 @@ func newFromConfig(cfg Config) (Client, error) {
 
 	// Build middleware chain if middlewares are configured
 	if client.hasMiddlewares {
-		client.middlewareChain = client.buildMiddlewareChain(cfg.Middleware.Middlewares)
+		chain, chainErr := client.buildMiddlewareChain(cfg.Middleware.Middlewares)
+		if chainErr != nil {
+			_ = engineClient.Close() // construction failed; release the engine
+			return nil, fmt.Errorf("failed to build middleware chain: %w", chainErr)
+		}
+		client.middlewareChain = chain
 	}
 
 	return client, nil
@@ -304,6 +314,9 @@ func copyConfig(src Config) Config {
 		copy(dst.Security.SSRFExemptCIDRs, src.Security.SSRFExemptCIDRs)
 	}
 
+	// Defensive only: validatedCopy parses exempt CIDRs strictly AFTER this
+	// copy, so src.parsedCIDRs is empty on every production path (tests
+	// construct pre-parsed configs directly).
 	if len(src.parsedCIDRs) > 0 {
 		dst.parsedCIDRs = make([]*net.IPNet, len(src.parsedCIDRs))
 		copy(dst.parsedCIDRs, src.parsedCIDRs)
@@ -325,7 +338,7 @@ func copyConfig(src Config) Config {
 // shared interface does not expose at all. The terminal handler therefore reads them
 // via a concrete-type assertion. This is a deliberate, bounded coupling to
 // *engine.Request with a graceful fallback — see finalHandler.
-func (c *clientImpl) buildMiddlewareChain(middlewares []MiddlewareFunc) Handler {
+func (c *clientImpl) buildMiddlewareChain(middlewares []MiddlewareFunc) (chain Handler, err error) {
 	finalHandler := func(ctx context.Context, req RequestMutator) (ResponseMutator, error) {
 		reqCtx := req.Context()
 		if reqCtx == nil {
@@ -396,7 +409,18 @@ func (c *clientImpl) buildMiddlewareChain(middlewares []MiddlewareFunc) Handler 
 		return resp, nil
 	}
 
-	return Chain(middlewares...)(finalHandler)
+	// SEC-003: the wrapping pass runs at construction, outside the request-path
+	// recover nets. A middleware factory that panics while wrapping is converted
+	// to an error instead of escaping New().
+	defer func() {
+		if r := recover(); r != nil {
+			chain = nil
+			err = panicToError(r)
+		}
+	}()
+
+	chain = Chain(middlewares...)(finalHandler)
+	return chain, nil
 }
 
 // Get makes a GET request to the specified URL using the client's configuration.
@@ -601,6 +625,12 @@ func getDefaultClient() (Client, error) {
 // CloseDefaultClient closes the default client and resets it.
 // After calling this, the next package-level function call will create a new client.
 // This function is safe for concurrent use.
+//
+// Requests already resolved through the singleton when Close runs are not
+// waited on: an in-flight request observes the close as a transport error
+// (the same documented semantics as SetDefaultClient). It never blocks.
+// Returns the underlying client's Close error; nil when no default client
+// is set.
 func CloseDefaultClient() error {
 	defaultClientMu.Lock()
 	defer defaultClientMu.Unlock()
@@ -798,7 +828,9 @@ func withDefault(ctx context.Context, method, url string, options []RequestOptio
 
 // extractProxyOption returns the WithProxy option carried on options, or nil.
 // WithProxy is a routing option (see proxyOption): it is stripped before the
-// request executes and never reaches the engine.
+// request executes and never reaches the engine. Routing options are
+// FIRST-wins — unlike ordinary options' last-wins overwrite — so a composed
+// base option list cannot be overridden by a later WithProxy.
 func extractProxyOption(options []RequestOption) *proxyOption {
 	for _, opt := range options {
 		if po, ok := opt.(*proxyOption); ok {
@@ -810,7 +842,7 @@ func extractProxyOption(options []RequestOption) *proxyOption {
 
 // extractFingerprintOption returns the WithTLSFingerprint option carried on
 // options, or nil. Like WithProxy it is a routing option, stripped before the
-// request executes.
+// request executes, and FIRST-wins among its kind.
 func extractFingerprintOption(options []RequestOption) *fingerprintOption {
 	for _, opt := range options {
 		if fo, ok := opt.(*fingerprintOption); ok {
@@ -822,7 +854,7 @@ func extractFingerprintOption(options []RequestOption) *fingerprintOption {
 
 // extractSystemProxyOption reports whether a WithSystemProxy routing option is
 // carried on options. Like WithProxy and WithTLSFingerprint it is stripped
-// before the request executes.
+// before the request executes and is FIRST-wins among routing options.
 func extractSystemProxyOption(options []RequestOption) bool {
 	for _, opt := range options {
 		if _, ok := opt.(*systemProxyOption); ok {
@@ -896,42 +928,51 @@ func resolvePackageClient(options []RequestOption) (Client, []RequestOption, err
 // and lifecycle.
 
 // Get makes a GET request to the specified URL using the default client.
+// Error semantics: see Client.
 func Get(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "GET", url, options)
 }
 
 // Post makes a POST request to the specified URL using the default client.
+// Error semantics: see Client.
 func Post(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "POST", url, options)
 }
 
 // Put makes a PUT request to the specified URL using the default client.
+// Error semantics: see Client.
 func Put(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "PUT", url, options)
 }
 
 // Patch makes a PATCH request to the specified URL using the default client.
+// Error semantics: see Client.
 func Patch(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "PATCH", url, options)
 }
 
 // Delete makes a DELETE request to the specified URL using the default client.
+// Error semantics: see Client.
 func Delete(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "DELETE", url, options)
 }
 
 // Head makes a HEAD request to the specified URL using the default client.
+// Error semantics: see Client.
 func Head(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "HEAD", url, options)
 }
 
 // Options makes an OPTIONS request to the specified URL using the default client.
+// Error semantics: see Client.
 func Options(url string, options ...RequestOption) (*Result, error) {
 	return withDefault(backgroundCtx, "OPTIONS", url, options)
 }
 
 // Request executes an HTTP request with the given method using the default client.
 // The context parameter allows for timeout and cancellation control.
+// Returns an error when execution fails (classified as a *ClientError, see
+// ClientError) or when a request option is rejected (e.g. ErrInvalidTimeout).
 //
 // Example:
 //
@@ -952,7 +993,7 @@ func Request(ctx context.Context, method, url string, options ...RequestOption) 
 // flight on it — goroutines that already resolved the old client may observe
 // connection errors. Swap the default only at startup or during a quiescent
 // window, never under live traffic.
-// Only *clientImpl instances created by this package are supported.
+// Only clients created by this package (New, NewDefault, or a preset) are supported.
 // Returns an error if client is nil, not created by this package, or already closed.
 func SetDefaultClient(client Client) error {
 	if client == nil {
@@ -1050,9 +1091,7 @@ func convertResponseToResult(resp ResponseMutator) *Result {
 		// wrapper forwards it: embedding or delegating to the underlying
 		// *engine.Response satisfies this assertion for free. A wrapper that
 		// hides the underlying response loses Meta.ProxyURL (documented in the
-		// middleware package docs) — previously even a forwarding wrapper
-		// lost it, because the attribution was reachable only via the
-		// concrete type assertion above.
+		// middleware package docs).
 		if p, ok := resp.(interface{ ProxyURL() string }); ok {
 			b.meta.ProxyURL = p.ProxyURL()
 		}

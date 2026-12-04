@@ -26,6 +26,15 @@ config := httpc.DefaultConfig()
 config.Connection.EnableSystemProxy = true // reads env vars + platform settings
 ```
 
+> **Static proxy only:** detection reads `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`,
+> the Windows registry's `ProxyEnable`/`ProxyServer`, and macOS's per-service
+> Web/Secure Web Proxy. PAC scripts ("Use automatic configuration script" /
+> `AutoConfigURL`) and WPAD ("Automatically detect settings") are **not**
+> evaluated — on a PAC-only network no proxy is detected and requests connect
+> directly; set `ProxyURL` (or the environment variables) explicitly there.
+> Windows `ProxyOverride` and macOS bypass domains are honored, including
+> wildcard entries (`*.corp.example`, `192.168.*`) and `<local>`.
+
 ## Proxy Pool (Rotation + Circuit Breaking)
 
 Distribute requests across multiple proxies with automatic failover and
@@ -47,9 +56,11 @@ config.Connection.ProxyFailureThreshold = 5
 config.Connection.ProxyCooldown = 60 * time.Second
 
 // Rotate proxy on 403 (IP-based blocking). The request is retried
-// through a different proxy IP. Requires Retry.MaxRetries > 0.
-// Unlike connection failures, status-based rotation does NOT circuit-break
-// the proxy — blocks are often target-specific.
+// through a different proxy IP. With a pool longer than 1 and no ProxyURL,
+// the retry budget is raised to len(pool)-1 even from an explicit
+// Retry.MaxRetries = 0 — an explicit budget (as here) still applies when
+// larger. Unlike connection failures, status-based rotation does NOT
+// circuit-break the proxy — blocks are often target-specific.
 config.Connection.ProxyRotateOnStatus = []int{403}
 config.Retry.MaxRetries = 3
 ```
@@ -88,10 +99,12 @@ config.Connection.EnableProxyPoolHTTP2 = true // requires EnableHTTP2 (default)
 When to enable it:
 
 - **Stable pool + high concurrency to the same host** — the multiplexing win.
-  Local benchmark (4 proxies, 50 concurrent requests, warm pools): p50
-  1.9 ms → 0.6 ms, p99 6.1 ms → 2.3 ms, new tunnels per request
-  0.12 → 0 (each avoided tunnel saves a CONNECT + TLS handshake ≈ 1+ RTT
-  through a real proxy).
+  From one local run (4 proxies, 50 concurrent requests, warm pools;
+  illustrative, not a pinned regression baseline): p50 1.9 ms → 0.6 ms,
+  p99 6.1 ms → 2.3 ms, new tunnels per request 0.12 → 0 (each avoided
+  tunnel saves a CONNECT + TLS handshake ≈ 1+ RTT through a real proxy).
+  Reproduce locally with the `BenchmarkProxyPoolTransportModes` benchmark
+  in `proxy_pool_test.go`, which reports the same p50/p99/tunnel metrics.
 - Leave it **off** when requests must not be correlatable: requests routed
   to the same proxy share that proxy's connections, including concurrent
   ones. Note that `ProxyRotatePerRequest` does **not** prevent this —
@@ -99,12 +112,14 @@ When to enable it:
   drain only reaches connections that are no longer in flight.
 
 Requires `EnableHTTP2` (the combination is rejected by `ValidateConfig`).
-Connection limits (`MaxConnsPerHost`, `MaxIdleConnsPerHost`) apply per proxy
-transport (process-wide ceiling = limit × pool size); `MaxTotalConns` still
-caps all dials globally. Cold bursts after idle timeouts open ~one
-connection per concurrent request in both modes — the win applies once
-pools are warm. With `Security.TLSFingerprint` the fingerprint transport's
-own per-proxy backends apply and this option is ignored.
+The public connection limit is `MaxConnsPerHost` — it applies per proxy
+transport (process-wide ceiling = limit × pool size), and per-host idle
+connections are derived from it; an internal process-wide dial ceiling
+(default 1000) caps all connections regardless. Cold bursts after idle
+timeouts open ~one connection per concurrent request in both modes — the
+win applies once pools are warm. With `Security.TLSFingerprint` the
+fingerprint transport's own per-proxy backends apply and this option is
+ignored.
 
 ## Which Proxy Served a Request?
 

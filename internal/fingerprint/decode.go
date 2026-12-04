@@ -1,12 +1,14 @@
 // Response-body decoding for the fingerprint path.
 //
-// The browser profiles advertise "gzip, deflate, br, zstd", but the httpc
-// engine's own decompressor handles only gzip/deflate, so the fingerprint
-// transport decodes every response itself and hands the engine an identity
-// body (Content-Encoding/Content-Length headers removed, ContentLength
-// reset), exactly where the engine reads them — on the final response
-// object. Streaming stays streaming: bodies are wrapped with lazy readers,
-// never buffered.
+// The browser profiles advertise "gzip, deflate, br, zstd". The httpc engine
+// decodes those on the stdlib response pipeline, but the fingerprint
+// transport runs on the fhttp fork — its response bodies leave the backend
+// before the engine's pipeline sees them — so this path decodes every
+// response itself and hands the engine an identity body
+// (Content-Encoding/Content-Length headers removed, ContentLength reset),
+// exactly where the engine reads them — on the final response object.
+// Streaming stays streaming: bodies are wrapped with lazy readers, never
+// buffered.
 //
 // Reader pools and the ownership chain ported from github.com/enetx/surf
 // (middleware_response.go + pools.go), Copyright enetx/surf authors, MIT
@@ -19,17 +21,14 @@
 //   - An unknown encoding token in the chain fails the round trip loudly.
 //     Upstream stripped the headers and silently passed compressed bytes
 //     as the body — a data-integrity defect.
-//   - "deflate" accepts both zlib-wrapped and raw deflate streams (header
-//     sniffed before any byte is consumed), fixing upstream's zlib-only
-//     strictness.
+//   - "deflate" accepts both zlib-wrapped and raw deflate streams via the
+//     shared internal/compression decoder; FDICT / oversized-window zlib
+//     streams fail the response instead of decoding from mid-payload.
 
 package fingerprint
 
 import (
-	"bufio"
-	"compress/flate"
 	"compress/gzip"
-	"compress/zlib"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +39,8 @@ import (
 	"github.com/andybalholm/brotli"
 	ehttp "github.com/bogdanfinn/fhttp"
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/cybergodev/httpc/internal/compression"
 )
 
 // decodedReadCloser owns both the decoder and the encoded source it wraps.
@@ -70,9 +71,10 @@ var (
 	zstdDecoderPool = sync.Pool{
 		New: func() any {
 			// zstd.NewReader without options cannot fail (the discarded
-			// error is only reachable via options like WithDecoderRaw); if it
-			// ever did, the nil falls through acquireZstdReader's type
-			// assertion to a fresh decoder instead of poisoning the pool.
+			// error is only reachable via options like WithDecoderRaw). Safety
+			// rests on that contract: a typed-nil decoder would PASS the pool's
+			// type assertion (the interface carries the type) and nil-deref at
+			// Reset, not fall through to a fresh decoder.
 			dec, _ := zstd.NewReader(nil)
 			return dec
 		},
@@ -143,6 +145,15 @@ func (br *brotliReadCloser) Close() error {
 }
 
 // acquireGzipReader gets a gzip.Reader from the pool and resets it onto r.
+//
+// POLICY NOTE — Reset-failure handling differs from the engine's twin pool
+// (internal/engine/response.go createDecompressor), which DISCARDS a
+// Reset-failed gzip reader. Both are safe: stdlib gzip.Reader.Reset assigns
+// the fresh struct fields BEFORE reading the header, so a failed Reset
+// leaves no sticky per-stream state — re-pooling here cannot corrupt the
+// next user, and discarding there only costs one allocation. The two pools
+// are deliberately separate implementations (different input wrapping); keep
+// this note in sync on both sides if either policy changes.
 func acquireGzipReader(r io.Reader) (io.ReadCloser, error) {
 	gr := gzipReaderPool.Get().(*gzip.Reader)
 	if err := gr.Reset(r); err != nil {
@@ -153,6 +164,7 @@ func acquireGzipReader(r io.Reader) (io.ReadCloser, error) {
 }
 
 // acquireBrotliReader gets a brotli.Reader from the pool and resets it onto r.
+// See acquireGzipReader for the Reset-failure policy note.
 func acquireBrotliReader(r io.Reader) (io.ReadCloser, error) {
 	br := brotliReaderPool.Get().(*brotli.Reader)
 	if err := br.Reset(r); err != nil {
@@ -163,6 +175,7 @@ func acquireBrotliReader(r io.Reader) (io.ReadCloser, error) {
 }
 
 // acquireZstdReader gets a zstd.Decoder from the pool and resets it onto r.
+// See acquireGzipReader for the Reset-failure policy note.
 func acquireZstdReader(r io.Reader) (io.ReadCloser, error) {
 	dec := zstdDecoderPool.Get().(*zstd.Decoder)
 	if err := dec.Reset(r); err != nil {
@@ -170,21 +183,6 @@ func acquireZstdReader(r io.Reader) (io.ReadCloser, error) {
 		return nil, err
 	}
 	return &zstdReadCloser{dec: dec}, nil
-}
-
-// newDeflateReader decodes "deflate" content: most servers send zlib-wrapped
-// streams, some send raw deflate (a decades-old server quirk). The two-byte
-// zlib header is sniffed through a peeking buffer before anything is
-// consumed, so the raw fallback sees the complete stream.
-func newDeflateReader(r io.Reader) io.ReadCloser {
-	buffered := bufio.NewReader(r)
-	if hdr, err := buffered.Peek(2); err == nil &&
-		hdr[0]&0x0f == 8 && (uint16(hdr[0])<<8|uint16(hdr[1]))%31 == 0 {
-		if zr, err := zlib.NewReader(buffered); err == nil {
-			return zr
-		}
-	}
-	return flate.NewReader(buffered)
 }
 
 // decodeResponse decodes resp.Body's Content-Encoding chain in place: the
@@ -234,7 +232,7 @@ func decodeResponse(resp *http.Response) error {
 		case "", "identity":
 			continue
 		case "deflate":
-			decoder = newDeflateReader(reader)
+			decoder, err = compression.NewDeflateReader(reader)
 		case "gzip":
 			decoder, err = acquireGzipReader(reader)
 		case "br":
@@ -243,11 +241,18 @@ func decodeResponse(resp *http.Response) error {
 			decoder, err = acquireZstdReader(reader)
 		default:
 			_ = reader.Close() // best-effort: the chain is unusable after an unsupported encoding
+			// The unwind above already closed the transport body (the chain's
+			// innermost source). Point Body at NoBody so the caller's
+			// best-effort Close is a no-op instead of closing it a second
+			// time — break the close-exactly-once contract and any future
+			// body pooling here hands one reader to two responses.
+			resp.Body = http.NoBody
 			return fmt.Errorf("fingerprint: unsupported Content-Encoding %q in %q: cannot decode response body", enc, encoding)
 		}
 
 		if err != nil {
 			_ = reader.Close() // best-effort: decoder acquisition failed, unwind the chain
+			resp.Body = http.NoBody
 			return fmt.Errorf("fingerprint: %s decoder: %w", enc, err)
 		}
 

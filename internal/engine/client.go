@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,11 +95,20 @@ type Config struct {
 	ValidateHeaders         bool
 	StrictContentLength     bool
 
+	// DisablePerRequestSSRFOverride locks the SSRF posture: per-request
+	// AllowPrivateIPs overrides are ignored in both directions. Default false
+	// honors them (see the public SecurityConfig field).
+	DisablePerRequestSSRFOverride bool
+
 	MaxRetries    int
 	RetryDelay    time.Duration
 	MaxRetryDelay time.Duration
 	BackoffFactor float64
 	Jitter        bool
+
+	// MaxRetryBodySize caps the retry pre-buffer of io.Reader bodies in
+	// bytes. <= 0 selects the default (defaultRetryBodySize).
+	MaxRetryBodySize int64
 
 	// RetryNonIdempotent allows retrying non-idempotent methods (POST, PATCH,
 	// and custom methods). Default false: a timeout or retryable 5xx may
@@ -121,7 +129,11 @@ type Config struct {
 	UserAgent       string
 	Headers         map[string]string
 	FollowRedirects bool
-	MaxRedirects    int
+	// MaxRedirects is the CheckRedirect cap. A config value of 0 means "not
+	// configured" and is normalized to defaultMaxRedirects before the
+	// per-request override is applied, so the transport only ever sees 0 via
+	// the explicit WithMaxRedirects(0) pointer, where it disables following.
+	MaxRedirects int
 
 	// EnableCookies enables automatic cookie handling; the jar itself lives on
 	// Connection.CookieJar.
@@ -186,11 +198,12 @@ func NewClient(config *Config, opts ...clientOption) (*Client, error) {
 	client.retryEngine = newRetryEngine(config)
 
 	validatorConfig := &security.Config{
-		ValidateURL:        config.ValidateURL,
-		ValidateHeaders:    config.ValidateHeaders,
-		MaxRequestBodySize: config.MaxRequestBodySize,
-		AllowPrivateIPs:    config.Connection.AllowPrivateIPs,
-		ExemptNets:         config.Connection.ExemptNets,
+		ValidateURL:         config.ValidateURL,
+		ValidateHeaders:     config.ValidateHeaders,
+		MaxRequestBodySize:  config.MaxRequestBodySize,
+		AllowPrivateIPs:     config.Connection.AllowPrivateIPs,
+		ExemptNets:          config.Connection.ExemptNets,
+		BlockBenchmarkRange: config.Connection.BlockBenchmarkRange,
 	}
 	client.validator = security.NewValidatorWithConfig(validatorConfig)
 
@@ -244,7 +257,11 @@ func closeBodyReader(r io.Reader) {
 // defensive (nil, nil) fallback) previously carried verbatim copies of this
 // block; the single definition keeps them from drifting.
 func transferCancelOwnership(resp *Response, overallCancel *context.CancelFunc) {
-	if *overallCancel == nil || resp.rawBodyReader == nil {
+	// Read rawBodyReader through the bodyMu-disciplined getter (matching the
+	// streaming write path and ReleaseResponse); cancelFunc has no accessor —
+	// its direct reads/writes here and in the streaming path are safe because
+	// the Response has not escaped to the caller yet (single goroutine).
+	if *overallCancel == nil || resp.RawBodyReader() == nil {
 		return
 	}
 	if prev := resp.cancelFunc; prev != nil {
@@ -341,12 +358,16 @@ func (c *Client) Request(ctx context.Context, method, url string, options ...Req
 	// validator reads the same override directly from secReq below.
 	// A nil context must be tolerated here like everywhere else in the engine
 	// (context.WithValue(nil, ...) panics).
-	if override := req.AllowPrivateIPs(); override != nil {
-		reqCtx := req.Context()
-		if reqCtx == nil {
-			reqCtx = backgroundCtx
+	// DisablePerRequestSSRFOverride locks the posture: the override is then
+	// ignored in both directions and the configured stance applies.
+	if !c.config.DisablePerRequestSSRFOverride {
+		if override := req.AllowPrivateIPs(); override != nil {
+			reqCtx := req.Context()
+			if reqCtx == nil {
+				reqCtx = backgroundCtx
+			}
+			req.SetContext(connection.WithAllowPrivateIPsOverride(reqCtx, *override))
 		}
-		req.SetContext(connection.WithAllowPrivateIPsOverride(reqCtx, *override))
 	}
 
 	// Use pooled security.Request for validation
@@ -354,7 +375,9 @@ func (c *Client) Request(ctx context.Context, method, url string, options ...Req
 	secReq.URL = req.URL()
 	secReq.Headers = req.Headers()
 	secReq.Body = req.Body()
-	secReq.AllowPrivateIPs = req.AllowPrivateIPs()
+	if !c.config.DisablePerRequestSSRFOverride {
+		secReq.AllowPrivateIPs = req.AllowPrivateIPs()
+	}
 
 	validationErr := c.validator.ValidateRequest(secReq)
 	c.putSecurityRequest(secReq)
@@ -455,8 +478,51 @@ func (c *Client) drainAndCloseBody(body io.ReadCloser) {
 	_ = body.Close() // best-effort cleanup
 }
 
+// proxyRotationSeed is the per-request rotation state resolved once before the
+// attempts run: ok reports whether a base proxy index was reserved (false when
+// no proxy is configured or the pool did not hand out an index), and baseIdx
+// is that index — consumed inline by the fast path, or +attempt per retry by
+// the slow path.
+type proxyRotationSeed struct {
+	baseIdx int
+	ok      bool
+}
+
+// attachProxyContext installs the per-request proxy recorder on ctx — the
+// single assembly point shared by the zero-retry fast path and the slow retry
+// path, which previously hand-copied the same "HasProxy gate → recorder →
+// NextProxyIndex → CloseIdleConnections" sequence. Only a configured proxy
+// touches the request context: without one, ctx (possibly nil) passes through
+// and no recorder is allocated, keeping the direct path allocation-free.
+// rotate requests a rotation base index from the pool; when one is reserved
+// and ProxyRotatePerRequest is set, idle connections are closed so the
+// transport re-evaluates Proxy() instead of reusing the previous tunnel.
+func (c *Client) attachProxyContext(ctx context.Context, rotate bool) (context.Context, *connection.ProxyRecorder, proxyRotationSeed) {
+	if c.connectionPool == nil || !c.connectionPool.HasProxy() {
+		return ctx, nil, proxyRotationSeed{}
+	}
+	if ctx == nil {
+		ctx = backgroundCtx
+	}
+	rec := &connection.ProxyRecorder{}
+	ctx = connection.WithProxyRecorder(ctx, rec)
+	var seed proxyRotationSeed
+	if rotate {
+		idx, ok := c.connectionPool.NextProxyIndex()
+		seed.baseIdx, seed.ok = idx, ok
+		if ok && c.config.ProxyRotatePerRequest {
+			c.connectionPool.CloseIdleConnections()
+		}
+	}
+	return ctx, rec, seed
+}
+
 // executeWithRetry executes a request with intelligent retry logic.
 // Optimized for performance with minimal allocations and efficient error handling.
+// defaultRetryBodySize caps the retry pre-buffer of io.Reader bodies when
+// Config.MaxRetryBodySize is unset (<= 0).
+const defaultRetryBodySize int64 = 100 * 1024 * 1024 // 100MB
+
 func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 	// Determine max retries: maxRetriesUnset = not configured (use config default), 0 = explicitly disabled
 	maxRetries := req.MaxRetries()
@@ -493,6 +559,17 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 		}
 	}
 
+	// SAFETY: a streamed multipart body with generic io.Reader sources is
+	// single-shot — Build runs per attempt and the shared *FormData would
+	// re-wrap an exhausted reader, silently uploading an empty part on every
+	// retry. Fail fast with an actionable error instead; WithFileFromPath
+	// sources re-open per attempt and are unaffected.
+	if maxRetries > 0 && formDataHasGenericStreams(req.body) {
+		return nil, classifyError(fmt.Errorf(
+			"streamed multipart body with io.Reader sources cannot be retried (the reader is exhausted after the first attempt); use WithFileFromPath for retryable uploads or set MaxRetries to 0"),
+			req.URL(), req.Method(), 0)
+	}
+
 	// Fast path: no retries configured (most common case)
 	// Skip deep copy since request is only executed once — original req
 	// is returned to pool by caller's defer putRequest regardless.
@@ -500,23 +577,15 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 		// Attach a per-request proxy recorder so the transport's Proxy
 		// callback can report which proxy it selected. Only when a proxy is
 		// actually configured — keeps the direct-connection path allocation-free.
-		var proxyRec *connection.ProxyRecorder
-		if c.connectionPool != nil && c.connectionPool.HasProxy() {
-			proxyRec = &connection.ProxyRecorder{}
-			baseCtx := req.Context()
-			if baseCtx == nil {
-				baseCtx = backgroundCtx
-			}
-			// Per-request proxy rotation: even without retries, reserve a unique
-			// proxy index and close idle connections so the transport calls Proxy()
-			// instead of reusing the previous request's tunnel.
-			if c.config.ProxyRotatePerRequest {
-				if baseIdx, ok := c.connectionPool.NextProxyIndex(); ok {
-					baseCtx = connection.WithProxyAttempt(baseCtx, baseIdx)
-					c.connectionPool.CloseIdleConnections()
-				}
-			}
-			req.SetContext(connection.WithProxyRecorder(baseCtx, proxyRec))
+		// Per-request proxy rotation: even without retries, reserve a unique
+		// proxy index and close idle connections so the transport calls Proxy()
+		// instead of reusing the previous request's tunnel (see attachProxyContext).
+		reqCtx, proxyRec, seed := c.attachProxyContext(req.Context(), c.config.ProxyRotatePerRequest)
+		if seed.ok {
+			reqCtx = connection.WithProxyAttempt(reqCtx, seed.baseIdx)
+		}
+		if proxyRec != nil {
+			req.SetContext(reqCtx)
 		}
 		resp, err := c.executeRequest(req, true)
 		if err != nil {
@@ -572,7 +641,8 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 	// Buffer io.Reader body for retry safety. io.Reader is consumed on
 	// first use, so subsequent retry attempts would send an empty body.
 	// Converting to []byte allows Build() to create a fresh reader per attempt.
-	// SECURITY: Cap at maxRetryBodySize to prevent OOM from large streams.
+	// SECURITY: Cap the pre-buffer (Config.MaxRetryBodySize, default 100MB)
+	// to prevent OOM from large streams.
 	if req.body != nil {
 		if r, ok := req.body.(io.Reader); ok {
 			// A typed-nil reader ((*bytes.Reader)(nil)) would panic in
@@ -585,17 +655,20 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 			// 100MB: ctx cancellation does not interrupt reading a caller
 			// supplied source (e.g. a file), and the request can only fail
 			// with the same error class after the read.
-			if retryCtx != nil {
-				if err := retryCtx.Err(); err != nil {
-					if overallCancel != nil {
-						overallCancel()
-					}
-					return nil, classifyError(err, req.URL(), req.Method(), 0)
+			// retryCtx is always non-nil here (nil fell back to backgroundCtx
+			// above), so no nil guard precedes the check.
+			if err := retryCtx.Err(); err != nil {
+				if overallCancel != nil {
+					overallCancel()
 				}
+				return nil, classifyError(err, req.URL(), req.Method(), 0)
 			}
 
-			const maxRetryBodySize int64 = 100 * 1024 * 1024 // 100MB
-			limited := io.LimitReader(r, maxRetryBodySize+1)
+			retryCap := c.config.MaxRetryBodySize
+			if retryCap <= 0 {
+				retryCap = defaultRetryBodySize
+			}
+			limited := io.LimitReader(r, retryCap+1)
 			buf, readErr := io.ReadAll(limited)
 			if readErr != nil {
 				closeBodyReader(r) // aborting: the caller's reader is not reused
@@ -604,13 +677,13 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 				}
 				return nil, classifyError(fmt.Errorf("buffer request body failed: %w", readErr), req.URL(), req.Method(), 0)
 			}
-			if int64(len(buf)) > maxRetryBodySize {
+			if int64(len(buf)) > retryCap {
 				closeBodyReader(r) // aborting (body too large to retry)
 				if overallCancel != nil {
 					overallCancel()
 				}
 				return nil, classifyError(
-					fmt.Errorf("retry not supported for streaming bodies exceeding %d bytes", maxRetryBodySize),
+					fmt.Errorf("retry not supported for streaming bodies exceeding %d bytes", retryCap),
 					req.URL(), req.Method(), 0,
 				)
 			}
@@ -630,33 +703,21 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 	//   - Intra-request rotation: retry N lands on a different proxy than N-1.
 	//   - Redirect-safe: all Proxy calls within one attempt share the same index,
 	//     so redirect-following cannot desynchronize the rotation.
-	retryBaseCtx := req.Context()
 	// Attach the proxy recorder before the loop so every attempt (and each
 	// redirect hop within an attempt) records its selected proxy; Last()
 	// after the final attempt yields the proxy that produced the response.
-	// As in the fast path, only when a proxy is actually configured.
-	var proxyRec *connection.ProxyRecorder
-	if c.connectionPool != nil && c.connectionPool.HasProxy() {
-		proxyRec = &connection.ProxyRecorder{}
-		retryBaseCtx = connection.WithProxyRecorder(retryBaseCtx, proxyRec)
-	}
-	baseProxyIdx := 0
+	// As in the fast path, only when a proxy is actually configured — the
+	// recorder injection and the index reservation share attachProxyContext.
 	// Rotation requires an actual proxy pool: with a custom transport
 	// (connectionPool == nil) the flag must zero out, or every retry would
 	// attach a WithProxyAttempt value no consumer reads while debug logs
 	// printed phantom proxy indexes.
-	useProxyRotation := (len(c.config.ExtraRetryableStatusCodes) > 0 || c.config.ProxyRotatePerRequest) && c.connectionPool != nil
-	if useProxyRotation {
-		var ok bool
-		baseProxyIdx, ok = c.connectionPool.NextProxyIndex()
-		useProxyRotation = ok // false if pool wasn't actually created
-		// Per-request rotation: close idle connections from previous requests
-		// so the transport re-evaluates Proxy() instead of reusing the
-		// previous request's tunnel.
-		if useProxyRotation && c.config.ProxyRotatePerRequest {
-			c.connectionPool.CloseIdleConnections()
-		}
-	}
+	retryBaseCtx, proxyRec, seed := c.attachProxyContext(
+		req.Context(),
+		len(c.config.ExtraRetryableStatusCodes) > 0 || c.config.ProxyRotatePerRequest,
+	)
+	baseProxyIdx := seed.baseIdx
+	useProxyRotation := seed.ok // false if pool wasn't actually created
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if useProxyRotation {
@@ -714,11 +775,14 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 			proxyConnFailed := useProxyRotation && attempt < maxRetries &&
 				errors.Is(err, connection.ErrProxyConnectionFailed)
 
-			// Fast path: the retry budget always wins.
+			// Budget exhausted: the terminal error carries ErrorTypeRetryExhausted
+			// (the primary detection surface) and wraps the LAST attempt's
+			// classified error as Cause, so errors.Is/As still reach the
+			// specific failure mode (Timeout, Network, …).
 			if attempt >= maxRetries {
 				releaseLastResp(&lastResp)
 				clientErr.Attempts = attempt + 1
-				return nil, clientErr
+				return nil, newRetryExhaustedError(clientErr, attempt+1)
 			}
 
 			// The retry policy decides. A custom RetryPolicy overrides the
@@ -826,8 +890,10 @@ func (c *Client) executeWithRetry(req *Request) (*Response, error) {
 	if lastErr != nil {
 		if clientErr, ok := lastErr.(*ClientError); ok {
 			clientErr.Attempts = maxRetries + 1
-			clientErr.Type = ErrorTypeRetryExhausted
-			return nil, clientErr
+			// Same wrapper shape as the budget-exhausted branch above; this
+			// path is unreachable with the current loop (every iteration
+			// returns) and exists only for robustness.
+			return nil, newRetryExhaustedError(clientErr, maxRetries+1)
 		}
 		return nil, fmt.Errorf("request failed after %d attempts: %w", maxRetries+1, lastErr)
 	}
@@ -891,6 +957,11 @@ func releaseLastResp(lastResp **Response) {
 
 const (
 	defaultMaxDrain int64 = 10 * 1024 * 1024 // 10MB
+
+	// defaultMaxRedirects is the fallback redirect cap for an unset
+	// (non-positive) Config.MaxRedirects, applied before the per-request
+	// override — see the settings computation in executeRequest.
+	defaultMaxRedirects = 10
 )
 
 // backgroundCtx is a convenience alias for context.Background(), used as the
@@ -967,7 +1038,14 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 	}
 
 	followRedirects := effectiveFollowRedirects(c.config, req)
+	// Engine-level 0 means "not configured": normalize it to the default cap
+	// BEFORE the per-request override is applied. The override is a pointer,
+	// so an explicit WithMaxRedirects(0) still reaches the transport as a
+	// disable — zero in settings is unambiguously the explicit disable.
 	maxRedirects := c.config.MaxRedirects
+	if maxRedirects <= 0 {
+		maxRedirects = defaultMaxRedirects
+	}
 	if req.MaxRedirects() != nil {
 		maxRedirects = *req.MaxRedirects()
 	}
@@ -990,10 +1068,20 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 		return sanitizedURL
 	}
 
+	// Dynamic auth hook: runs before Build (its headers join the built
+	// request) and before onRequest (an onRequest writing Authorization
+	// intentionally wins). Re-fires on every retry attempt so time- or
+	// nonce-based schemes refresh.
+	if reqCopy.authFunc != nil {
+		if err := reqCopy.authFunc(reqCopy); err != nil {
+			return nil, callbackClientError("authFunc", err, sanitizeOnce(), req.Method())
+		}
+	}
+
 	// Invoke OnRequest callback before building the HTTP request
 	if reqCopy.onRequest != nil {
 		if err := reqCopy.onRequest(reqCopy); err != nil {
-			return nil, classifyErrorWithSanitizedURL(fmt.Errorf("onRequest callback failed: %w", err), sanitizeOnce(), req.Method(), 0)
+			return nil, callbackClientError("onRequest", err, sanitizeOnce(), req.Method())
 		}
 	}
 
@@ -1015,8 +1103,9 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 	if httpResp == nil {
 		// Defensive: a caller-supplied RoundTripper may return (nil, nil).
 		// The buffered-path defer and responseProcessor.Process both
-		// dereference httpResp, so fail here instead of panicking. This keeps
-		// the (nil, nil) guard in executeWithRetry reachable.
+		// dereference httpResp, so fail here instead of panicking. Converting
+		// (nil, nil) to an error here is what makes executeWithRetry's own
+		// (nil, nil) guards unreachable in practice.
 		return nil, classifyErrorWithSanitizedURL(errors.New("no response from transport"), sanitizeOnce(), req.Method(), 0)
 	}
 
@@ -1032,7 +1121,7 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 		// caller-supplied Accept-Encoding (anything other than the engine's
 		// identity hint) means the encoding was explicitly requested, so the
 		// raw bytes are passed through untouched.
-		if enc := strings.TrimSpace(httpResp.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
+		if enc := effectiveContentEncoding(httpResp.Header); enc != "" {
 			if ae := httpReq.Header.Get("Accept-Encoding"); ae == "" || ae == "identity" {
 				c.drainAndCloseBody(httpResp.Body)
 				return nil, classifyErrorWithSanitizedURL(
@@ -1056,7 +1145,11 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 		// an oversize body (error) from one ending exactly at the limit (clean
 		// EOF) — see its Read implementation.
 		lr := getLimitReader(httpResp.Body, streamLimit+1)
-		resp.rawBodyReader = &streamBodyReader{reader: lr, source: httpResp.Body, limit: streamLimit}
+		// Write through the bodyMu-disciplined setter so the stream-field group
+		// (rawBodyReader/cancelFunc) has one locking convention across the file.
+		// cancelFunc has no setter; the write below is single-goroutine — the
+		// Response has not escaped to the caller yet.
+		resp.SetRawBodyReader(&streamBodyReader{reader: lr, source: httpResp.Body, limit: streamLimit})
 		resp.cancelFunc = streamCancel
 		setCancelFuncToNil() // Prevent deferred cancel; ReleaseResponse handles cleanup
 
@@ -1122,9 +1215,28 @@ func invokeOnResponse(reqCopy *Request, resp *Response, sanitizeOnce func() stri
 	}
 	if err := reqCopy.onResponse(resp); err != nil {
 		ReleaseResponse(resp)
-		return classifyErrorWithSanitizedURL(fmt.Errorf("onResponse callback failed: %w", err), sanitizeOnce(), reqCopy.Method(), 0)
+		return callbackClientError("onResponse", err, sanitizeOnce(), reqCopy.Method())
 	}
 	return nil
+}
+
+// callbackClientError builds the error for a failed user callback directly
+// instead of routing a "… callback failed: %w" wrapper through
+// classifyErrorWithSanitizedURL: when the callback's error wraps an inner
+// *ClientError (a callback making its own httpc call), the classifier's copy
+// branch unwraps to the inner error, drops the wrapper text, and would let
+// the inner request's Type/StatusCode read as this request's outcome.
+func callbackClientError(kind string, err error, sanitizedURL, method string) *ClientError {
+	ce := &ClientError{
+		Type:    ErrorTypeUnknown,
+		Message: kind + " callback failed",
+		Cause:   err,
+		URL:     sanitizedURL,
+		Method:  method,
+	}
+	ce.urlSanitized = true
+	ce.causeMsg = redactedCauseMessage(err)
+	return ce
 }
 
 // IsClosed returns true if the client has been closed.

@@ -405,7 +405,7 @@ func TestRequestProcessor_BuildErrors(t *testing.T) {
 			expectError: true,
 		},
 		{
-			// Build normalizes an empty method to "GET" (request.go:633-635) —
+			// Build normalizes an empty method to "GET" (request.go:534-536) —
 			// this is intentional defaulting, not a validation gap.
 			name: "Empty method defaults to GET",
 			request: testRequestBuilder().
@@ -417,7 +417,7 @@ func TestRequestProcessor_BuildErrors(t *testing.T) {
 			wantMethod:  "GET",
 		},
 		{
-			// Build defaults a nil context to context.Background (request.go:637-639).
+			// Build defaults a nil context to context.Background (request.go:538-540).
 			name: "Nil context defaults to background",
 			request: testRequestBuilder().
 				Method("GET").
@@ -1058,5 +1058,82 @@ func TestIsXMLContentType(t *testing.T) {
 		if got := isXMLContentType(tc.in); got != tc.want {
 			t.Errorf("isXMLContentType(%q) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
+// TestRequestProcessor_Build_MergesExplicitCookieHeaderWithCookies pins the
+// cookie merge: an explicit Cookie header (WithHeader) plus per-request
+// cookies must BOTH reach the wire, user header first — the previous
+// unconditional overwrite silently dropped the header, losing e.g. a session
+// cookie with no error.
+func TestRequestProcessor_Build_MergesExplicitCookieHeaderWithCookies(t *testing.T) {
+	processor := newRequestProcessor(&Config{Timeout: 30 * time.Second})
+
+	req := testRequestBuilder().
+		Method("GET").
+		URL("https://example.com").
+		Headers(map[string]string{"Cookie": "session=abc"}).
+		Cookies([]http.Cookie{{Name: "pref", Value: "dark"}}).
+		Build()
+
+	httpReq, err := processor.Build(req)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	if got, want := httpReq.Header.Get("Cookie"), "session=abc; pref=dark"; got != want {
+		t.Errorf("Cookie header = %q, want %q", got, want)
+	}
+}
+
+// TestRequestProcessor_Build_CookiesOnlyKeepsBuiltHeader pins the no-explicit-
+// header path: without a user Cookie header the built cookie header is set
+// alone (the merge branch must not inject a stray separator or empty value).
+func TestRequestProcessor_Build_CookiesOnlyKeepsBuiltHeader(t *testing.T) {
+	processor := newRequestProcessor(&Config{Timeout: 30 * time.Second})
+
+	req := testRequestBuilder().
+		Method("GET").
+		URL("https://example.com").
+		Cookies([]http.Cookie{{Name: "pref", Value: "dark"}}).
+		Build()
+
+	httpReq, err := processor.Build(req)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	if got, want := httpReq.Header.Get("Cookie"), "pref=dark"; got != want {
+		t.Errorf("Cookie header = %q, want %q", got, want)
+	}
+}
+
+// TestBuild_PooledTemplateClearsHeader pins the pool-hygiene fix in Build:
+// WithContext is a shallow copy, so the pooled template and the in-flight
+// http.Request share one (pooled) header map. The template must drop its
+// references before the Put — otherwise the values carried by that map
+// (Authorization, Cookie, …) stay reachable from the global pool after the
+// request headers are captured or the map is recycled. Sequential (no
+// t.Parallel): the assertion reads the template this test just Put, which
+// only holds while no concurrent Build interleaves with the pool.
+func TestBuild_PooledTemplateClearsHeader(t *testing.T) {
+	req := testRequestBuilder().
+		Method("GET").
+		URL("https://example.com/pool-hygiene-probe").
+		Context(context.Background()).
+		Build()
+	if _, err := newRequestProcessor(&Config{}).Build(req); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	tmpl, ok := httpRequestPool.Get().(*http.Request)
+	if !ok {
+		t.Fatal("httpRequestPool.Get() did not return *http.Request")
+	}
+	if tmpl == nil {
+		t.Fatal("httpRequestPool.Get() returned nil")
+	}
+	if tmpl.Header != nil {
+		t.Fatalf("pooled template retains Header (%d entries) after Put; want nil so sensitive header values do not stay reachable from the pool", len(tmpl.Header))
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -16,9 +15,8 @@ import (
 // *bytes.Buffer — NOT strings.Builder: strings.Builder.Reset discards the
 // backing array (buf = nil), so a pooled strings.Builder retains nothing but
 // its ~32-byte header and every reuse regrows from zero; bytes.Buffer.Reset
-// keeps the backing slice, so reused buffers skip the regrow. The result is
-// COPIED out (string(b.Bytes())) before the Put — bytes.Buffer's String
-// aliases the live buffer, which the next pool user overwrites.
+// keeps the backing slice, so reused buffers skip the regrow. String()
+// itself returns an independent copy — only Bytes() aliases the live buffer.
 var resultBuilderPool = sync.Pool{
 	New: func() any {
 		return &bytes.Buffer{}
@@ -27,7 +25,7 @@ var resultBuilderPool = sync.Pool{
 
 const (
 	// maxResultBuilderCap bounds the backing array retained by resultBuilderPool.
-	// Mirrors the cap guards on formBuilderPool / errorBuilderPool so a result
+	// Mirrors the cap guards on formBuilderPool and the engine text-buffer pool so a result
 	// with an unusually large header set cannot bloat the pooled builder.
 	maxResultBuilderCap = 4096
 )
@@ -245,8 +243,10 @@ func (r *Result) GetCookie(name string) *http.Cookie {
 	if r == nil || r.Response == nil {
 		return nil
 	}
+	// Hand-built Results (blessed for tests/mocks) may carry nil cookie
+	// elements; skip them instead of dereferencing.
 	for _, cookie := range r.Response.Cookies {
-		if cookie.Name == name {
+		if cookie != nil && cookie.Name == name {
 			return cookie
 		}
 	}
@@ -264,7 +264,7 @@ func (r *Result) GetRequestCookie(name string) *http.Cookie {
 		return nil
 	}
 	for _, cookie := range r.Request.Cookies {
-		if cookie.Name == name {
+		if cookie != nil && cookie.Name == name {
 			return cookie
 		}
 	}
@@ -363,11 +363,9 @@ func (r *Result) String() string {
 
 	b.WriteByte('}')
 
-	// Clone before pooling: bytes.Buffer.String aliases the live buffer,
-	// which the next pool user overwrites.
-	result := strings.Clone(b.String())
+	result := b.String() // String() copies; nothing aliases the pooled buffer
 	// Guard against retaining an oversized backing array in the pool — matches
-	// the cap guards on formBuilderPool and errorBuilderPool.
+	// the cap guards on formBuilderPool and the engine text-buffer pool.
 	if b.Cap() <= maxResultBuilderCap {
 		resultBuilderPool.Put(b)
 	}
@@ -383,8 +381,7 @@ func (r *Result) String() string {
 // The file path is validated for security (path traversal, symlinks, etc.).
 //
 // The body is written to a "<path>.httpc-tmp" sibling and atomically renamed
-// into place, matching writeDownloadBody's TOCTOU posture: a symlink swapped
-// in between prepareFilePath's Lstat check and the write is never opened for
+// into place: a symlink swapped in after the path check is never opened for
 // writing, and an interrupted save never leaves a partial destination file.
 func (r *Result) SaveToFile(filePath string) error {
 	// len check matches Unmarshal's emptiness rule: a non-nil zero-byte body

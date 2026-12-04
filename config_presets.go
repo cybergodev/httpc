@@ -2,6 +2,8 @@ package httpc
 
 import (
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // SecureConfig returns a configuration optimized for security-critical applications.
@@ -9,11 +11,20 @@ import (
 //
 // Key security features:
 //   - AllowPrivateIPs = false: Blocks connections to private/reserved IP addresses (SSRF protection)
+//   - BlockBenchmarkRange = true: Also blocks 198.18.0.0/15 (RFC 2544; see SecurityConfig)
 //   - FollowRedirects = false: Prevents redirect-based SSRF attacks
 //   - Stricter timeouts: Reduces window for slowloris attacks
 //   - Smaller response limits: Prevents memory exhaustion
+//   - Cookie jar with a Public Suffix List: Prevents cross-site cookie leakage
+//     (the only preset that links the PSL table — see the note below)
 //
 // Use this preset when making requests to user-provided URLs or in security-sensitive contexts.
+//
+// Cookies: EnableCookies is true here with PublicSuffixList set to
+// golang.org/x/net/publicsuffix.List. The PSL lookup table adds to the binary
+// size of every program importing this package, which is why DefaultConfig
+// leaves it nil — SecureConfig is the opt-in that pays that cost for
+// suffix-scoped cookie isolation.
 func SecureConfig() Config {
 	cfg := DefaultConfig()
 
@@ -24,12 +35,17 @@ func SecureConfig() Config {
 	cfg.Timeouts.ResponseHeader = 10 * time.Second // Transport-level defense-in-depth against slowloris
 	cfg.Timeouts.IdleConn = 30 * time.Second
 
-	// Connection - conservative limits
+	// Connection - conservative limits; cookies guarded by the public suffix
+	// list so a compromised host cannot set cookies for sibling domains
 	cfg.Connection.MaxIdleConns = 20
 	cfg.Connection.MaxConnsPerHost = 5
+	cfg.Connection.EnableCookies = true
+	cfg.Connection.PublicSuffixList = publicsuffix.List
 
 	// Security - strict settings
 	cfg.Security.AllowPrivateIPs = false               // Strict SSRF protection
+	cfg.Security.DisablePerRequestSSRFOverride = true  // Lock the SSRF posture: no per-request override
+	cfg.Security.BlockBenchmarkRange = true            // Treat 198.18.0.0/15 as private
 	cfg.Security.MaxResponseBodySize = 5 * 1024 * 1024 // 5MB limit
 	cfg.Security.ValidateURL = true
 	cfg.Security.ValidateHeaders = true
@@ -54,10 +70,11 @@ func SecureConfig() Config {
 // manually set cfg.Security.ValidateURL = false and cfg.Security.ValidateHeaders = false, but be
 // aware of the security implications (injection attacks, SSRF).
 //
-// NOTE: EnableCookies is set to true with no PublicSuffixList. For sites
-// where cookie leakage across subdomains matters, set
-// cfg.Connection.PublicSuffixList = publicsuffix.List
-// (golang.org/x/net/publicsuffix) before calling New.
+// NOTE: EnableCookies is set to true with no PublicSuffixList (the PSL table
+// costs binary size and lookup time). For cookie isolation across suffixes,
+// either set cfg.Connection.PublicSuffixList = publicsuffix.List
+// (golang.org/x/net/publicsuffix) before calling New, or use SecureConfig(),
+// which wires it up out of the box.
 func PerformanceConfig() Config {
 	cfg := DefaultConfig()
 
@@ -129,8 +146,9 @@ func TestingConfig() Config {
 	return cfg
 }
 
-// MinimalConfig returns a lightweight configuration with minimal features.
-// Use this for simple, one-off requests where you don't need retries or advanced features.
+// MinimalConfig returns a lightweight configuration for simple, one-off
+// requests: retries disabled, redirects disabled, a small connection pool,
+// and a 1 MB response body limit. Security validation stays enabled.
 func MinimalConfig() Config {
 	cfg := DefaultConfig()
 

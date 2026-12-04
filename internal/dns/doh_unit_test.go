@@ -279,25 +279,6 @@ func TestDoHResolver_cacheLen(t *testing.T) {
 	}
 }
 
-func TestDoHResolver_setCacheTTL(t *testing.T) {
-	resolver := NewDoHResolver(nil, 5*time.Minute)
-
-	// Seed one entry directly (no network).
-	resolver.cache.Store("ttl.test", &cacheEntry{
-		IPs:     []net.IPAddr{{IP: net.ParseIP("1.2.3.4")}},
-		Expires: time.Now().Add(time.Hour),
-	})
-	resolver.cacheSize.Add(1)
-
-	// Change TTL (this clears cache)
-	resolver.setCacheTTL(1 * time.Minute)
-
-	// Cache should be cleared
-	if size := resolver.cacheLen(); size != 0 {
-		t.Errorf("Cache size after SetCacheTTL = %d, want 0", size)
-	}
-}
-
 func TestDoHResolver_ConcurrentAccess(t *testing.T) {
 	// Local provider keeps this hermetic; the in-flight dedup may coalesce
 	// the 20 lookups into one provider hit, but every caller must receive
@@ -394,7 +375,7 @@ func TestDoHResolver_EmptyHost(t *testing.T) {
 // IP-literal fast path, and its accept-success-or-deadline assertion could not
 // fail. TestLookupIPAddr_IPLiteralFastPath pins the actual behavior.
 
-func TestDoHResolver_CacheReturnsCopy(t *testing.T) {
+func TestDoHResolver_CacheHitSharesSlice(t *testing.T) {
 	resolver := NewDoHResolver(nil, 5*time.Minute)
 	defer func() { _ = resolver.Close() }()
 
@@ -417,7 +398,9 @@ func TestDoHResolver_CacheReturnsCopy(t *testing.T) {
 	// Mutate the returned slice.
 	ips1[0] = net.IPAddr{IP: net.ParseIP("1.2.3.4")}
 
-	// Second lookup must return the original cached data, not the mutation.
+	// Second lookup shares the stored slice (same contract as the
+	// singleflight miss path: results are read-only), so the misbehaving
+	// caller's mutation is visible — every internal caller only reads.
 	ips2, err := resolver.LookupIPAddr(ctx, "copy.test")
 	if err != nil {
 		t.Fatalf("Second lookup failed: %v", err)
@@ -425,11 +408,8 @@ func TestDoHResolver_CacheReturnsCopy(t *testing.T) {
 	if len(ips2) == 0 {
 		t.Fatal("Expected non-empty cached result")
 	}
-	if ips2[0].IP.String() == "1.2.3.4" {
-		t.Error("Cache returned modified data instead of copy")
-	}
-	if ips2[0].IP.String() != "203.0.113.7" {
-		t.Errorf("Cached entry corrupted: got %s, want 203.0.113.7", ips2[0].IP.String())
+	if ips2[0].IP.String() != "1.2.3.4" {
+		t.Fatal("hit path copied the slice, breaking the shared-read-only contract")
 	}
 }
 
@@ -471,25 +451,6 @@ func TestDoHResolver_Close(t *testing.T) {
 			t.Error("Expected error when using closed resolver")
 		}
 	})
-}
-
-func TestDoHResolver_getCacheTTL(t *testing.T) {
-	resolver := NewDoHResolver(nil, 5*time.Minute)
-
-	// Get default TTL
-	ttl := resolver.getCacheTTL()
-	if ttl != 5*time.Minute {
-		t.Errorf("GetCacheTTL() = %v, want %v", ttl, 5*time.Minute)
-	}
-
-	// Set new TTL
-	resolver.setCacheTTL(10 * time.Minute)
-
-	// Verify TTL was changed
-	ttl = resolver.getCacheTTL()
-	if ttl != 10*time.Minute {
-		t.Errorf("GetCacheTTL() after SetCacheTTL = %v, want %v", ttl, 10*time.Minute)
-	}
 }
 
 func TestDoHResolver_ConcurrentClearCache(t *testing.T) {
@@ -1445,6 +1406,13 @@ func TestFallbackLookup(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
+		// Skip when the environment's resolver answers reserved names — a
+		// fake-ip DNS (VPN/TUN stacks assign synthetic IPs to NXDOMAIN
+		// names) makes the "system lookup also failed" premise untestable.
+		if ips, err := net.DefaultResolver.LookupIPAddr(ctx, "this-host-does-not-exist-xyz123.invalid"); err == nil && len(ips) > 0 {
+			t.Skipf("environment resolver answers reserved names (%v); fake-ip DNS active", ips)
+		}
+
 		_, err := resolver.fallbackLookup(ctx, "this-host-does-not-exist-xyz123.invalid", dohErr)
 		if err == nil {
 			t.Fatal("expected error for unresolvable host, got nil")
@@ -1537,46 +1505,240 @@ func TestLookupDedup_WaiterRetriesAfterLeaderCancel(t *testing.T) {
 	}
 }
 
-// TestConcurrentResolverCache hammers the cache size/TTL/clear operations
-// concurrently (run with -race): the TTL field's atomic access and the cache
-// map must stay race-free. Migrated from the root package's
-// concurrency_test.go together with the unexporting of the test-only
-// accessors (setCacheTTL was the race this coverage pinned).
-func TestConcurrentResolverCache(t *testing.T) {
-	// nil selects defaultDoHProviders(); this test exercises concurrent cache
-	// and TTL operations only, so no provider is ever queried.
-	resolver := NewDoHResolver(nil, 5*time.Minute)
+// TestLookupDedup_WaiterRetriesAfterLeaderDeadline is the DeadlineExceeded
+// sibling of TestLookupDedup_WaiterRetriesAfterLeaderCancel: a leader whose
+// CALLER's deadline expired published context.DeadlineExceeded to every
+// waiter, and only context.Canceled retriggered the healthy-waiter retry —
+// so one short-budgeted request cascaded into unrelated concurrent lookups
+// of the same host while the pool (which never retries DoH failures)
+// failed them outright.
+func TestLookupDedup_WaiterRetriesAfterLeaderDeadline(t *testing.T) {
+	release := make(chan struct{})
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Leader round (A + AAAA = 2 requests): block until released; the
+		// leader's own deadline fires client-side while these are in flight.
+		if atomic.AddInt32(&hits, 1) <= 2 {
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/dns-json")
+		_, _ = w.Write([]byte(`{"Status":0,"Answer":[{"name":"retry.test","type":1,"data":"9.9.9.9"}]}`))
+	}))
+	defer server.Close()
 
-	const numGoroutines = 50
-	const opsPerGoroutine = 20
+	resolver := NewDoHResolver([]*dohProvider{
+		{Name: "local", Template: server.URL + "/dns-query?name={name}&type=A", Priority: 1},
+	}, time.Minute)
+	defer func() { _ = resolver.Close() }()
+
+	leaderCtx, cancelLeader := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancelLeader()
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := resolver.LookupIPAddr(leaderCtx, "retry.test")
+		leaderDone <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&hits) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	const waiters = 3
+	waiterDone := make(chan error, waiters)
+	for i := 0; i < waiters; i++ {
+		go func() {
+			_, err := resolver.LookupIPAddr(context.Background(), "retry.test")
+			waiterDone <- err
+		}()
+	}
+	time.Sleep(50 * time.Millisecond) // let the waiters attach to the inflight call
+	defer close(release)              // unblock the server for any later round
+
+	if err := <-leaderDone; err == nil {
+		t.Fatal("leader lookup unexpectedly succeeded after its deadline")
+	}
+	for i := 0; i < waiters; i++ {
+		if err := <-waiterDone; err != nil {
+			t.Errorf("healthy waiter failed after leader deadline: %v", err)
+		}
+	}
+}
+
+// TestLookupViaProviders_ReservesFallbackBudget pins the provider-stage budget
+// reservation: with a caller deadline and a hung DoH provider, the provider
+// stage used to consume the ENTIRE budget (each sequential provider bounded
+// only by its own 5s HTTP timeout), handing the system-resolver fallback an
+// already-expired context — the fallback failed instantly in exactly the
+// degraded-network case it exists for. The reserved slice must let the
+// fallback run with live time and succeed.
+func TestLookupViaProviders_ReservesFallbackBudget(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release // hang every provider request until the test ends
+	}))
+	// Defer order matters: release must close BEFORE server.Close() — the
+	// latter blocks until outstanding handlers return, and they are parked
+	// on release (this exact inversion, cleanup-vs-defer, hung the suite for
+	// the whole 10m budget).
+	defer server.Close()
+	defer close(release)
+
+	resolver := NewDoHResolver([]*dohProvider{
+		{Name: "hang", Template: server.URL + "/dns-query?name={name}&type=A", Priority: 1},
+	}, time.Minute)
+	defer func() { _ = resolver.Close() }()
+
+	// 4.5s deadline with a 3s reserve: the provider stage gets ~1.5s, the
+	// fallback the rest. "localhost" needs no network for the system resolver.
+	ctx, cancel := context.WithTimeout(context.Background(), 4500*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	ips, err := resolver.lookupViaProviders(ctx, "localhost")
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("fallback should have resolved localhost within the reserved budget, got: %v", err)
+	}
+	if len(ips) == 0 {
+		t.Fatal("fallback resolved no addresses for localhost")
+	}
+	if elapsed >= 4*time.Second {
+		t.Errorf("lookup took %v; the provider stage appears to have consumed the fallback's budget", elapsed)
+	}
+}
+
+// ============================================================================
+// CACHE INVARIANT & RESOURCE PINS
+// (from the former clearcache_invariant_test.go and resource_leak_test.go)
+// ============================================================================
+
+// TestDoHResolver_ClearCacheCounterInvariant pins the counter-pairing
+// invariant after the recount removal: every cacheSize mutation is paired
+// with exactly one successful map mutation, so after all mutators quiesce the
+// counter must equal the true map size. The removed "reconcile" Store could
+// overwrite the accurate value with a count taken while concurrent
+// evictions were still decrementing — permanently over-counting the cache
+// (at maxDoHCacheSize every admission then took the evict path, churning
+// fresh entries).
+func TestDoHResolver_ClearCacheCounterInvariant(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/dns-json")
+		_, _ = w.Write([]byte(`{"Status":0,"Answer":[{"name":"x.test","type":1,"data":"9.9.9.9"}]}`))
+	}))
+	defer server.Close()
+
+	// Tiny TTL keeps the read-path expiry deletions firing throughout, so
+	// ClearCache's scan genuinely interleaves with decrements.
+	resolver := NewDoHResolver([]*dohProvider{
+		{Name: "local", Template: server.URL + "/dns-query?name={name}&type=A", Priority: 1},
+	}, 2*time.Millisecond)
+	defer func() { _ = resolver.Close() }()
+	ctx := context.Background()
 
 	var wg sync.WaitGroup
-	wg.Add(numGoroutines)
-
-	for i := 0; i < numGoroutines; i++ {
-		go func(id int) {
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
 			defer wg.Done()
-			for j := 0; j < opsPerGoroutine; j++ {
-				// Cache size access (atomic)
-				_ = resolver.cacheLen()
-
-				// TTL read (atomic)
-				_ = resolver.getCacheTTL()
-
-				// Cache clearing
-				if j%10 == 0 {
-					resolver.ClearCache()
-				}
-
-				// TTL setting (atomic — this was the race condition we fixed)
-				if j%5 == 0 {
-					resolver.setCacheTTL(time.Minute)
-				}
+			for i := 0; i < 40; i++ {
+				_, _ = resolver.LookupIPAddr(ctx, fmt.Sprintf("host%d.test", (w+i)%8))
 			}
-		}(i)
+		}(w)
 	}
-
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			resolver.ClearCache()
+			time.Sleep(time.Millisecond)
+		}
+	}()
 	wg.Wait()
 
-	t.Logf("Final cache size: %d", resolver.cacheLen())
+	// Quiesced: counter must equal the true map size.
+	count := int64(0)
+	resolver.cache.Range(func(_, _ any) bool { count++; return true })
+	if got := resolver.cacheSize.Load(); got != count {
+		t.Errorf("cacheSize = %d, want %d (true map size) after quiesce", got, count)
+	}
+}
+
+// TestDoHBodyDrain verifies that the DoH resolver drains the response body even
+// on error/invalid responses, allowing the HTTP transport to reuse connections.
+// This exercises the fix for the body-drain connection-leak issue across two
+// failure modes: HTTP error status and malformed JSON body.
+func TestDoHBodyDrain(t *testing.T) {
+	tests := []struct {
+		name             string
+		firstStatus      int
+		firstBody        string
+		firstContentType string
+	}{
+		{
+			name:             "HTTP 500 drains body for connection reuse",
+			firstStatus:      http.StatusInternalServerError,
+			firstBody:        "internal server error",
+			firstContentType: "",
+		},
+		{
+			name:             "invalid JSON drains body for connection reuse",
+			firstStatus:      http.StatusOK,
+			firstBody:        "not valid json at all",
+			firstContentType: "application/dns-json",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requestCount atomic.Int32
+			firstRequest := atomic.Bool{}
+			firstRequest.Store(true)
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestCount.Add(1)
+
+				if firstRequest.Load() {
+					firstRequest.Store(false)
+					if tt.firstContentType != "" {
+						w.Header().Set("Content-Type", tt.firstContentType)
+					}
+					w.WriteHeader(tt.firstStatus)
+					_, _ = w.Write([]byte(tt.firstBody)) // best-effort test response
+					return
+				}
+
+				// Valid JSON response on second request
+				w.Header().Set("Content-Type", "application/dns-json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"Status":0,"Answer":[{"name":"test.local","type":1,"data":"1.2.3.4"}]}`)) // best-effort test response
+			}))
+			defer server.Close()
+
+			provider := &dohProvider{
+				Name:     "test",
+				Template: server.URL + "/dns-query?name={name}&type=A",
+				Priority: 1,
+			}
+
+			resolver := NewDoHResolver([]*dohProvider{provider}, 5*time.Minute)
+			defer func() { _ = resolver.Close() }()
+
+			// First request fails (error status or invalid JSON) → body must be drained.
+			_, _ = resolver.LookupIPAddr(context.Background(), "test.local")
+
+			// Second request should reach the server again and get a valid response.
+			ips, err := resolver.LookupIPAddr(context.Background(), "test.local")
+			if err != nil {
+				t.Fatalf("Second request should succeed: %v", err)
+			}
+			if len(ips) == 0 {
+				t.Fatal("Expected at least one IP address")
+			}
+
+			if requestCount.Load() < 2 {
+				t.Errorf("Expected at least 2 server requests, got %d", requestCount.Load())
+			}
+		})
+	}
 }
