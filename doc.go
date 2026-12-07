@@ -20,16 +20,14 @@
 //
 // # Two API Layers
 //
-// httpc offers two equivalent request paths, mirroring the net/http split
-// between http.Get and http.Client:
+// httpc offers two equivalent request paths; the split mirrors net/http (http.Get vs http.Client).
 //
-//   - Package-level functions (httpc.Get, httpc.Post, ...) use a lazily
-//     initialized default client. Best for scripts and one-off requests.
-//   - Client instance methods (client.Get, client.Post, ...) give full control
-//     over configuration, connection pooling, and lifecycle.
+//   - Package-level functions (httpc.Get, httpc.Post, ...) use a lazily initialized default client;
+//     best for scripts and one-off requests.
+//   - Client instance methods (client.Get, client.Post, ...) give full control over configuration,
+//     connection pooling, and lifecycle.
 //
-// Both layers accept the same request options (WithHeader, WithJSON, ...) and
-// return the same *Result type:
+// Both layers accept the same request options (WithHeader, WithJSON, ...) and return the same *Result type:
 //
 //	// Package-level — zero setup, shared default client
 //	result, err := httpc.Get("https://api.example.com/data")
@@ -39,10 +37,10 @@
 //	defer func() { _ = client.Close() }()
 //	result, err = client.Get("https://api.example.com/data")
 //
-// Package-level functions are thin wrappers around a singleton client managed
-// internally (see SetDefaultClient, CloseDefaultClient). For long-running
-// services, prefer an explicit client instance so you control its configuration
-// and lifetime.
+// Package-level functions are thin wrappers around a singleton client;
+// see SetDefaultClient and CloseDefaultClient.
+// For long-running services, prefer an explicit client instance;
+// you then control its configuration and lifetime.
 //
 // # Client Creation
 //
@@ -69,20 +67,20 @@
 // All httpc constructors follow the same pattern:
 //
 //   - Instance configuration uses Config structs, not functional options.
-//   - Every Config struct has a Default*Config() function returning sensible
-//     defaults — start from it, then modify fields as needed.
-//   - Middleware config types are named XxxConfig paired with
-//     DefaultXxxConfig(); TimeoutMiddlewareConfig is the lone exception,
-//     carrying the Middleware suffix to avoid colliding with the client-level
-//     TimeoutConfig (Config.Timeouts).
-//   - The main Config and SessionConfig are passed by value (required). Middleware
-//     configs are passed by pointer and may be nil to accept defaults;
+//   - Every Config struct has a Default*Config() function returning sensible defaults;
+//     start from it, then modify fields as needed.
+//   - Middleware config types are named XxxConfig, paired with a DefaultXxxConfig() constructor.
+//     TimeoutMiddlewareConfig is the lone exception;
+//     it carries the Middleware suffix, avoiding collision with client-level TimeoutConfig,
+//     i.e. Config.Timeouts.
+//   - The main Config and SessionConfig are passed by value (required).
+//     Middleware configs are passed by pointer, and may be nil to accept defaults;
 //     DownloadConfig is passed by pointer but is required (FilePath must be set).
 //
-// Per-request modifiers (WithHeader, WithJSON, WithTimeout, ...) are functional
-// options applied to individual requests. This is a separate concern from
-// instance configuration: instance config lives in Config structs; per-request
-// config lives in With* options.
+// Per-request modifiers (WithHeader, WithJSON, WithTimeout, ...) are functional options;
+// they apply to individual requests.
+// This is a separate concern from instance configuration:
+// instance config lives in Config structs; per-request config lives in With* options.
 //
 //	// Main client: shortcut for defaults
 //	client, err := httpc.NewDefault()
@@ -101,9 +99,9 @@
 //
 // # SSRF Protection
 //
-// By default, AllowPrivateIPs is false, blocking connections to private/reserved
-// IP addresses (127.0.0.1, 10.x, 192.168.x, 169.254.x, etc.). This protects
-// against Server-Side Request Forgery attacks.
+// By default, AllowPrivateIPs is false;
+// this blocks connections to private/reserved IP addresses (127.0.0.1, 10.x, 192.168.x, 169.254.x, etc.).
+// This protects against Server-Side Request Forgery attacks.
 //
 // Set AllowPrivateIPs to true only when connecting to internal services:
 //
@@ -168,40 +166,39 @@
 //
 // # Package-Level Routing (WithProxy / WithSystemProxy / WithTLSFingerprint)
 //
-// The package-level functions (Get, Post, Request, Download, ...) use a shared
-// default client. WithProxy, WithSystemProxy, and WithTLSFingerprint route a
-// single call through a dedicated client instead, leaving the default client
-// (and any other in-flight calls) untouched:
+// The package-level functions (Get, Post, Request, Download, ...) use a shared default client.
+// WithProxy, WithSystemProxy, and WithTLSFingerprint route a single call through a dedicated client instead,
+// leaving the default client (and any other in-flight calls) untouched:
 //
 //	result, err := httpc.Get("https://api.example.com/data",
 //	    httpc.WithSystemProxy(),
 //	    httpc.WithTLSFingerprint("chrome-windows"),
 //	)
 //
-// WithProxy routes through an explicit proxy; WithSystemProxy enables automatic
-// system-proxy detection (environment variables and platform settings). When
-// both are present, WithProxy wins, matching Config's priority. Each distinct
-// (proxy, fingerprint) combination is cached as its own client, inheriting the
-// same secure defaults as the default client (SSRF protection, TLS 1.2+,
-// timeouts, retries) and differing only in the routing options. Close them with
-// CloseRoutedClients.
+// WithProxy routes through an explicit proxy;
+// WithSystemProxy enables automatic system-proxy detection,
+// using environment variables and platform settings.
+// When both are present, WithProxy wins, matching Config's priority.
+// Each distinct (proxy, fingerprint) combination is cached as its own client,
+// inheriting the same secure defaults as the default client (SSRF protection, TLS 1.2+, timeouts, retries),
+// differing only in the routing options. Close them with CloseRoutedClients.
 //
-// These are routing options and only meaningful on package-level functions. On
-// an explicit client instance they return an error — use
-// Config.Connection.ProxyURL, Config.Connection.EnableSystemProxy, and
-// Config.Security.TLSFingerprint there instead.
+// These are routing options, and only meaningful on package-level functions.
+// On an explicit client instance they return an error;
+// use Config.Connection.ProxyURL, Config.Connection.EnableSystemProxy,
+// or Config.Security.TLSFingerprint there instead.
 //
 // # DomainClient
 //
 // For session management across requests to the same domain:
 //
 //	dc, err := httpc.NewDomain("https://api.example.com", httpc.DefaultConfig())
-//	defer dc.Close()
+//	defer func() { _ = dc.Close() }()
 //
 //	dc.SetHeader("Authorization", "Bearer "+token)
 //
 //	// Headers automatically included
-//	result, err := dc.Request(ctx, "GET", "/users")
+//	result, err := dc.Request(ctx, "GET", "/users") // ctx: any context.Context
 //
 // # Context Handling
 //
@@ -214,13 +211,13 @@
 //
 // # Timeout Behavior
 //
-// By default, TimeoutConfig.ResponseHeader is 0 (disabled). The context-level
-// timeout from Timeouts.Request (default 180s) or WithTimeout() is the sole
-// mechanism controlling how long to wait for a response.
+// By default, TimeoutConfig.ResponseHeader is 0 (disabled).
+// The context-level timeout is the sole mechanism controlling how long to wait;
+// it comes from Timeouts.Request (default 180s) or WithTimeout().
 //
 // This design ensures WithTimeout() has full control over request duration,
-// which is essential for AI APIs and long-polling endpoints that need extended
-// response times:
+// which is essential for AI APIs and long-polling endpoints,
+// i.e. endpoints that need extended response times:
 //
 //	// AI API that may take minutes to respond
 //	result, err := httpc.Post(url,
@@ -228,16 +225,15 @@
 //	    httpc.WithTimeout(900*time.Second),
 //	)
 //
-// For security-critical applications, use SecureConfig() which sets a strict
-// transport-level ResponseHeaderTimeout as defense-in-depth against slowloris
-// attacks.
+// For security-critical applications, use SecureConfig();
+// it sets a strict transport-level ResponseHeaderTimeout,
+// defense-in-depth against slowloris attacks.
 //
 // # Request Defaults (RequestDefaults)
 //
-// Per-request defaults — User-Agent and default headers — live on
-// Config.Defaults (RequestDefaults), populated by DefaultConfig(). Redirect
-// policy lives on Config.Security (FollowRedirects, MaxRedirects,
-// RedirectWhitelist):
+// Per-request defaults (User-Agent, default headers) live on Config.Defaults (RequestDefaults),
+// populated by DefaultConfig().
+// Redirect policy lives on Config.Security (FollowRedirects, MaxRedirects, RedirectWhitelist):
 //
 //	cfg := httpc.DefaultConfig()
 //	cfg.Defaults.UserAgent = "myapp/2.0"
@@ -247,10 +243,10 @@
 //
 // # Middleware Configuration
 //
-// Every configurable middleware follows the same pattern: a XxxConfig struct, a
-// DefaultXxxConfig() constructor, and a XxxMiddleware(cfg) factory that
-// accepts a nil config (selecting defaults). Start from the default, modify fields,
-// then pass to the constructor:
+// Every configurable middleware follows the same pattern: a XxxConfig struct,
+// a DefaultXxxConfig() constructor, and a XxxMiddleware(cfg) factory;
+// the factory accepts a nil config, selecting defaults.
+// Start from the default, modify fields, then pass to the constructor:
 //
 //	cfg := httpc.DefaultConfig()
 //	loggingMw := httpc.LoggingMiddleware(&httpc.LoggingConfig{

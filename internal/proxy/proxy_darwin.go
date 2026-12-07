@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cybergodev/httpc/internal/validation"
 )
 
 // detectPlatform reads proxy settings from macOS system configuration
@@ -187,10 +189,12 @@ func (d *Detector) listNetworkServiceCandidates() []string {
 
 	// First line is a header, skip it. Lines starting with "*" are disabled
 	// services (networksetup marks them); they never carry an active proxy.
+	// Prefix match, not Contains: a service whose NAME legitimately contains
+	// an asterisk (e.g. "Wi-Fi*备份") is enabled and must stay probeable.
 	var enabled []string
 	for _, line := range lines[1:] {
 		name := strings.TrimSpace(line)
-		if name == "" || strings.Contains(name, "*") {
+		if name == "" || strings.HasPrefix(name, "*") {
 			continue
 		}
 		enabled = append(enabled, name)
@@ -257,12 +261,22 @@ func (d *Detector) parseNetworkSetupOutput(output string) *url.URL {
 	if !enabled || server == "" || port == 0 {
 		return nil
 	}
+	// Reject a corrupt service port at parse time: the environment and
+	// Windows paths both validate through validation.ParseSystemProxyURL,
+	// and a bare host:port here gets the same treatment. (The former direct
+	// url.Parse accepted out-of-range ports like 70000, deferring the
+	// failure to a confusing per-request dial error.)
+	if port < 1 || port > 65535 {
+		return nil
+	}
 
-	// Construct proxy URL. JoinHostPort brackets an IPv6 server literal — the
-	// former Sprintf produced "http://fe80::1:8080", which url.Parse rejects
-	// ("invalid port"), silently dropping the system proxy on IPv6 setups.
-	proxyURL, err := url.Parse("http://" + net.JoinHostPort(server, strconv.Itoa(port)))
-	if err != nil {
+	// ParseSystemProxyURL prefixes http:// onto the bare host:port and
+	// applies the shared scheme/host validation. JoinHostPort brackets an
+	// IPv6 server literal — the former Sprintf produced
+	// "http://fe80::1:8080", which url.Parse rejects ("invalid port"),
+	// silently dropping the system proxy on IPv6 setups.
+	proxyURL, err := validation.ParseSystemProxyURL(net.JoinHostPort(server, strconv.Itoa(port)))
+	if err != nil || proxyURL == nil {
 		return nil
 	}
 

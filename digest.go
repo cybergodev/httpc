@@ -9,17 +9,16 @@ import (
 	"strings"
 )
 
-// DigestChallenge is a parsed Digest challenge from a WWW-Authenticate (or
-// Proxy-Authenticate) header value. Zero-value fields are absent from the
-// challenge; Algorithm defaults to "MD5" per RFC 7616 §3.3 when the
-// challenge omits it (ParseWWWAuthenticate applies that default).
+// DigestChallenge is a parsed Digest challenge from a WWW-Authenticate (or Proxy-Authenticate) header value.
+// Zero-value fields are absent from the challenge; Algorithm defaults to "MD5" per RFC 7616 §3.3
+// when the challenge omits it (ParseWWWAuthenticate applies that default).
 //
-// The struct is deliberately stateless: httpc does not track nonce counts or
-// issue automatic challenge/response round trips. Callers capture a 401's
-// challenge (WithOnResponse reading the WWW-Authenticate header), compute an
-// Authorization value with BuildDigestAuthorization, and send the follow-up
-// request with WithAuthFunc or WithHeader. The nonce counter (nc) is the
-// caller's responsibility across that sequence.
+// The struct is deliberately stateless: httpc does not track nonce counts,
+// and it does not issue automatic challenge/response round trips.
+// Callers capture a 401's challenge (WithOnResponse reading the WWW-Authenticate header),
+// compute an Authorization value with BuildDigestAuthorization,
+// and send the follow-up request with WithAuthFunc or WithHeader.
+// The nonce counter (nc) is the caller's responsibility across that sequence.
 type DigestChallenge struct {
 	// Realm is the protection-space identifier the server quoted.
 	Realm string
@@ -27,33 +26,31 @@ type DigestChallenge struct {
 	Nonce string
 	// Opaque is echoed back verbatim when the challenge supplies it.
 	Opaque string
-	// Algorithm is the hash algorithm name: "MD5" (the default applied when
-	// the challenge omits it), "MD5-sess", "SHA-256", or "SHA-256-sess".
+	// Algorithm is the hash algorithm name: "MD5" (the default applied when the challenge omits it),
+	// "MD5-sess", "SHA-256", or "SHA-256-sess".
 	Algorithm string
 	// QOP is the raw quality-of-protection list, e.g. `auth,auth-int`.
 	QOP string
 	// Charset is the challenge's charset directive, if present.
 	Charset string
-	// Stale marks a challenge issued for an expired nonce: the same
-	// credentials may be re-sent without re-prompting the user.
+	// Stale marks a challenge issued for an expired nonce:
+	// the same credentials may be re-sent without re-prompting the user.
 	Stale bool
-	// Userhash records a userhash=true request (RFC 7616 §3.4.4); it is
-	// parsed for completeness but username hashing is not implemented —
+	// Userhash records a userhash=true request (RFC 7616 §3.4.4);
+	// it is parsed for completeness but username hashing is not implemented —
 	// the plain username is sent.
 	Userhash bool
 }
 
-// ParseWWWAuthenticate parses a WWW-Authenticate header value and returns the
-// Digest challenge from it. Comma-separated multi-challenge values
-// (`Basic realm="x", Digest realm="y", nonce="z"`) are handled: scheme and
-// parameter tokens are separated by commas and spaces — a scheme word
-// followed by a space and its first parameter (`Digest realm="..."`) forms
-// ONE comma-token, so the leading word is split off before parameter
-// matching. Quoted-string values honor backslash escaping; param and scheme
-// names are matched case-insensitively.
+// ParseWWWAuthenticate parses a WWW-Authenticate header value and returns its Digest challenge.
+// Comma-separated multi-challenge values (`Basic realm="x", Digest realm="y"`) are handled:
+// a scheme word plus its first parameter (`Digest realm="..."`) forms one comma-token,
+// so the leading word is split off before parameter matching.
+// Quoted-string values honor backslash escaping;
+// param and scheme names are matched case-insensitively.
 //
-// Errors: a value without any Digest challenge, and a Digest challenge
-// missing realm or nonce (both mandatory per RFC 7616 §3.3).
+// Errors: a value without any Digest challenge;
+// a Digest challenge missing realm or nonce (both mandatory per RFC 7616 §3.3).
 func ParseWWWAuthenticate(headerValue string) (DigestChallenge, error) {
 	var (
 		ch        DigestChallenge
@@ -102,8 +99,8 @@ func ParseWWWAuthenticate(headerValue string) (DigestChallenge, error) {
 		if tok == "" {
 			continue
 		}
-		// A scheme word prefix (`Digest realm="..."` or `Bearer realm=...`)
-		// is a leading run without '=' or '"' followed by whitespace.
+		// A scheme word prefix is a leading run without '=' or '"' followed by whitespace:
+		// e.g. `Digest realm="..."` or `Bearer realm=...`.
 		if sp := strings.IndexAny(tok, " \t"); sp > 0 {
 			if head, rest := tok[:sp], strings.TrimSpace(tok[sp+1:]); !strings.ContainsAny(head, "=\"") && rest != "" {
 				setScheme(head)
@@ -112,18 +109,18 @@ func ParseWWWAuthenticate(headerValue string) (DigestChallenge, error) {
 			}
 		}
 		if !strings.Contains(tok, "=") {
-			// A whole comma-token that is a bare word is a scheme on its own
-			// (e.g. a trailing `Bearer`), never a Digest parameter.
+			// A whole comma-token that is a bare word is a scheme on its own (e.g. a trailing `Bearer`),
+			// never a Digest parameter.
 			setScheme(tok)
 			continue
 		}
 		storeParam(tok)
 	}
 	if !sawDigest {
-		return DigestChallenge{}, fmt.Errorf("no Digest challenge in WWW-Authenticate value")
+		return DigestChallenge{}, fmt.Errorf("%w: no Digest challenge in WWW-Authenticate value", ErrInvalidDigestChallenge)
 	}
 	if ch.Realm == "" || ch.Nonce == "" {
-		return DigestChallenge{}, fmt.Errorf("digest challenge missing mandatory realm/nonce")
+		return DigestChallenge{}, fmt.Errorf("%w: digest challenge missing mandatory realm/nonce", ErrInvalidDigestChallenge)
 	}
 	if ch.Algorithm == "" {
 		ch.Algorithm = "MD5" // RFC 7616 §3.3 default
@@ -131,8 +128,8 @@ func ParseWWWAuthenticate(headerValue string) (DigestChallenge, error) {
 	return ch, nil
 }
 
-// splitAuthTokens splits a header value on commas that are outside
-// quoted-string values (a nonce containing ',' inside quotes stays whole).
+// splitAuthTokens splits a header value on commas that are outside quoted-string values;
+// a nonce containing ',' inside quotes stays whole.
 func splitAuthTokens(v string) []string {
 	var (
 		parts   []string
@@ -162,9 +159,8 @@ func splitAuthTokens(v string) []string {
 	return parts
 }
 
-// unquoteAuthParam strips surrounding double quotes and resolves backslash
-// escapes (RFC 7616 quoted-string). ok is false for bare tokens, which are
-// returned as-is by the caller.
+// unquoteAuthParam strips surrounding double quotes and resolves backslash escapes;
+// ok is false for bare tokens, which the caller returns as-is (RFC 7616 quoted-string).
 func unquoteAuthParam(v string) (string, bool) {
 	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
 		return v, false
@@ -180,9 +176,9 @@ func unquoteAuthParam(v string) (string, bool) {
 	return out.String(), true
 }
 
-// NewDigestCNonce returns a fresh 64-hex-character client nonce from
-// crypto/rand — the only randomness source appropriate for an authentication
-// secret. cnonce must be unguessable per RFC 7616 §3.2.2.
+// NewDigestCNonce returns a fresh 64-hex-character client nonce from crypto/rand,
+// the only randomness source appropriate for an authentication secret;
+// RFC 7616 §3.2.2 requires an unguessable cnonce.
 //
 // Returns an error if the system random source fails.
 func NewDigestCNonce() (string, error) {
@@ -193,31 +189,30 @@ func NewDigestCNonce() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// BuildDigestAuthorization computes the Authorization header VALUE (starting
-// with "Digest ") answering ch for one request: method and uri are the
-// request's method and path-with-query (the uri as it will appear on the
-// wire, matching what the server signs); cnonce and nc are the client nonce
-// and the nonce-count for this reuse of ch.Nonce (1 for the first response).
+// BuildDigestAuthorization computes the Authorization header value answering ch for one request.
+// The value starts with "Digest ". method and uri are the request's method and path-with-query —
+// the uri as it will appear on the wire, matching what the server signs.
+// cnonce and nc are the client nonce and nonce-count for this reuse of ch.Nonce (nc starts at 1).
 //
-// Supported algorithms: MD5, MD5-sess, SHA-256, SHA-256-sess (case as the
-// challenge spelled it is echoed back). qop is used when the challenge offers
-// "auth" (the emitted nc/cnonce pair keeps the response valid under qop);
-// a challenge offering only "auth-int" is rejected — hashing the body is the
-// caller's protocol choice and is deliberately not implemented. A challenge
-// without qop falls back to the legacy RFC 2069 response form.
+// Supported algorithms: MD5, MD5-sess, SHA-256, SHA-256-sess.
+// The algorithm name is echoed back as the challenge spelled it.
+// qop "auth" is used when the challenge offers it;
+// the emitted nc/cnonce pair keeps the response valid under qop.
+// A challenge offering only "auth-int" is rejected.
+// Hashing the body is the caller's protocol choice and is deliberately not implemented.
+// A challenge without qop falls back to the legacy RFC 2069 response form.
 //
-// Errors: unknown algorithm, missing realm/nonce, empty username/uri, and
-// auth-int-only qop. The returned value must be sent as the Authorization
-// header (WithAuthFunc or WithHeader) on the follow-up request.
+// Errors: unknown algorithm, missing realm/nonce, empty username/uri, and auth-int-only qop.
+// Send it as the Authorization header (WithAuthFunc or WithHeader) on the follow-up request.
 func BuildDigestAuthorization(ch DigestChallenge, username, password, method, uri, cnonce string, nc uint64) (string, error) {
 	if ch.Realm == "" || ch.Nonce == "" {
-		return "", fmt.Errorf("digest challenge missing realm/nonce")
+		return "", fmt.Errorf("%w: digest challenge missing realm/nonce", ErrInvalidDigestChallenge)
 	}
 	if username == "" {
-		return "", fmt.Errorf("digest username cannot be empty")
+		return "", fmt.Errorf("%w: digest username cannot be empty", ErrInvalidDigestInput)
 	}
 	if uri == "" {
-		return "", fmt.Errorf("digest uri cannot be empty")
+		return "", fmt.Errorf("%w: digest uri cannot be empty", ErrInvalidDigestInput)
 	}
 
 	sess := false
@@ -263,8 +258,8 @@ func BuildDigestAuthorization(ch DigestChallenge, username, password, method, ur
 	ha2 := h(method, uri)
 
 	var response string
-	// nc is the 8-digit zero-padded hex nonce-count (RFC 7616 §3.2.2); the
-	// same padded form feeds both the hash and the emitted header.
+	// nc is the 8-digit zero-padded hex nonce-count (RFC 7616 §3.2.2);
+	// the same padded form feeds both the hash and the emitted header.
 	ncHex := fmt.Sprintf("%08x", nc)
 	if useQOP {
 		response = h(ha1, ch.Nonce, ncHex, cnonce, "auth", ha2)
@@ -303,9 +298,8 @@ func BuildDigestAuthorization(ch DigestChallenge, username, password, method, ur
 	return b.String(), nil
 }
 
-// escapeAuthQuotes escapes backslashes and double quotes per the RFC 7616
-// quoted-string production so a crafted username/realm/uri cannot inject
-// parameters into the Authorization value.
+// escapeAuthQuotes escapes backslashes and double quotes per the RFC 7616 quoted-string production,
+// so a crafted username/realm/uri cannot inject parameters into the Authorization value.
 func escapeAuthQuotes(s string) string {
 	if !strings.ContainsAny(s, `"\`) {
 		return s

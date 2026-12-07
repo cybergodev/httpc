@@ -161,6 +161,7 @@ config.Connection.EnableCookies = true
 // Recommended: attach a public-suffix list so the jar rejects cookies set on
 // public suffixes (e.g. Domain=com supercookies) — pass
 // golang.org/x/net/publicsuffix.List as Connection.PublicSuffixList.
+// (SecureConfig() and PerformanceConfig() already wire it for you.)
 client, err := httpc.New(config)
 if err != nil {
     log.Fatal(err)

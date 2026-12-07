@@ -4,6 +4,55 @@ All notable changes to the cybergodev/httpc library will be documented in this f
 
 ---
 
+## v1.7.5 - Cookie Precedence, Multi-Value Query Params & Audit Hardening (2026-12-07)
+
+### Added
+- `WithQueryValues(url.Values)` — per-request option for repeated query keys (`tag=a&tag=b`) that the single-valued `WithQuery` cannot express; per-element validation, merges with existing same-key values
+- `Config.MaxRoutedClients` — cap for the package-global routed-client cache (default 64 via `DefaultMaxRoutedClients`; `0` keeps the default, negative rejected by `ValidateConfig`); the oldest entry is evicted FIFO without closing, so in-flight requests drain via idle timeout
+- `DrainCloser` interface with `CloseWithDrain(ctx)` — graceful shutdown: marks the client closed, waits for in-flight requests (a streaming download counts until its response is released), then releases resources; `ctx` bounds only the wait. Assert the capability (`client.(httpc.DrainCloser)`) — the `Client` interface itself is unchanged so external implementations keep compiling
+- `ConnectionConfig.DoHFailClosed` — when every DoH provider fails, return the joined provider errors instead of silently falling back to the system resolver (which would bypass the DoH policy). Default false keeps the fallback, now with a one-time stderr warning when degradation actually happens
+- `Security.DisableRedirectOriginRefererRewrite` — opt-out for the new browser-fetch redirect semantics (see Changed); default false keeps the rewrite on
+- `DownloadConfig.ErrorBodyPreview` — opt-in echo of the server's error body (first 200 chars) in "unexpected status code" download errors; see Changed for the default flip
+- Sentinel errors for every actionable validation path: `ErrInvalidUserAgent`, `ErrInvalidMaxRoutedClients`, `ErrNilClient`, `ErrForeignClient`, `ErrMiddlewareContract`, `ErrInvalidCookie`, `ErrRoutingOptionScope`, `ErrNilBody`, `ErrInvalidBodyKind`, `ErrInvalidQuery`, `ErrNilAuthFunc`, `ErrNilSessionManager`, `ErrNilDownloadConfig`, `ErrInvalidDigestChallenge`, `ErrInvalidDigestInput` — the ~15 bare `fmt.Errorf` sites now answer `errors.Is`
+
+### Security
+- DoH anti-poisoning binding now verifies every answer record and follows CNAME chains — a faulty or malicious provider could previously append another domain's A/AAAA records and have them cached under the queried host
+- `SanitizeURL` strips the fragment before any other redaction — on unparseable/opaque URLs `#access_token=…` (OAuth implicit-grant tokens) previously survived into logs and error messages
+- SSRF resolution cache keys include the exemption set — requests with different SSRF-exemption policies can no longer share cached resolution verdicts
+- Domain whitelist `*.example.com` denies empty-label spellings (`.example.com`, `a..example.com`) that suffix matching let through to the apex
+- `PerformanceConfig` now wires the Public Suffix List — closes the `Domain=com` supercookie vector for the cookie-enabled preset
+- `RequestIDMiddleware` validates its header name at construction — a malformed name (e.g. CRLF injection from a config file) no longer rides every request when `Security.ValidateHeaders` is off
+- DoH degradation is now observable: when every provider fails and the lookup falls back to the system resolver, a one-time warning names the trigger and points at `Connection.DoHFailClosed` — previously "enable DoH" could silently degrade to plaintext OS resolution under a network-level blocker; `DoHFailClosed=true` turns the fallback into a hard failure
+- The SSRF resolve-cache + proxy stacking residual is documented on `SSRFResolveCacheEnabled`/`SSRFResolveCacheTTL` and warned once at construction (cache enabled with an explicit or system proxy): the cached verdict also gates the proxy-path pre-checks while the proxy's remote resolver answers independently, so the TTL bounds the rebinding window on that path
+
+### Fixed
+- Manual per-request cookies win over jar cookies with the same name (the build-time dedup silently sent the jar's stale value instead of the caller's override)
+- An explicit `Cookie` header beats `WithCookies` values on jar-backed clients (first occurrence wins, matching the jar-less contract)
+- Retry pre-buffer caps at `min(Retry.MaxRetryBodySize, Security.MaxRequestBodySize)` — oversize retry streams fail fast as a validation error naming the binding limit instead of buffering up to 100MB first
+- `ValidateConfig` rejects `Security.RedirectWhitelist` entries that can never match a redirect host (scheme/port/path-qualified, bracketed IPv6, empty, whitespace) — previously stored verbatim and silently denying EVERY redirect at request time. Migration: a config that used to load but now fails was already broken — its whitelist denied every redirect silently; rewrite the entries as bare hostnames. No major bump needed: the failure moves from silent-all-deny to a construction-time error naming the entry
+- DoH resolves IDN hosts again — the response binding compared the percent-encoded host form and never matched, deterministically failing every provider for that host class
+- DoH providers with a malformed URL template (missing/duplicated `{name}` placeholder) fail over with a clear per-provider error instead of building a wrong request URL; reserved DNS label lengths (64–191 bytes) are rejected
+- System proxy detection (macOS): only leading-`*` services count as disabled; out-of-range ports are rejected at parse time instead of surfacing as per-request dial errors
+- System proxy detection (Windows): `ProxyEnable` is read only from a genuine `REG_DWORD` value (both registry reads type-checked)
+- `AuditMiddleware` records `ReqHeaders` on the standard installation path (previously always empty) and no longer panics on a nil chain context
+- `WithFile` rejects a field name already used by a streamed part in every option order — stream-then-buffered previously emitted two same-named multipart parts on the wire
+- Streamed multipart uploads no longer swallow mid-upload read errors (silent truncation risk)
+- A non-empty `GO_TEST` value (even `GO_TEST=0`) no longer classifies production as a test environment suppressing the InsecureSkipVerify/testing-config security warnings
+- Session and middleware header-validation errors wrap `ErrInvalidHeader` — `errors.Is(err, ErrInvalidHeader)` now holds on every layer for the same failure class
+- Nil-guard hardening: requests on a closed engine return `ErrClientClosed` instead of dereferencing nil; `DomainClient.Download` nil-checks the result before reading `RequestURL`
+
+### Changed
+- Option-apply and request-validation failures return `*ClientError` (`ErrorTypeValidation`, never retried) on every path — `errors.As(err, &*ClientError)` now holds for all engine-returned pre-dispatch errors
+- Godoc accuracy and normalization pass across the public surface; documented scope boundaries: fingerprint per-proxy backends are bounded by the configured proxy set, and `sec-fetch-*` headers plus `Origin`/`Referer` are recomputed per redirect hop (see the fingerprint Changed entry below)
+- Test suite consolidated and hardened (engine 15→14, fingerprint 20→16 files); concurrent stress coverage added for routed clients, the SSRF resolve cache, and the SPKI pin cache
+- Fingerprint redirect hops now rewrite `Origin`/`Referer` the way Chrome and Firefox do: on a hop that crosses an origin, `Origin` becomes `null` (when the chain's first request carried one) and `Referer` is recomputed under the nearest declared `Referrer-Policy` (default strict-origin-when-cross-origin → origin form; no-referrer/same-origin delete it; unsafe-url keeps the full URL). Same-origin hops and first hops keep their bytes. This removes the detectable inconsistency of an original `Origin` riding next to a recomputed `sec-fetch-site`; set `Security.DisableRedirectOriginRefererRewrite` to restore the previous byte-for-byte inheritance
+- `Result.String()` masks `Security.SensitiveHeaders` names alongside the built-in credential set (previously a documented gap: custom credential headers printed their names unmasked). Audit output still covers the built-in set only — merge custom names into `AuditConfig.MaskHeaders` yourself
+- Download errors no longer echo the server's error body by default: the preview (200 chars, previously automatic on 4xx/5xx) is server-controlled content that can echo credentials — set `DownloadConfig.ErrorBodyPreview = true` to restore the old diagnostics
+- Fingerprint per-proxy backends are now bounded FIFO (64, `maxPerProxyBackends`): minting a unique proxy URL per request no longer grows the transport stacks without bound; the evicted backend's idle connections close and in-flight ones drain via idle timeout
+- `Client.Close` closes the check-then-use race with the pool shutdown: requests are counted from entry, and a request racing a concurrent close either fails fast with `ErrClientClosed` or was already counted — `Close()` semantics are unchanged (it does not wait; use `CloseWithDrain`)
+
+---
+
 ## v1.7.4 - Full-Library Audit Hardening, Digest Auth, Streamed Uploads & Performance (2026-12-05)
 
 ### Breaking

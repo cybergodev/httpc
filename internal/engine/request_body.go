@@ -304,6 +304,3 @@ func (l *bodyLimitReader) Close() error {
 	}
 	return nil
 }
-
-// effectiveFollowRedirects resolves the redirect policy: the per-request
-// override (WithFollowRedirects) wins over the client-level config. Single

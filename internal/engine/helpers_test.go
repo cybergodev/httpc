@@ -11,10 +11,13 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
+	"github.com/andybalholm/brotli"
 	"github.com/cybergodev/httpc/internal/connection"
 	"github.com/cybergodev/httpc/internal/types"
+	"github.com/klauspost/compress/zstd"
 )
 
 // errForcedFailure is returned by mockTransport for the first failFirst calls,
@@ -276,16 +279,73 @@ func formDataHelper(fields map[string]string, files map[string]*fileDataHelper) 
 	return fd
 }
 
-// countingReadCloser tracks how many times Close is invoked.
+// countingReadCloser tracks how many times Close is invoked. Tests needing a
+// side effect on Close set onClose (replaces the former trackingReadCloser).
 type countingReadCloser struct {
-	inner  io.Reader
-	closes int
+	inner   io.Reader
+	closes  int
+	onClose func()
 }
 
 func (c *countingReadCloser) Read(p []byte) (int, error) { return c.inner.Read(p) }
 func (c *countingReadCloser) Close() error {
 	c.closes++
+	if c.onClose != nil {
+		c.onClose()
+	}
 	return nil
+}
+
+// compressBody produces the wire bytes for an encoded payload, replacing the
+// per-file compression closures previously duplicated across the response test
+// files. Supports every encoding response processing handles: gzip, deflate,
+// br, zstd (plus "" for identity).
+func compressBody(t *testing.T, encoding string, payload []byte) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	switch encoding {
+	case "gzip":
+		w := gzip.NewWriter(&buf)
+		if _, err := w.Write(payload); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("gzip close: %v", err)
+		}
+	case "deflate":
+		w, _ := flate.NewWriter(&buf, flate.DefaultCompression)
+		if _, err := w.Write(payload); err != nil {
+			t.Fatalf("flate write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("flate close: %v", err)
+		}
+	case "br":
+		w := brotli.NewWriter(&buf)
+		if _, err := w.Write(payload); err != nil {
+			t.Fatalf("brotli write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("brotli close: %v", err)
+		}
+	case "zstd":
+		w, err := zstd.NewWriter(&buf)
+		if err != nil {
+			t.Fatalf("zstd writer: %v", err)
+		}
+		if _, err := w.Write(payload); err != nil {
+			t.Fatalf("zstd write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("zstd close: %v", err)
+		}
+	case "":
+		return payload
+	default:
+		t.Fatalf("compressBody: unsupported encoding %q", encoding)
+	}
+	return buf.Bytes()
 }
 
 // testRetryPolicy is a simple retry policy for testing.

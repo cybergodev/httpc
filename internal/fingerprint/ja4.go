@@ -34,6 +34,11 @@ import (
 // through their shared pointers, and an aliased spec (e.g. a package-level
 // profile spec) would be silently corrupted — callers are NOT required to
 // pass a private copy.
+//
+// Test-only entry point: nothing in production calls it (the drift gates in
+// ja4_test.go do). It stays in non-test source because its helpers
+// (ja4FromWire, helloExtensionIDs) are the shared wire parser whose output
+// must not drift from the derivation the gates pin.
 func ja4OfSpec(spec utls.ClientHelloSpec) (string, error) {
 	cloned := cloneSpec(&spec)
 	conn := utls.UClient(nil, &utls.Config{ServerName: "ja4.httpc.test", OmitEmptyPsk: true}, utls.HelloCustom, false, false, true)

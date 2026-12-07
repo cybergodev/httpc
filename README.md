@@ -141,7 +141,7 @@ proxy/fingerprint routing:
 |----------|---------|
 | **Headers** | `WithHeader(key, value)`, `WithHeaderMap(map)`, `WithUserAgent(ua)` |
 | **Auth** | `WithBearerToken(token)`, `WithBasicAuth(user, pass)`, `WithAuthFunc(func(ctx, req))` (dynamic per-attempt auth), stateless Digest helpers (`ParseWWWAuthenticate`, `BuildDigestAuthorization`, `NewDigestCNonce`) |
-| **Query** | `WithQuery(key, value)`, `WithQueryMap(map)` |
+| **Query** | `WithQuery(key, value)`, `WithQueryMap(map)`, `WithQueryValues(url.Values)` (repeated keys) |
 | **Body** | `WithJSON(data)`, `WithXML(data)`, `WithForm(map)`, `WithFormData(*FormData)`, `WithFile(field, filename, content)`, `WithFileFromPath(field, path)` / `WithFileStream(field, filename, reader)` (constant-memory streamed uploads), `WithBody(data, ...BodyKind)`, `WithBinary([]byte, ...contentType)`, `WithStreamBody(bool)` |
 | **Cookies** | `WithCookies([]http.Cookie)`, `WithCookieMap(map)`, `WithCookieString("a=1; b=2")`, `WithSecureCookie(config)` |
 | **Control** | `WithTimeout(dur)`, `WithNoTimeout()`, `WithMaxRetries(n)`, `WithRetryNonIdempotent(bool)`, `WithContext(ctx)`, `WithAllowPrivateIPs(bool)` |
@@ -376,6 +376,7 @@ per-proxy HTTP/2 (`EnableProxyPoolHTTP2`):
 | **TLS 1.2+** | Modern encryption standards by default |
 | **Certificate Pinning** | Defense against MITM even with a compromised CA |
 | **SSRF Protection** | Two-layer DNS validation blocks private IPs |
+| **DoH Fail-Closed** | Optional hard-fail when DNS-over-HTTPS providers fail (no silent OS-resolver degradation) |
 | **CRLF Injection Prevention** | Header and URL validation |
 | **Path Traversal Protection** | Safe file operations |
 | **Domain Whitelist** | Restrict redirects to allowed domains |

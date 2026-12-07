@@ -9,7 +9,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -20,13 +19,6 @@ import (
 	"github.com/cybergodev/httpc/internal/types"
 	"github.com/cybergodev/httpc/internal/validation"
 )
-
-// httpcDebug caches the HTTPC_DEBUG environment-variable check to avoid a
-// syscall on every retry attempt and proxy selection. Evaluated once at first
-// use via sync.OnceValue; subsequent calls return the cached bool.
-var httpcDebug = sync.OnceValue(func() bool {
-	return os.Getenv("HTTPC_DEBUG") != ""
-})
 
 // Client is the internal HTTP client that manages requests, responses, retries,
 // and connection pooling.
@@ -41,117 +33,35 @@ type Client struct {
 
 	connectionPool *connection.PoolManager
 
-	// requestPool reduces allocations for Request objects
-	requestPool requestPool
-	// execRequestPool reduces allocations for Request copies in executeRequest
-	execRequestPool requestPool
+	// Request objects come from the single shared pool (sharedRequestPool):
+	// per-client pools held byte-identical reset objects, fragmenting the
+	// per-P pool caches across clients for no correctness benefit.
+
 	// securityRequestPool reduces allocations for security.Request objects
 	securityRequestPool sync.Pool
 
 	closed atomic.Int32
 
 	closeOnce sync.Once
-}
 
-// Config defines the HTTP client configuration.
-// Config should be treated as immutable after creation.
-//
-// Connection holds the transport and connection-pool settings; the engine adds
-// request, security, and retry policy on top. Sharing one connection.Config
-// value (rather than mirroring its fields here) removes the field-by-field copy
-// that previously mapped engine.Config onto connection.Config by hand — see
-// buildConnectionConfig and convertToEngineConfig.
-type Config struct {
-	// Connection carries the transport, TLS, proxy, cookie-jar, and connection-
-	// pool configuration. convertToEngineConfig initializes it from
-	// connection.DefaultConfig() and overrides the shared fields, so the
-	// connection-only fields (MaxTotalConns, ExpectContinueTimeout,
-	// DisableKeepAlives, ForceAttemptHTTP2) keep their defaults with no
-	// engine-side merge.
-	Connection connection.Config
+	// inFlight counts requests between the Request entry check and the point
+	// the request stops holding transport resources: the Request return for
+	// buffered responses, ReleaseResponse for streaming ones (the slot moves
+	// onto the Response as inFlightRelease — ownership transfer mirrors
+	// transferCancelOwnership). Drain accounting for CloseWithDrain; Close
+	// ignores it.
+	inFlight atomic.Int64
 
-	// Timeout is the overall request timeout, applied at the engine level as
-	// the total budget across retries.
-	Timeout time.Duration
-
-	// ProxyRotatePerRequest closes idle connections before each request so the
-	// transport re-evaluates the proxy pool. It is engine-only (not a
-	// connection.Config field): rotation is an engine/retry concern, not a
-	// transport setting.
-	ProxyRotatePerRequest bool
-
-	// TLSFingerprint enables full-stack browser transport fingerprinting. The
-	// fingerprint adapter replaces the transport, so this is engine-only.
-	TLSFingerprint string
-
-	// TLSFingerprintDisableSessionTickets forces a full TLS handshake on
-	// every fingerprinted connection (see the public SecurityConfig field).
-	TLSFingerprintDisableSessionTickets bool
-
-	MaxResponseBodySize     int64
-	MaxRequestBodySize      int64
-	MaxDecompressedBodySize int64
-	ValidateURL             bool
-	ValidateHeaders         bool
-	StrictContentLength     bool
-
-	// DisablePerRequestSSRFOverride locks the SSRF posture: per-request
-	// AllowPrivateIPs overrides are ignored in both directions. Default false
-	// honors them (see the public SecurityConfig field).
-	DisablePerRequestSSRFOverride bool
-
-	MaxRetries    int
-	RetryDelay    time.Duration
-	MaxRetryDelay time.Duration
-	BackoffFactor float64
-	Jitter        bool
-
-	// MaxRetryBodySize caps the retry pre-buffer of io.Reader bodies in
-	// bytes. <= 0 selects the default (defaultRetryBodySize).
-	MaxRetryBodySize int64
-
-	// RetryNonIdempotent allows retrying non-idempotent methods (POST, PATCH,
-	// and custom methods). Default false: a timeout or retryable 5xx may
-	// arrive after the server already committed the operation, and replaying
-	// the buffered body would duplicate it (duplicate payment, double insert,
-	// ...). See the retry guard in executeWithRetry.
-	RetryNonIdempotent bool
-
-	// ExtraRetryableStatusCodes are HTTP status codes beyond the built-in set
-	// (408/429/500/502/503/504) that should trigger a retry. Seeded from
-	// Connection.ProxyRotateOnStatus to rotate proxies on status-based blocks.
-	ExtraRetryableStatusCodes []int
-
-	// CustomRetryPolicy allows providing a custom retry policy implementation.
-	// If set, it overrides the built-in retry logic.
-	CustomRetryPolicy types.RetryPolicy
-
-	UserAgent       string
-	Headers         map[string]string
-	FollowRedirects bool
-	// MaxRedirects is the CheckRedirect cap. A config value of 0 means "not
-	// configured" and is normalized to defaultMaxRedirects before the
-	// per-request override is applied, so the transport only ever sees 0 via
-	// the explicit WithMaxRedirects(0) pointer, where it disables following.
-	MaxRedirects int
-
-	// EnableCookies enables automatic cookie handling; the jar itself lives on
-	// Connection.CookieJar.
-	EnableCookies bool
-
-	// Redirect whitelist configuration
-	RedirectWhitelist *security.DomainWhitelist
-
-	// SensitiveHeaders extends the built-in cross-origin redirect strip set
-	// (redirectSensitiveHeaders) with caller-declared credential headers, in
-	// canonical (http.CanonicalHeaderKey) form. Empty = built-ins only.
-	SensitiveHeaders []string
-
-	// Certificate pinning
-	CertificatePinner security.CertificatePinner
+	// drainMu guards drainCh: the wait side publishes the channel under the
+	// lock, the decrement side closes it (broadcast) on the zero crossing.
+	// A channel broadcast keeps the hot path lock-free — no mutex on the
+	// request path, only on the (rare) drain wait and the final decrement.
+	drainMu sync.Mutex
+	drainCh chan struct{}
 }
 
 // NewClient creates a new engine Client with the given configuration and optional client options.
+// Returns an error if config is nil or the connection pool/transport fails to initialize.
 func NewClient(config *Config, opts ...clientOption) (*Client, error) {
 	if config == nil {
 		return nil, fmt.Errorf("config cannot be nil")
@@ -164,9 +74,7 @@ func NewClient(config *Config, opts ...clientOption) (*Client, error) {
 	}
 
 	client := &Client{
-		config:          config,
-		requestPool:     newRequestPool(),
-		execRequestPool: newRequestPool(),
+		config: config,
 		securityRequestPool: sync.Pool{
 			New: func() any {
 				return &security.Request{}
@@ -210,132 +118,35 @@ func NewClient(config *Config, opts ...clientOption) (*Client, error) {
 	return client, nil
 }
 
-// buildConnectionConfig returns the engine's embedded connection config,
-// starting from connection defaults and overriding any field convertToEngineConfig
-// already populated. It is the public layer (not the engine) that owns the
-// value: convertToEngineConfig seeds Config.Connection from
-// connection.DefaultConfig() and copies its public ConnectionConfig fields into
-// it, so by the time a Config reaches the engine the connection settings are
-// already final and the engine simply carries them through.
-//
-// connection-only fields (MaxTotalConns, ExpectContinueTimeout, DisableKeepAlives,
-// ForceAttemptHTTP2) have no public knob; they keep their connection.DefaultConfig
-// values from convertToEngineConfig. The CertificatePinner is assigned to the
-// exported Config.Connection.CertPinner field directly (no more SetCertPinner
-// side channel).
-func buildConnectionConfig(config *Config) *connection.Config {
-	// Copy, then write the pinner into the copy: Config is documented as
-	// immutable after creation, and writing through &config.Connection would
-	// race a concurrent New sharing the same Config value.
-	connConfig := new(connection.Config)
-	*connConfig = config.Connection
-	if config.CertificatePinner != nil {
-		connConfig.CertPinner = config.CertificatePinner
-	}
-	return connConfig
-}
-
-// closeBodyReader closes r when it is an io.Closer (best-effort). Used by the
-// retry loop once a caller-supplied io.Reader body has been buffered (or the
-// request is aborting): on the non-retry path the transports own and close the
-// request body (the standard stack in net/http's send; the fingerprint
-// adapter's fail path closes it on its early errors), so an *os.File passed
-// via WithBody would otherwise leak one handle per request until the GC
-// finalizer runs.
-func closeBodyReader(r io.Reader) {
-	if rc, ok := r.(io.Closer); ok {
-		_ = rc.Close() // best-effort: fully buffered or the request is aborting
-	}
-}
-
-// transferCancelOwnership moves overallCancel into resp.cancelFunc so the
-// deferred overallCancel in executeWithRetry cannot fire: streaming responses
-// need the cancel to stay alive until ReleaseResponse. It CHAINS onto any
-// cancelFunc already stored by executeRequest (a per-attempt streamCancel)
-// instead of overwriting it — overwriting would orphan that cancel func and
-// pin its timer until the deadline. Both call sites (success path and the
-// defensive (nil, nil) fallback) previously carried verbatim copies of this
-// block; the single definition keeps them from drifting.
-func transferCancelOwnership(resp *Response, overallCancel *context.CancelFunc) {
-	// Read rawBodyReader through the bodyMu-disciplined getter (matching the
-	// streaming write path and ReleaseResponse); cancelFunc has no accessor —
-	// its direct reads/writes here and in the streaming path are safe because
-	// the Response has not escaped to the caller yet (single goroutine).
-	if *overallCancel == nil || resp.RawBodyReader() == nil {
-		return
-	}
-	if prev := resp.cancelFunc; prev != nil {
-		inner, outer := prev, *overallCancel
-		resp.cancelFunc = func() { inner(); outer() }
-	} else {
-		resp.cancelFunc = *overallCancel
-	}
-	*overallCancel = nil
-}
-
-// attributeProxyURL stamps the proxy selected for the failed attempt onto a
-// classified error, mirroring the success path's resp.SetProxyURL(proxyRec.Last())
-// (see ClientError.ProxyURL). rec may be nil (direct connection, or no proxy
-// configured) — Last() is nil-safe and leaves ProxyURL empty, which the field
-// docs define as "no proxy was used or none was selected". Errors that are not
-// *ClientError (defensive fallbacks) pass through untouched.
-func attributeProxyURL(err error, rec *connection.ProxyRecorder) error {
-	if clientErr, ok := err.(*ClientError); ok {
-		clientErr.ProxyURL = rec.Last()
-	}
-	return err
-}
-
-// effectiveRequestTimeout resolves the per-request timeout budget: an explicit
-// WithTimeout value always wins; without one, NoTimeout suppresses the
-// client-level Config.Timeout; otherwise the client default applies. A
-// non-positive result means "no budget".
-//
-// The explicit timeout is checked FIRST deliberately: both options' public
-// docs promise that WithNoTimeout lifts only the client-level default while
-// an explicit WithTimeout is "always honored" — so the documented combination
-// WithNoTimeout()+WithTimeout(30s) must keep its 30s cap, never run
-// unbounded. (NoTimeout alone still lifts the client default entirely.)
-func effectiveRequestTimeout(c *Client, req *Request) time.Duration {
-	if t := req.Timeout(); t > 0 {
-		return t
-	}
-	if req.NoTimeout() {
-		return 0
-	}
-	return c.config.Timeout
-}
-
-// wrapCtxIfFarther returns a context carrying a timeout deadline when timeout
-// is positive AND the parent either has no deadline or a farther one; any
-// nearer parent deadline wins untouched. Otherwise the parent is returned
-// unchanged with a nil CancelFunc, and callers must defer the cancel only
-// when non-nil. Both timeout application sites — the shared retry budget in
-// executeWithRetry and the per-attempt budget in executeRequest — previously
-// carried byte-identical copies of this judgment; keeping it in one place
-// prevents the two paths from drifting apart on exactly the invariant
-// timeout semantics depend on (a nearer caller deadline always wins).
-func wrapCtxIfFarther(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if timeout <= 0 {
-		return ctx, nil
-	}
-	if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) <= timeout {
-		return ctx, nil
-	}
-	return context.WithTimeout(ctx, timeout)
-}
-
 // ErrClientClosed is returned when attempting to use a closed client.
 var ErrClientClosed = errors.New("client is closed")
 
 // Request executes an HTTP request with the given method, URL, and options.
-// It acquires a pooled Request, applies the options, processes it through the
-// transport layer with retry support, and returns the resulting Response.
+// It acquires a pooled Request, applies the options,
+// processes it through the transport layer with retry support, and returns the resulting Response.
 // Returns ErrClientClosed if the client has been closed.
 func (c *Client) Request(ctx context.Context, method, url string, options ...RequestOption) (*Response, error) {
 	if c.closed.Load() == 1 {
 		return nil, ErrClientClosed
 	}
+	c.inFlight.Add(1)
+	// Re-check after counting: a request that raced CloseWithDrain's Store(1)
+	// either releases its slot and fails here, or was already counted before
+	// the drain's zero-read. This closes the check-then-use window between
+	// the load above and the pool shutdown.
+	if c.closed.Load() == 1 {
+		c.inFlightDone()
+		return nil, ErrClientClosed
+	}
+	var response *Response
+	defer func() {
+		// Streaming success moved the slot onto the Response (inFlightRelease,
+		// fired by ReleaseResponse). Every other exit — error, panic, buffered
+		// success — releases here, so a panic cannot leak a slot.
+		if response == nil || response.inFlightRelease == nil {
+			c.inFlightDone()
+		}
+	}()
 
 	startTime := time.Now()
 
@@ -350,7 +161,9 @@ func (c *Client) Request(ctx context.Context, method, url string, options ...Req
 
 	if err := ApplyOptions(req, options); err != nil {
 		// Caller-side configuration error, not a transport failure.
-		return nil, fmt.Errorf("failed to apply request option: %w", err)
+		// Wrapped as *ClientError so the engine returns one error surface
+		// (see NewValidationClientError) instead of a bare fmt.Errorf.
+		return nil, NewValidationClientError("failed to apply request option", err, req.URL(), req.Method())
 	}
 
 	// Propagate a per-request AllowPrivateIPs override to the connection dialer
@@ -384,28 +197,40 @@ func (c *Client) Request(ctx context.Context, method, url string, options ...Req
 
 	if validationErr != nil {
 		// Caller-side validation error, not a transport failure.
-		return nil, fmt.Errorf("request validation failed: %w", validationErr)
+		// Wrapped as *ClientError so the engine returns one error surface
+		// (see NewValidationClientError) instead of a bare fmt.Errorf.
+		return nil, NewValidationClientError("request validation failed", validationErr, req.URL(), req.Method())
 	}
 
-	response, err := c.executeWithRetry(req)
+	var err error
+	response, err = c.executeWithRetry(req)
 	duration := time.Since(startTime)
 
 	if err != nil {
 		return nil, err
 	}
 
+	// The drain slot MUST be armed here, at the Request top level — not inside
+	// executeRequest: retryable streaming responses are released internally by
+	// executeWithRetry (client_retry.go) and by the onResponse callback-failure
+	// path while Request still owns the slot, so arming per attempt would
+	// double-decrement. Mirrors the transferCancelOwnership placement.
+	if response.RawBodyReader() != nil {
+		response.inFlightRelease = c.inFlightDone
+	}
+
 	response.SetDuration(duration)
 	return response, nil
 }
 
-// getRequest retrieves a Request object from the pool with safe type assertion
+// getRequest retrieves a Request object from the shared pool with safe type assertion
 func (c *Client) getRequest() *Request {
-	return c.requestPool.get()
+	return AcquireRequest()
 }
 
-// putRequest returns a Request object to the pool
+// putRequest returns a Request object to the shared pool
 func (c *Client) putRequest(req *Request) {
-	c.requestPool.put(req)
+	ReleaseRequest(req)
 }
 
 // getSecurityRequest retrieves a security.Request from the pool
@@ -424,37 +249,6 @@ func (c *Client) putSecurityRequest(req *security.Request) {
 	}
 	*req = security.Request{}
 	c.securityRequestPool.Put(req)
-}
-
-// getExecRequest retrieves a Request object from the exec pool for request copies with safe type assertion
-func (c *Client) getExecRequest() *Request {
-	return c.execRequestPool.get()
-}
-
-// putExecRequest returns a Request object to the exec pool
-func (c *Client) putExecRequest(req *Request) {
-	c.execRequestPool.put(req)
-}
-
-func (c *Client) sleepWithContext(ctx context.Context, duration time.Duration) error {
-	if ctx == nil {
-		time.Sleep(duration)
-		return nil
-	}
-
-	// Go 1.23+ made time.Timer garbage-collectable and no longer requires the
-	// explicit channel drain after Stop; the pooled-timer micro-optimization
-	// that predates that change is needless complexity for a backoff sleep that
-	// runs a handful of times per request. A plain timer is simpler and correct.
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 // drainAndCloseBody drains a bounded prefix of an unwanted response body and
@@ -476,429 +270,6 @@ func (c *Client) drainAndCloseBody(body io.ReadCloser) {
 	_, _ = io.Copy(io.Discard, drainLr) // best-effort drain for connection reuse
 	putLimitReader(drainLr)
 	_ = body.Close() // best-effort cleanup
-}
-
-// proxyRotationSeed is the per-request rotation state resolved once before the
-// attempts run: ok reports whether a base proxy index was reserved (false when
-// no proxy is configured or the pool did not hand out an index), and baseIdx
-// is that index — consumed inline by the fast path, or +attempt per retry by
-// the slow path.
-type proxyRotationSeed struct {
-	baseIdx int
-	ok      bool
-}
-
-// attachProxyContext installs the per-request proxy recorder on ctx — the
-// single assembly point shared by the zero-retry fast path and the slow retry
-// path, which previously hand-copied the same "HasProxy gate → recorder →
-// NextProxyIndex → CloseIdleConnections" sequence. Only a configured proxy
-// touches the request context: without one, ctx (possibly nil) passes through
-// and no recorder is allocated, keeping the direct path allocation-free.
-// rotate requests a rotation base index from the pool; when one is reserved
-// and ProxyRotatePerRequest is set, idle connections are closed so the
-// transport re-evaluates Proxy() instead of reusing the previous tunnel.
-func (c *Client) attachProxyContext(ctx context.Context, rotate bool) (context.Context, *connection.ProxyRecorder, proxyRotationSeed) {
-	if c.connectionPool == nil || !c.connectionPool.HasProxy() {
-		return ctx, nil, proxyRotationSeed{}
-	}
-	if ctx == nil {
-		ctx = backgroundCtx
-	}
-	rec := &connection.ProxyRecorder{}
-	ctx = connection.WithProxyRecorder(ctx, rec)
-	var seed proxyRotationSeed
-	if rotate {
-		idx, ok := c.connectionPool.NextProxyIndex()
-		seed.baseIdx, seed.ok = idx, ok
-		if ok && c.config.ProxyRotatePerRequest {
-			c.connectionPool.CloseIdleConnections()
-		}
-	}
-	return ctx, rec, seed
-}
-
-// executeWithRetry executes a request with intelligent retry logic.
-// Optimized for performance with minimal allocations and efficient error handling.
-// defaultRetryBodySize caps the retry pre-buffer of io.Reader bodies when
-// Config.MaxRetryBodySize is unset (<= 0).
-const defaultRetryBodySize int64 = 100 * 1024 * 1024 // 100MB
-
-func (c *Client) executeWithRetry(req *Request) (*Response, error) {
-	// Determine max retries: maxRetriesUnset = not configured (use config default), 0 = explicitly disabled
-	maxRetries := req.MaxRetries()
-	if maxRetries < 0 {
-		if c.config.CustomRetryPolicy != nil {
-			maxRetries = c.config.CustomRetryPolicy.MaxRetries()
-		} else {
-			maxRetries = c.retryEngine.MaxRetries()
-		}
-	}
-	// A custom policy returning a negative MaxRetries violates the RetryPolicy
-	// contract. Clamp to 0 so the request still executes once via the fast
-	// path below — without this it fell into a never-entered retry loop and
-	// returned "request failed after N attempts" without ever sending.
-	if maxRetries < 0 {
-		maxRetries = 0
-	}
-
-	// SAFETY: non-idempotent methods (POST, PATCH, custom methods) are not
-	// retried by default. A timeout or retryable 5xx may arrive after the
-	// server already committed the operation, and replaying the buffered body
-	// would duplicate it (duplicate payment, double insert, ...). Opt in via
-	// Config.RetryNonIdempotent or the WithRetryNonIdempotent per-request
-	// option. Zeroing the budget here also takes the fast path below, which
-	// skips the 100MB retry body buffering — large POST bodies stream instead
-	// of being buffered solely for replay.
-	if maxRetries > 0 && !isIdempotentMethod(req.Method()) {
-		allowNonIdempotent := c.config.RetryNonIdempotent
-		if override := req.RetryNonIdempotent(); override != nil {
-			allowNonIdempotent = *override
-		}
-		if !allowNonIdempotent {
-			maxRetries = 0
-		}
-	}
-
-	// SAFETY: a streamed multipart body with generic io.Reader sources is
-	// single-shot — Build runs per attempt and the shared *FormData would
-	// re-wrap an exhausted reader, silently uploading an empty part on every
-	// retry. Fail fast with an actionable error instead; WithFileFromPath
-	// sources re-open per attempt and are unaffected.
-	if maxRetries > 0 && formDataHasGenericStreams(req.body) {
-		return nil, classifyError(fmt.Errorf(
-			"streamed multipart body with io.Reader sources cannot be retried (the reader is exhausted after the first attempt); use WithFileFromPath for retryable uploads or set MaxRetries to 0"),
-			req.URL(), req.Method(), 0)
-	}
-
-	// Fast path: no retries configured (most common case)
-	// Skip deep copy since request is only executed once — original req
-	// is returned to pool by caller's defer putRequest regardless.
-	if maxRetries == 0 {
-		// Attach a per-request proxy recorder so the transport's Proxy
-		// callback can report which proxy it selected. Only when a proxy is
-		// actually configured — keeps the direct-connection path allocation-free.
-		// Per-request proxy rotation: even without retries, reserve a unique
-		// proxy index and close idle connections so the transport calls Proxy()
-		// instead of reusing the previous request's tunnel (see attachProxyContext).
-		reqCtx, proxyRec, seed := c.attachProxyContext(req.Context(), c.config.ProxyRotatePerRequest)
-		if seed.ok {
-			reqCtx = connection.WithProxyAttempt(reqCtx, seed.baseIdx)
-		}
-		if proxyRec != nil {
-			req.SetContext(reqCtx)
-		}
-		resp, err := c.executeRequest(req, true)
-		if err != nil {
-			return nil, attributeProxyURL(classifyError(err, req.URL(), req.Method(), 1), proxyRec)
-		}
-		if resp == nil {
-			// Defensive: executeRequest must not return (nil, nil); the slow
-			// path guards the same contract (see its fallback below), and
-			// SetAttempts on a nil resp would panic here.
-			return nil, attributeProxyURL(classifyError(errors.New("no response from transport"), req.URL(), req.Method(), 1), proxyRec)
-		}
-		resp.SetAttempts(1)
-		resp.SetProxyURL(proxyRec.Last())
-		return resp, nil
-	}
-
-	// Slow path: retry loop
-	policy := types.RetryPolicy(c.retryEngine)
-	if c.config.CustomRetryPolicy != nil {
-		policy = c.config.CustomRetryPolicy
-	}
-
-	// Shared timeout context for all retry attempts: WithTimeout is a total
-	// budget across retries, not per-attempt. Without this, each retry gets a
-	// fresh full timeout, allowing WithTimeout(900s)+3 retries to take ~3600s
-	// instead of 900s.
-	retryCtx := req.Context()
-	if retryCtx == nil {
-		retryCtx = backgroundCtx
-	}
-	retryTimeout := effectiveRequestTimeout(c, req)
-	var overallCancel context.CancelFunc
-	retryCtx, overallCancel = wrapCtxIfFarther(retryCtx, retryTimeout)
-	req.SetContext(retryCtx)
-	// Ensure overallCancel is called on all non-success exit paths.
-	// For streaming success, overallCancel is transferred to the response
-	// and set to nil before this defer runs.
-	if overallCancel != nil {
-		defer func() {
-			if overallCancel != nil {
-				overallCancel()
-			}
-		}()
-	}
-
-	// Cache sanitized URL once — URL doesn't change across retry attempts
-	sanitizedURL := validation.SanitizeURL(req.URL())
-	reqMethod := req.Method()
-
-	var lastErr error
-	var lastResp *Response
-
-	// Buffer io.Reader body for retry safety. io.Reader is consumed on
-	// first use, so subsequent retry attempts would send an empty body.
-	// Converting to []byte allows Build() to create a fresh reader per attempt.
-	// SECURITY: Cap the pre-buffer (Config.MaxRetryBodySize, default 100MB)
-	// to prevent OOM from large streams.
-	if req.body != nil {
-		if r, ok := req.body.(io.Reader); ok {
-			// A typed-nil reader ((*bytes.Reader)(nil)) would panic in
-			// io.ReadAll below; Build rejects it on the fast path — reject
-			// here too so both paths fail as a request error (see isNilReader).
-			if isNilReader(r) {
-				return nil, classifyError(fmt.Errorf("request body is a nil io.Reader (%T)", req.body), req.URL(), req.Method(), 0)
-			}
-			// Fail fast on an already-cancelled context BEFORE buffering up to
-			// 100MB: ctx cancellation does not interrupt reading a caller
-			// supplied source (e.g. a file), and the request can only fail
-			// with the same error class after the read.
-			// retryCtx is always non-nil here (nil fell back to backgroundCtx
-			// above), so no nil guard precedes the check.
-			if err := retryCtx.Err(); err != nil {
-				if overallCancel != nil {
-					overallCancel()
-				}
-				return nil, classifyError(err, req.URL(), req.Method(), 0)
-			}
-
-			retryCap := c.config.MaxRetryBodySize
-			if retryCap <= 0 {
-				retryCap = defaultRetryBodySize
-			}
-			limited := io.LimitReader(r, retryCap+1)
-			buf, readErr := io.ReadAll(limited)
-			if readErr != nil {
-				closeBodyReader(r) // aborting: the caller's reader is not reused
-				if overallCancel != nil {
-					overallCancel()
-				}
-				return nil, classifyError(fmt.Errorf("buffer request body failed: %w", readErr), req.URL(), req.Method(), 0)
-			}
-			if int64(len(buf)) > retryCap {
-				closeBodyReader(r) // aborting (body too large to retry)
-				if overallCancel != nil {
-					overallCancel()
-				}
-				return nil, classifyError(
-					fmt.Errorf("retry not supported for streaming bodies exceeding %d bytes", retryCap),
-					req.URL(), req.Method(), 0,
-				)
-			}
-			// The buffered copy replaces the caller's reader from here on —
-			// close the original so it cannot leak (see closeBodyReader).
-			closeBodyReader(r)
-			req.body = buf
-			req.bodyFromRawReader = true
-		}
-	}
-
-	// Deterministic proxy rotation: when a proxy pool is configured with
-	// status-based rotation (ExtraRetryableStatusCodes), reserve a unique base
-	// proxy index per request via NextProxyIndex. Each retry attempt then uses
-	// baseProxyIdx + attempt as the SelectIndex argument, guaranteeing:
-	//   - Inter-request rotation: different requests get different base indices.
-	//   - Intra-request rotation: retry N lands on a different proxy than N-1.
-	//   - Redirect-safe: all Proxy calls within one attempt share the same index,
-	//     so redirect-following cannot desynchronize the rotation.
-	// Attach the proxy recorder before the loop so every attempt (and each
-	// redirect hop within an attempt) records its selected proxy; Last()
-	// after the final attempt yields the proxy that produced the response.
-	// As in the fast path, only when a proxy is actually configured — the
-	// recorder injection and the index reservation share attachProxyContext.
-	// Rotation requires an actual proxy pool: with a custom transport
-	// (connectionPool == nil) the flag must zero out, or every retry would
-	// attach a WithProxyAttempt value no consumer reads while debug logs
-	// printed phantom proxy indexes.
-	retryBaseCtx, proxyRec, seed := c.attachProxyContext(
-		req.Context(),
-		len(c.config.ExtraRetryableStatusCodes) > 0 || c.config.ProxyRotatePerRequest,
-	)
-	baseProxyIdx := seed.baseIdx
-	useProxyRotation := seed.ok // false if pool wasn't actually created
-
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if useProxyRotation {
-			req.SetContext(connection.WithProxyAttempt(retryBaseCtx, baseProxyIdx+attempt))
-		} else {
-			req.SetContext(retryBaseCtx)
-		}
-
-		resp, err := c.executeRequest(req, false)
-
-		// Computed once and reused by the debug log and the retry decision
-		// below: RetryPolicy implementations are caller-supplied and may carry
-		// side effects (counters, circuit breakers), so HTTPC_DEBUG must not
-		// cause a second ShouldRetry call per attempt.
-		respShouldRetry := false
-		if resp != nil {
-			respShouldRetry = policy.ShouldRetry(resp, nil, attempt)
-		}
-
-		if httpcDebug() {
-			if err != nil {
-				// SECURITY (SEC-001 M-1): print the sanitized classification,
-				// not the raw error — net/http *url.Error embeds the full
-				// request URL (query string included) in its message.
-				dbgErr := classifyErrorWithSanitizedURL(err, sanitizedURL, reqMethod, attempt+1)
-				fmt.Fprintf(os.Stderr, "[httpc] attempt=%d ERROR: %s (retryable=%v)\n",
-					attempt, dbgErr.Error(), dbgErr.IsRetryable())
-			} else if resp != nil {
-				fmt.Fprintf(os.Stderr, "[httpc] attempt=%d status=%d shouldRetry=%v attemptLtMax=%v proxyIdx=%d\n",
-					attempt, resp.StatusCode(), respShouldRetry, attempt < maxRetries,
-					func() int {
-						if useProxyRotation {
-							return baseProxyIdx + attempt
-						}
-						return -1
-					}())
-			}
-		}
-
-		if err != nil {
-			clientErr := classifyErrorWithSanitizedURL(err, sanitizedURL, reqMethod, attempt+1)
-			// Attribute the selected proxy before storing to lastErr: the
-			// retry-budget/policy-veto returns below and the retry-exhausted
-			// fallback at loop exit all surface this object (classifyError's
-			// already-classified copy branch preserves the field), so a single
-			// assignment covers every error return of the loop.
-			clientErr.ProxyURL = proxyRec.Last()
-			lastErr = clientErr
-
-			// When proxy rotation is active, proxy connection failures are
-			// always retryable regardless of the normal retryability
-			// classification — the next attempt uses SelectIndex to pick a
-			// different proxy. This handles permanently broken proxies (invalid
-			// port, unreachable host) without manual pre-filtering.
-			proxyConnFailed := useProxyRotation && attempt < maxRetries &&
-				errors.Is(err, connection.ErrProxyConnectionFailed)
-
-			// Budget exhausted: the terminal error carries ErrorTypeRetryExhausted
-			// (the primary detection surface) and wraps the LAST attempt's
-			// classified error as Cause, so errors.Is/As still reach the
-			// specific failure mode (Timeout, Network, …).
-			if attempt >= maxRetries {
-				releaseLastResp(&lastResp)
-				clientErr.Attempts = attempt + 1
-				return nil, newRetryExhaustedError(clientErr, attempt+1)
-			}
-
-			// The retry policy decides. A custom RetryPolicy overrides the
-			// built-in classification (Config docs: "If set, it overrides the
-			// built-in retry logic") — previously the built-in IsRetryable()
-			// veto ran first, so a custom policy was never even consulted for
-			// an error the classifier had marked non-retryable. For the
-			// built-in engine policy this is behavior-preserving:
-			// retryEngine.ShouldRetry(nil, err, ·) delegates to the exact
-			// same classifyError call the veto used.
-			if !proxyConnFailed && !policy.ShouldRetry(nil, err, attempt) {
-				releaseLastResp(&lastResp)
-				clientErr.Attempts = attempt + 1
-				return nil, clientErr
-			}
-
-			// Calculate delay and sleep
-			delay := policy.GetDelay(attempt)
-
-			// Close idle connections to force Proxy() re-evaluation on retry
-			// (see comment in the response-path retry block below).
-			if useProxyRotation && c.connectionPool != nil {
-				c.connectionPool.CloseIdleConnections()
-			}
-
-			if sleepErr := c.sleepWithContext(req.Context(), delay); sleepErr != nil {
-				releaseLastResp(&lastResp)
-				return nil, attributeProxyURL(classifyErrorWithSanitizedURL(sleepErr, sanitizedURL, reqMethod, attempt+1), proxyRec)
-			}
-			continue
-		}
-
-		if resp != nil {
-			// Release previous intermediate response to prevent pool leak.
-			// Defensive: per-attempt flow (return on success, release-and-nil
-			// in the retry branch) leaves lastResp nil here in practice —
-			// kept as a guard, not a live path.
-			if lastResp != nil && lastResp != resp {
-				ReleaseResponse(lastResp)
-			}
-			lastResp = resp
-
-			// Check if response status is retryable, reusing the decision
-			// computed above the debug block (single policy call per attempt).
-			if respShouldRetry && attempt < maxRetries {
-				// Compute the delay while resp is still valid — policies
-				// implementing responseDelayPolicy (e.g. the built-in engine
-				// policy's Retry-After support) may read headers from it.
-				var delay time.Duration
-				if dp, ok := policy.(responseDelayPolicy); ok {
-					delay = dp.GetDelayWithResponse(attempt, resp)
-				} else {
-					delay = policy.GetDelay(attempt)
-				}
-
-				if httpcDebug() {
-					fmt.Fprintf(os.Stderr, "[httpc] attempt=%d retrying after %v delay\n", attempt, delay)
-				}
-
-				// Release this discarded response now rather than carrying it as
-				// lastResp across the backoff sleep and the next attempt. For a
-				// streaming response the body reader pins a connection until
-				// ReleaseResponse closes it, so releasing before the sleep frees
-				// that slot for the full delay instead of holding it idle.
-				ReleaseResponse(resp)
-				lastResp = nil
-
-				// Close idle connections so the next attempt's transport
-				// MUST call Proxy() again to select a (different) proxy.
-				// Without this, HTTP/2 connection reuse through a CONNECT
-				// tunnel silently reuses the failed attempt's tunnel,
-				// bypassing Proxy() and defeating proxy rotation.
-				if useProxyRotation && c.connectionPool != nil {
-					c.connectionPool.CloseIdleConnections()
-				}
-
-				if sleepErr := c.sleepWithContext(req.Context(), delay); sleepErr != nil {
-					return nil, attributeProxyURL(classifyErrorWithSanitizedURL(sleepErr, sanitizedURL, reqMethod, attempt+1), proxyRec)
-				}
-				continue
-			}
-
-			// Success - set attempt count and return
-			resp.SetAttempts(attempt + 1)
-			resp.SetProxyURL(proxyRec.Last())
-			// Streaming responses need the cancel to stay alive until
-			// ReleaseResponse; currently defensive (the retry deadline makes
-			// the per-attempt streamCancel unreachable), but chaining is cheap.
-			transferCancelOwnership(resp, &overallCancel)
-			return resp, nil
-		}
-	}
-
-	// Defensive fallback: loop exited without early return.
-	// This can only happen if executeRequest returns (nil, nil), which should
-	// never occur with the current implementation. Included for robustness.
-	if lastResp != nil {
-		lastResp.SetAttempts(maxRetries + 1)
-		lastResp.SetProxyURL(proxyRec.Last())
-		// Same cancel ownership transfer as the success path above.
-		transferCancelOwnership(lastResp, &overallCancel)
-		return lastResp, nil
-	}
-
-	if lastErr != nil {
-		if clientErr, ok := lastErr.(*ClientError); ok {
-			clientErr.Attempts = maxRetries + 1
-			// Same wrapper shape as the budget-exhausted branch above; this
-			// path is unreachable with the current loop (every iteration
-			// returns) and exists only for robustness.
-			return nil, newRetryExhaustedError(clientErr, maxRetries+1)
-		}
-		return nil, fmt.Errorf("request failed after %d attempts: %w", maxRetries+1, lastErr)
-	}
-
-	return nil, fmt.Errorf("request failed after %d attempts", maxRetries+1)
 }
 
 // captureRequestHeaders builds a complete header map from an http.Request by
@@ -943,16 +314,6 @@ func captureRequestHeaders(httpReq *http.Request) http.Header {
 		h[hdrContentLength] = []string{string(strconv.AppendInt(numBuf[:0], httpReq.ContentLength, 10))}
 	}
 	return h
-}
-
-// releaseLastResp releases the intermediate response object back to the pool.
-// Takes a pointer to the caller's lastResp so it can nil the reference after release,
-// preventing double-release in deferred cleanup paths.
-func releaseLastResp(lastResp **Response) {
-	if *lastResp != nil {
-		ReleaseResponse(*lastResp)
-		*lastResp = nil
-	}
 }
 
 const (
@@ -1019,7 +380,7 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 		req.context = execCtx
 		reqCopy = req
 	} else {
-		reqCopy = c.getExecRequest()
+		reqCopy = AcquireRequest()
 		*reqCopy = *req
 		reqCopy.context = execCtx
 		if req.headers != nil {
@@ -1034,7 +395,7 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 			reqCopy.cookies = make([]http.Cookie, len(req.cookies))
 			copy(reqCopy.cookies, req.cookies)
 		}
-		defer c.putExecRequest(reqCopy)
+		defer ReleaseRequest(reqCopy)
 	}
 
 	followRedirects := effectiveFollowRedirects(c.config, req)
@@ -1136,7 +497,12 @@ func (c *Client) executeRequest(req *Request, skipCopy bool) (*Response, error) 
 		resp.SetHeaders(httpResp.Header)
 		resp.SetContentLength(httpResp.ContentLength)
 		resp.SetProto(httpResp.Proto)
-		resp.SetCookies(httpResp.Cookies())
+		// Parse cookies only when Set-Cookie is present, mirroring the buffered
+		// path (readBody): httpResp.Cookies() scans and allocates per header
+		// even when there is nothing to parse.
+		if _, ok := httpResp.Header["Set-Cookie"]; ok {
+			resp.SetCookies(httpResp.Cookies())
+		}
 		streamLimit := c.config.MaxResponseBodySize
 		if streamLimit <= 0 {
 			streamLimit = defaultMaxDecompressedSize
@@ -1244,8 +610,11 @@ func (c *Client) IsClosed() bool {
 	return c.closed.Load() == 1
 }
 
-// Close releases the client's resources, including the connection pool and
-// transport. It is safe to call multiple times; subsequent calls are no-ops.
+// Close releases the client's resources, including the connection pool and transport.
+// It is safe to call multiple times; subsequent calls are no-ops.
+// Close does not wait for in-flight requests: a request already past the
+// entry check may fail with pool errors once the transport shuts down.
+// Use CloseWithDrain when in-flight requests must finish first.
 // Returns any error encountered while closing sub-components.
 func (c *Client) Close() error {
 	var closeErr error
@@ -1269,23 +638,89 @@ func (c *Client) Close() error {
 	return closeErr
 }
 
-// RequestOption is a function that modifies a pooled *Request before it is
-// sent. It takes types.RequestMutator (rather than the concrete *Request) so
-// options compose through the same abstraction as middleware. The facade's
-// public RequestOption is an interface; the facade adapts it to this func type
-// at the boundary (see httpc.toEngineOptions), so the engine's
-// option-application loop stays a plain function call. Built-in facade options
-// that need engine-specific fields reach them via a type assertion on the
-// concrete *Request.
+// CloseWithDrain marks the client closed and waits for in-flight requests to
+// finish before releasing resources, then delegates to Close (its closeOnce
+// semantics apply — CloseWithDrain is safe to interleave with Close, and
+// whichever runs first performs the actual release, exactly once).
+//
+// "In-flight" spans a buffered request's execution and a streaming request's
+// whole body lifetime: streaming responses (StreamBody, Download) transfer
+// their slot onto the Response, so the drain blocks until every held
+// connection is released via ReleaseResponse. New requests fail with
+// ErrClientClosed immediately, starting at the moment CloseWithDrain is
+// called (not when it returns).
+//
+// ctx bounds only the wait: if it is done first, resources are released
+// without further waiting, and ctx.Err() is deliberately not returned —
+// the caller already observes closure through the Close error contract.
+// A nil ctx is treated as context.Background() (never blocks on drain).
+// Calling CloseWithDrain from inside a callback of one of the client's own
+// in-flight requests deadlocks until ctx expires.
+func (c *Client) CloseWithDrain(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.closed.Store(1)
+	c.awaitDrain(ctx)
+	return c.Close()
+}
+
+// awaitDrain blocks until inFlight reaches zero or ctx is done.
+// Lock discipline: the zero-check and the channel publication share drainMu,
+// so a decrementer that wins the race publishes its close to this waiter
+// instead of racing an unpublished channel.
+func (c *Client) awaitDrain(ctx context.Context) {
+	c.drainMu.Lock()
+	if c.inFlight.Load() == 0 {
+		c.drainMu.Unlock()
+		return
+	}
+	if c.drainCh == nil {
+		c.drainCh = make(chan struct{})
+	}
+	ch := c.drainCh
+	c.drainMu.Unlock()
+
+	select {
+	case <-ch:
+	case <-ctx.Done():
+	}
+}
+
+// inFlightDone releases one in-flight slot; on the zero crossing it closes
+// the current drain channel (broadcast) under drainMu. Slots pair 1:1 with
+// Add(1), so the count cannot go negative.
+func (c *Client) inFlightDone() {
+	remaining := c.inFlight.Add(-1)
+	if remaining > 0 {
+		return
+	}
+	// Zero crossing: wake any drain waiter. The lock closes the race between
+	// the waiter publishing the channel (awaitDrain) and this close.
+	c.drainMu.Lock()
+	if c.drainCh != nil {
+		close(c.drainCh)
+		c.drainCh = nil
+	}
+	c.drainMu.Unlock()
+}
+
+// RequestOption is a function that modifies a pooled *Request before it is sent.
+// It takes types.RequestMutator (rather than the concrete *Request),
+// so options compose through the same abstraction as middleware.
+// The facade's public RequestOption is an interface;
+// the facade adapts it to this func type at the boundary (see httpc.toEngineOptions),
+// so the engine's option-application loop stays a plain function call.
+// Built-in facade options that need engine-specific fields reach them via a type assertion on the concrete *Request.
 type RequestOption func(types.RequestMutator) error
 
-// ApplyOptions runs a list of options against a concrete *Request. The
-// concrete type is what the engine pools and passes onward; RequestOption's
-// interface parameter lets external options stay decoupled from it.
+// ApplyOptions runs a list of options against a concrete *Request.
+// The concrete type is what the engine pools and passes onward;
+// RequestOption's interface parameter lets external options stay decoupled from it.
+// Returns the first option error; nil options are skipped.
 //
 // Exported (rather than unexported) because the httpc facade applies options
-// to its own pooled *Request before running the middleware chain — see
-// clientImpl.executeRequest.
+// to its own pooled *Request before running the middleware chain — see clientImpl.executeRequest.
 func ApplyOptions(req *Request, options []RequestOption) error {
 	for _, option := range options {
 		if option == nil {

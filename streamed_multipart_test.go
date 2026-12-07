@@ -369,6 +369,16 @@ func TestWithFileStream_DuplicateFieldRejected(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already used by another stream part") {
 		t.Fatalf("want duplicate-stream rejection, got %v", err)
 	}
+
+	// Third ordering: stream part first, then a buffered WithFile of the same name.
+	// WithFile's merge branch must refuse it exactly like the other two orders.
+	_, err = client.Post("http://x.example",
+		WithFileStream("f", "a.bin", strings.NewReader("g")),
+		WithFile("f", "buf.txt", []byte("b")),
+	)
+	if err == nil || !strings.Contains(err.Error(), "already used by a stream part") {
+		t.Fatalf("want buffered-after-stream rejection, got %v", err)
+	}
 }
 
 // TestWithFileStream_MixedBodyUpload pins a mixed buffered+streamed upload

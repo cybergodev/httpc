@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -243,6 +244,14 @@ func TestDoHResolver_CacheExpiration(t *testing.T) {
 	}
 }
 
+// cacheLen returns the current number of entries in the resolver's cache
+// (O(1) via the atomic counter). Test-only helper: production admission
+// control reads cacheSize directly. Lives here so it cannot be reached
+// from non-test code.
+func (r *DoHResolver) cacheLen() int64 {
+	return r.cacheSize.Load()
+}
+
 func TestDoHResolver_cacheLen(t *testing.T) {
 	resolver := NewDoHResolver(nil, 5*time.Minute)
 	defer func() { _ = resolver.Close() }()
@@ -335,8 +344,8 @@ func TestDoHResolver_BrokenContext(t *testing.T) {
 			return ctx, cancel
 		}},
 		{"expired context", func() (context.Context, context.CancelFunc) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
-			time.Sleep(2 * time.Nanosecond) // Ensure the deadline has passed
+			// Deadline already in the past: deterministic, no sleep race.
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 			return ctx, cancel
 		}},
 	}
@@ -1138,35 +1147,6 @@ func TestDoH_parseResponse_CloudflareJSONNotForcedToWire(t *testing.T) {
 // Response Binding & RCODE Tests
 // ============================================================================
 
-// TestParseWireFormatResponse_NameBinding verifies a wire response answering
-// a different name than the one queried is rejected, while case differences
-// and the trailing root dot are tolerated.
-func TestParseWireFormatResponse_NameBinding(t *testing.T) {
-	r := &DoHResolver{}
-
-	foreignBody := buildDNSWireResponse(0x0001, "other.example.net", []struct {
-		recordType uint16
-		ttl        uint32
-		rdata      []byte
-	}{
-		{recordType: 1, ttl: 300, rdata: []byte{10, 0, 0, 1}},
-	})
-	if _, err := r.parseWireFormatResponse(foreignBody, "example.com"); err == nil {
-		t.Error("expected error when wire response answers a different host")
-	}
-
-	matchingBody := buildDNSWireResponse(0x0001, "example.com", []struct {
-		recordType uint16
-		ttl        uint32
-		rdata      []byte
-	}{
-		{recordType: 1, ttl: 300, rdata: []byte{1, 2, 3, 4}},
-	})
-	if _, err := r.parseWireFormatResponse(matchingBody, "EXAMPLE.com."); err != nil {
-		t.Errorf("case-insensitive/trailing-dot host match should pass: %v", err)
-	}
-}
-
 // TestParseWireFormatResponse_RCODE verifies non-zero RCODEs surface as
 // errors instead of masquerading as empty answers; NXDOMAIN (3) is tolerated
 // to match the JSON parser semantics.
@@ -1741,4 +1721,436 @@ func TestDoHBodyDrain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ============================================================================
+// RESPONSE-BINDING RULES (merged from the former doh_binding_test.go)
+// ============================================================================
+//
+// The BINDING rule under test: every answer record must resolve the queried
+// name, its punycode rendering, or a CNAME chain target reached from those.
+// Records answering anything else are rejected instead of cached under this
+// host. These tests complement the full-suite wire fixtures (whose owner
+// names all point at the question name via compression pointers).
+
+// encodeBindingName renders name in DNS wire form: length-prefixed labels
+// plus the root terminator.
+func encodeBindingName(name string) []byte {
+	var out []byte
+	for label := range strings.SplitSeq(name, ".") {
+		out = append(out, byte(len(label)))
+		out = append(out, label...)
+	}
+	return append(out, 0x00)
+}
+
+// bindingWireAnswer is one answer record for buildBindingWireResponse.
+type bindingWireAnswer struct {
+	name string // owner name
+	typ  uint16
+	// rdata is the record-specific data: 4/16 raw IP bytes for A/AAAA,
+	// an encoded DNS name for CNAME.
+	rdata []byte
+	// rawName overrides name with pre-encoded owner-name bytes (used to
+	// craft shapes encodeBindingName cannot express, e.g. reserved label
+	// lengths).
+	rawName []byte
+}
+
+func buildBindingWireResponse(qname string, answers []bindingWireAnswer) []byte {
+	var buf []byte
+	// Header: ID 0, standard response flags, QD=1, AN=len(answers).
+	buf = append(buf, 0x00, 0x00, 0x81, 0x80, 0x00, 0x01,
+		byte(len(answers)>>8), byte(len(answers)), 0x00, 0x00, 0x00, 0x00)
+	// Question: qname, QTYPE=A, QCLASS=IN.
+	buf = append(buf, encodeBindingName(qname)...)
+	buf = append(buf, 0x00, 0x01, 0x00, 0x01)
+	for _, a := range answers {
+		if a.rawName != nil {
+			buf = append(buf, a.rawName...)
+		} else {
+			buf = append(buf, encodeBindingName(a.name)...)
+		}
+		buf = append(buf, byte(a.typ>>8), byte(a.typ), 0x00, 0x01, // TYPE, CLASS=IN
+			0x00, 0x00, 0x0e, 0x10) // TTL=3600
+		buf = append(buf, byte(len(a.rdata)>>8), byte(len(a.rdata)))
+		buf = append(buf, a.rdata...)
+	}
+	return buf
+}
+
+func TestParseJSONResponse_BindingRules(t *testing.T) {
+	r := NewDoHResolver(nil, time.Minute)
+	defer func() { _ = r.Close() }()
+
+	tests := []struct {
+		name    string
+		body    string
+		host    string
+		wantIP  string
+		wantErr string // substring of the expected error; "" = success
+	}{
+		{"single A", `{"Status":0,"Answer":[{"name":"host.test","type":1,"data":"1.2.3.4"}]}`,
+			"host.test", "1.2.3.4", ""},
+		{"injected foreign A rejected",
+			`{"Status":0,"Answer":[{"name":"host.test","type":1,"data":"1.2.3.4"},{"name":"evil.test","type":1,"data":"9.9.9.9"}]}`,
+			"host.test", "", "evil.test"},
+		{"CNAME chain followed",
+			`{"Status":0,"Answer":[{"name":"host.test","type":5,"data":"alias.test"},{"name":"alias.test","type":1,"data":"5.5.5.5"}]}`,
+			"host.test", "5.5.5.5", ""},
+		{"injected record after CNAME rejected",
+			`{"Status":0,"Answer":[{"name":"host.test","type":5,"data":"alias.test"},{"name":"evil.test","type":1,"data":"9.9.9.9"}]}`,
+			"host.test", "", "evil.test"},
+		{"case-insensitive binding",
+			`{"Status":0,"Answer":[{"name":"HOST.TEST","type":1,"data":"1.2.3.4"}]}`,
+			"host.test", "1.2.3.4", ""},
+		{"trailing dot tolerated",
+			`{"Status":0,"Answer":[{"name":"host.test.","type":1,"data":"1.2.3.4"}]}`,
+			"host.test", "1.2.3.4", ""},
+		// A provider may render the answer's name as the queried UTF-8 form
+		// or as its punycode (DNS names are ASCII on the wire); both bind.
+		{"IDN punycode answer accepted",
+			`{"Status":0,"Answer":[{"name":"xn--bcher-kva.example","type":1,"data":"6.6.6.6"}]}`,
+			"bücher.example", "6.6.6.6", ""},
+		{"IDN UTF-8 answer accepted",
+			`{"Status":0,"Answer":[{"name":"bücher.example","type":1,"data":"6.6.6.6"}]}`,
+			"bücher.example", "6.6.6.6", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ips, err := r.parseJSONResponse([]byte(tt.body), tt.host)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseJSONResponse(%q, %q) error = %v, want contains %q", tt.body, tt.host, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseJSONResponse(%q, %q) unexpected error: %v", tt.body, tt.host, err)
+			}
+			if len(ips) == 0 || ips[0].IP.String() != tt.wantIP {
+				t.Fatalf("parseJSONResponse(%q, %q) = %v, want %s", tt.body, tt.host, ips, tt.wantIP)
+			}
+		})
+	}
+}
+
+func TestParseWireFormatResponse_BindingRules(t *testing.T) {
+	r := &DoHResolver{}
+
+	tests := []struct {
+		name    string
+		qname   string
+		answers []bindingWireAnswer
+		wantIP  string
+		wantErr string
+	}{
+		{"single A", "host.test",
+			[]bindingWireAnswer{{name: "host.test", typ: 1, rdata: []byte{1, 2, 3, 4}}},
+			"1.2.3.4", ""},
+		{"foreign answer rejected", "host.test",
+			[]bindingWireAnswer{
+				{name: "host.test", typ: 1, rdata: []byte{1, 2, 3, 4}},
+				{name: "evil.test", typ: 1, rdata: []byte{9, 9, 9, 9}},
+			},
+			"", "evil.test"},
+		{"CNAME chain followed", "host.test",
+			[]bindingWireAnswer{
+				{name: "host.test", typ: 5, rdata: encodeBindingName("alias.test")},
+				{name: "alias.test", typ: 1, rdata: []byte{5, 5, 5, 5}},
+			},
+			"5.5.5.5", ""},
+		{"injected record after CNAME rejected", "host.test",
+			[]bindingWireAnswer{
+				{name: "host.test", typ: 5, rdata: encodeBindingName("alias.test")},
+				{name: "evil.test", typ: 1, rdata: []byte{9, 9, 9, 9}},
+			},
+			"", "evil.test"},
+		{"reserved label length in owner name rejected", "host.test",
+			[]bindingWireAnswer{
+				// Owner name: first label declares 100 bytes (0x40-0xBF reserved).
+				{rawName: append(append([]byte{100}, make([]byte, 100)...), 0x00),
+					typ: 1, rdata: []byte{1, 2, 3, 4}},
+			},
+			"", "malformed answer name"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := buildBindingWireResponse(tt.qname, tt.answers)
+			ips, err := r.parseWireFormatResponse(body, tt.qname)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseWireFormatResponse error = %v, want contains %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseWireFormatResponse unexpected error: %v", err)
+			}
+			if len(ips) == 0 || ips[0].IP.String() != tt.wantIP {
+				t.Fatalf("parseWireFormatResponse = %v, want %s", ips, tt.wantIP)
+			}
+		})
+	}
+}
+
+// TestParseDomain_ReservedLabelLength pins the RFC 1035 §4.1.4 boundary:
+// label lengths 64..191 are reserved and must fail the parse, while the
+// largest legal label (63 bytes) still parses.
+func TestParseDomain_ReservedLabelLength(t *testing.T) {
+	bad := append([]byte{100}, make([]byte, 100)...)
+	bad = append(bad, 0x00)
+	if _, _, err := parseDomain(bad, 0, 0); err == nil || !strings.Contains(err.Error(), "reserved label length") {
+		t.Fatalf("parseDomain(100-byte label) error = %v, want reserved label length", err)
+	}
+
+	ok := append([]byte{63}, []byte(strings.Repeat("a", 63))...)
+	ok = append(ok, 0x00)
+	name, _, err := parseDomain(ok, 0, 0)
+	if err != nil || name != strings.Repeat("a", 63) {
+		t.Fatalf("parseDomain(63-byte label) = %q, %v; want the label back, nil", name, err)
+	}
+}
+
+// TestLookupRecordType_BadTemplate pins m-15: a provider template without
+// exactly one {name} placeholder fails as a clear provider error instead of
+// silently building a wrong request URL. The provider must come through
+// NewDoHResolver — that constructor's pre-split pass is what flags it.
+func TestLookupRecordType_BadTemplate(t *testing.T) {
+	for _, tmpl := range []string{
+		"https://dns.invalid/resolve",                    // missing {name}
+		"https://d.invalid/resolve?name={name}&n={name}", // second {name}
+	} {
+		r := NewDoHResolver([]*dohProvider{{Name: "broken", Template: tmpl}}, time.Minute)
+		_, err := r.lookupRecordType(context.Background(), r.providers[0], "host.test", "host.test", "A")
+		if err == nil || !strings.Contains(err.Error(), "{name}") {
+			t.Fatalf("lookupRecordType(%q) error = %v, want a {name} placeholder error", tmpl, err)
+		}
+		_ = r.Close()
+	}
+}
+
+// TestDoHResolver_BadTemplateProviderFailsOver pins that a bad-template
+// provider fails over to the next provider and the good provider receives
+// the host in its name= parameter.
+func TestDoHResolver_BadTemplateProviderFailsOver(t *testing.T) {
+	// gotName is written by the server's handler goroutine and read by this
+	// one — serialize through a mutex so the race detector stays quiet.
+	var (
+		nameMu  sync.Mutex
+		gotName string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nameMu.Lock()
+		gotName = r.URL.Query().Get("name")
+		nameMu.Unlock()
+		w.Header().Set("Content-Type", "application/dns-json")
+		_, _ = w.Write([]byte(`{"Status":0,"Answer":[{"name":"template.test","type":1,"data":"6.6.7.8"}]}`))
+	}))
+	defer server.Close()
+
+	resolver := NewDoHResolver([]*dohProvider{
+		{Name: "broken", Template: "https://dns.example/resolve", Priority: 1}, // no {name}
+		{Name: "good", Template: server.URL + "/dns-query?name={name}&type=A", Priority: 2},
+	}, time.Minute)
+	defer func() { _ = resolver.Close() }()
+
+	ips, err := resolver.LookupIPAddr(context.Background(), "template.test")
+	if err != nil {
+		t.Fatalf("LookupIPAddr failed: %v", err)
+	}
+	if len(ips) == 0 || ips[0].IP.String() != "6.6.7.8" {
+		t.Fatalf("LookupIPAddr = %v, want 6.6.7.8 from the second provider", ips)
+	}
+	nameMu.Lock()
+	recorded := gotName
+	nameMu.Unlock()
+	if recorded != "template.test" {
+		t.Fatalf("provider received name=%q, want template.test", recorded)
+	}
+}
+
+// TestLookupRecordType_IDNBindingUsesRawHost pins the C-1 fix end to end:
+// the binding check compares the answer name against the RAW host (and its
+// punycode form), never the QueryEscape'd URL-construction form — which for
+// an IDN host is percent-encoded and could never match.
+func TestLookupRecordType_IDNBindingUsesRawHost(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/dns-json")
+		_, _ = w.Write([]byte(`{"Status":0,"Answer":[{"name":"xn--bcher-kva.example","type":1,"data":"9.9.9.8"}]}`))
+	}))
+	defer server.Close()
+
+	resolver := NewDoHResolver([]*dohProvider{
+		{Name: "local", Template: server.URL + "/dns-query?name={name}&type=A", Priority: 1},
+	}, time.Minute)
+	defer func() { _ = resolver.Close() }()
+
+	host := "bücher.example"
+	ips, err := resolver.lookupRecordType(context.Background(),
+		resolver.providers[0], url.QueryEscape(host), host, "A")
+	if err != nil {
+		t.Fatalf("lookupRecordType(IDN host) unexpected error: %v", err)
+	}
+	if len(ips) == 0 || ips[0].IP.String() != "9.9.9.8" {
+		t.Fatalf("lookupRecordType(IDN host) = %v, want 9.9.9.8", ips)
+	}
+}
+
+// ============================================================================
+// FAIL-CLOSED & FALLBACK WARNING (ConnectionConfig.DoHFailClosed)
+// ============================================================================
+
+// failingProviders returns providers that fail without any network access:
+// their templates have non-numeric ports, so URL building fails fast per
+// provider and the loop falls through with every provider erroring.
+func failingProviders() []*dohProvider {
+	return []*dohProvider{
+		{Name: "bad-1", Template: "http://[::1]:namedpipe", Priority: 1},
+		{Name: "bad-2", Template: "http://[::1]:namedpipe-2", Priority: 2},
+	}
+}
+
+// TestDoHResolver_FailClosedReturnsProviderErrors pins the DoHFailClosed
+// semantics: with every provider failing and fail-closed armed, the lookup
+// returns the providers' joined errors and never consults the system resolver.
+func TestDoHResolver_FailClosedReturnsProviderErrors(t *testing.T) {
+	resolver := NewDoHResolver(failingProviders(), time.Minute)
+	defer func() { _ = resolver.Close() }()
+	resolver.SetFailClosed(true)
+	if !resolver.FailClosed() {
+		t.Fatal("FailClosed() = false after SetFailClosed(true)")
+	}
+
+	_, err := resolver.LookupIPAddr(context.Background(), "failclosed.test")
+	if err == nil {
+		t.Fatal("expected an error when every provider fails under fail-closed")
+	}
+	if !strings.Contains(err.Error(), "fail-closed") {
+		t.Errorf("error should identify the fail-closed decision, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "DoH and system lookup both failed") {
+		t.Errorf("fail-closed must not consult the system resolver, got: %v", err)
+	}
+}
+
+// TestDoHResolver_FailClosedKeepsCacheAndIPLiteral pins that fail-closed only
+// governs the provider-exhausted branch: IP literals (fast path) and seeded
+// cache hits resolve as usual.
+func TestDoHResolver_FailClosedKeepsCacheAndIPLiteral(t *testing.T) {
+	resolver := NewDoHResolver(failingProviders(), time.Minute)
+	defer func() { _ = resolver.Close() }()
+	resolver.SetFailClosed(true)
+
+	ips, err := resolver.LookupIPAddr(context.Background(), "127.0.0.1")
+	if err != nil || len(ips) != 1 || ips[0].IP.String() != "127.0.0.1" {
+		t.Errorf("IP literal under fail-closed = %v, %v; want the fast-path literal", ips, err)
+	}
+
+	resolver.cache.Store("cached.test", &cacheEntry{
+		IPs:     []net.IPAddr{{IP: net.ParseIP("9.9.9.9")}},
+		Expires: time.Now().Add(time.Hour),
+	})
+	resolver.cacheSize.Add(1)
+
+	ips, err = resolver.LookupIPAddr(context.Background(), "cached.test")
+	if err != nil || len(ips) != 1 || ips[0].IP.String() != "9.9.9.9" {
+		t.Errorf("cached host under fail-closed = %v, %v; want the seeded entry", ips, err)
+	}
+}
+
+// TestDoHResolver_FailClosedNilErrsSentinel covers the provider loop exiting
+// without issuing any query (pre-cancelled context): errs is nil, so the
+// fail-closed wrap must insert its own sentinel instead of %w-ing a nil error.
+func TestDoHResolver_FailClosedNilErrsSentinel(t *testing.T) {
+	resolver := NewDoHResolver(failingProviders(), time.Minute)
+	defer func() { _ = resolver.Close() }()
+	resolver.SetFailClosed(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := resolver.LookupIPAddr(ctx, "example.com")
+	if err == nil {
+		t.Fatal("expected an error on a cancelled context under fail-closed")
+	}
+	if strings.Contains(err.Error(), "%!w") {
+		t.Errorf("nil provider errors must not reach the format verb, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "no provider was queried") {
+		t.Errorf("no-query exit should carry the inserted sentinel, got: %v", err)
+	}
+}
+
+// TestDoHResolver_FallbackWarnsExactlyOnce pins the degradation notice: the
+// default (non-fail-closed) path warns exactly once per resolver, across
+// multiple failing hosts.
+func TestDoHResolver_FallbackWarnsExactlyOnce(t *testing.T) {
+	resolver := NewDoHResolver(failingProviders(), time.Minute)
+	defer func() { _ = resolver.Close() }()
+
+	var buf bytes.Buffer
+	resolver.SetFallbackWarnWriter(&buf)
+
+	for _, host := range []string{"warn1.test", "warn2.test"} {
+		// Both hosts fail end-to-end; the warning is the observable.
+		_, _ = resolver.LookupIPAddr(context.Background(), host)
+	}
+	if got := strings.Count(buf.String(), "falling back to the system resolver"); got != 1 {
+		t.Errorf("warning count = %d, want exactly 1; buffer: %q", got, buf.String())
+	}
+	if !strings.Contains(buf.String(), "DoHFailClosed") {
+		t.Errorf("warning should point at the fail-closed knob, got %q", buf.String())
+	}
+}
+
+// TestDoHResolver_WarnWriterInjection pins per-resolver writer isolation and
+// the nil-restore default.
+func TestDoHResolver_WarnWriterInjection(t *testing.T) {
+	buf1 := &bytes.Buffer{}
+	buf2 := &bytes.Buffer{}
+	r1 := NewDoHResolver(failingProviders(), time.Minute)
+	defer func() { _ = r1.Close() }()
+	r2 := NewDoHResolver(failingProviders(), time.Minute)
+	defer func() { _ = r2.Close() }()
+	r1.SetFallbackWarnWriter(buf1)
+	r2.SetFallbackWarnWriter(buf2)
+
+	_, _ = r1.LookupIPAddr(context.Background(), "isolated1.test")
+	_, _ = r2.LookupIPAddr(context.Background(), "isolated2.test")
+
+	if n := strings.Count(buf1.String(), "falling back"); n != 1 {
+		t.Errorf("resolver 1 warning count = %d, want 1", n)
+	}
+	if n := strings.Count(buf2.String(), "falling back"); n != 1 {
+		t.Errorf("resolver 2 warning count = %d, want 1 (writers are per-resolver)", n)
+	}
+
+	// nil restores os.Stderr without panicking; the Once stays consumed.
+	r1.SetFallbackWarnWriter(nil)
+	_, _ = r1.LookupIPAddr(context.Background(), "isolated1-again.test")
+	if n := strings.Count(buf1.String(), "falling back"); n != 1 {
+		t.Errorf("warning must stay once-per-resolver after restore, got %d", n)
+	}
+}
+
+// TestDoHResolver_FailClosedRace hammers SetFailClosed against lookups under
+// -race: the flag is read atomically, so flips never race the fallback branch.
+func TestDoHResolver_FailClosedRace(t *testing.T) {
+	resolver := NewDoHResolver(failingProviders(), time.Minute)
+	defer func() { _ = resolver.Close() }()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 0; i < 50; i++ {
+			resolver.SetFailClosed(i%2 == 0)
+		}
+	})
+	wg.Go(func() {
+		for i := 0; i < 20; i++ {
+			_, _ = resolver.LookupIPAddr(context.Background(), "race.test")
+		}
+	})
+	wg.Wait()
 }

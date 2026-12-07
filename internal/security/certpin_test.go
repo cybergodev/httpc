@@ -515,28 +515,54 @@ func TestCertificatePinnerChain_ZeroPinners(t *testing.T) {
 }
 
 // TestPinCacheEviction verifies that the certificate pin cache evicts entries
-// when it exceeds pinCacheMaxSize, preventing unbounded memory growth.
+// when it exceeds pinCacheMaxSize, preventing unbounded memory growth. Valid
+// certificates (same key, distinct serials — see buildSameSPKICerts) are
+// required: unparseable DER never inserts, so the former garbage-bytes
+// version exercised nothing (the cache stayed empty and the bound assertion
+// passed vacuously).
 func TestPinCacheEviction(t *testing.T) {
-	digest := sha256.Sum256([]byte("test-hash"))
-	hash := base64.StdEncoding.EncodeToString(digest[:])
-	pinner, err := newSPKIHashPinner(hash)
+	if testing.Short() {
+		t.Skip("RSA keygen too slow for -short")
+	}
+
+	_, cert, key := generateTestCertificate(t)
+	spkiHash := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+	pin := base64.StdEncoding.EncodeToString(spkiHash[:])
+	pinner, err := newSPKIHashPinner(pin)
 	if err != nil {
 		t.Fatalf("newSPKIHashPinner failed: %v", err)
 	}
 
-	// Generate many unique rawCerts to fill the cache beyond pinCacheMaxSize
-	for i := 0; i < pinCacheMaxSize+100; i++ {
-		// Each call adds unique fingerprint entries to pinCache
-		rawCerts := [][]byte{[]byte(fmt.Sprintf("cert-data-%d", i))}
-		_ = pinner.VerifyPeerCertificate(rawCerts, nil)
+	certs := buildSameSPKICerts(t, key, pinCacheMaxSize+100)
+	if err := pinner.VerifyPeerCertificate([][]byte{certs[0]}, nil); err != nil {
+		t.Fatalf("first verify must succeed and insert: %v", err)
+	}
+
+	pinner.mu.RLock()
+	firstFp := pinner.pinCacheOrd[0]
+	pinner.mu.RUnlock()
+
+	// Insert far past the bound; every insert must succeed.
+	for _, der := range certs {
+		if err := pinner.VerifyPeerCertificate([][]byte{der}, nil); err != nil {
+			t.Fatalf("VerifyPeerCertificate: %v", err)
+		}
 	}
 
 	pinner.mu.RLock()
 	cacheSize := len(pinner.pinCache)
+	ordSize := len(pinner.pinCacheOrd)
+	_, oldestStillCached := pinner.pinCache[firstFp]
 	pinner.mu.RUnlock()
 
 	if cacheSize > pinCacheMaxSize {
 		t.Errorf("pinCache grew to %d entries, expected max ~%d", cacheSize, pinCacheMaxSize)
+	}
+	if ordSize != cacheSize {
+		t.Errorf("pinCacheOrd (%d) and pinCache (%d) diverged", ordSize, cacheSize)
+	}
+	if oldestStillCached {
+		t.Error("the oldest entry survived a full FIFO eviction pass")
 	}
 }
 
@@ -628,4 +654,34 @@ func TestSPKIHashPinner_CanonicalizesBase64(t *testing.T) {
 	if !p2.hashes[canonical] {
 		t.Error("canonical pin not stored under its own form")
 	}
+}
+
+// TestSPKIPinner_UnverifiedLeafRejected pins the verified-chains eligibility
+// gate (certpin.go): when crypto/tls supplies verifiedChains, a presented
+// leaf that is part of NO verified chain must fail with the
+// "none of the presented certificates are part of a verified chain" error —
+// even if its SPKI hash is pinned — because the pin scan is restricted to
+// connection-bound certificates.
+func TestSPKIPinner_UnverifiedLeafRejected(t *testing.T) {
+	leafDER, leaf, key := generateTestCertificate(t)
+	spkiHash := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	pin := base64.StdEncoding.EncodeToString(spkiHash[:])
+	p, err := newSPKIHashPinner(pin)
+	if err != nil {
+		t.Fatalf("newSPKIHashPinner: %v", err)
+	}
+
+	// The verified chain contains only an unrelated self-signed cert; the
+	// pinned leaf is presented but belongs to no verified chain.
+	_, chainCert, _ := generateTestCertificate(t)
+	stranger := [][]*x509.Certificate{{chainCert}}
+
+	err = p.VerifyPeerCertificate([][]byte{leafDER}, stranger)
+	if err == nil {
+		t.Fatal("unverified leaf accepted; want the eligibility-gate error")
+	}
+	if !strings.Contains(err.Error(), "none of the presented certificates are part of a verified chain") {
+		t.Errorf("error = %v, want the verified-chain eligibility message", err)
+	}
+	_ = key // keep the key alive for clarity; only the DERs drive the gate
 }

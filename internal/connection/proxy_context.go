@@ -13,10 +13,9 @@ import (
 type proxyAttemptKey struct{}
 
 // WithProxyAttempt returns a copy of ctx that carries the retry-attempt index.
-// When present, the proxy selector uses Pool.SelectIndex(attempt) instead of
-// the round-robin Pool.Select, ensuring each retry attempt deterministically
-// lands on a different proxy even when redirect-following within a single
-// attempt consumes extra Select calls.
+// When present, the proxy selector uses Pool.SelectIndex(attempt) instead of the round-robin Pool.Select,
+// ensuring each retry attempt deterministically lands on a different proxy,
+// even when redirect-following within a single attempt consumes extra Select calls.
 //
 // ctx must be non-nil; callers (the engine) always supply the request context.
 func WithProxyAttempt(ctx context.Context, attempt int) context.Context {
@@ -39,13 +38,12 @@ func proxyAttemptFromContext(ctx context.Context) (attempt int, ok bool) {
 // populate Response.ProxyURL. It follows the same pattern as proxyAttemptKey.
 type proxyRecorderKey struct{}
 
-// ProxyRecorder captures the proxy URL chosen by the transport's Proxy
-// callback for a single logical request. net/http invokes the Proxy callback
-// when dialing a NEW connection (including each redirect hop that needs one);
-// a request served over an already-dialed pooled connection does not re-invoke
-// it. The value recorded after an attempt completes is therefore the proxy
-// that dialed the connection carrying it. A zero value is ready to use and
-// safe for concurrent access.
+// ProxyRecorder captures the proxy URL chosen by the transport's Proxy callback for a single logical request.
+// net/http consults the Proxy callback once per request — roundTrip resolves the
+// connect method (calling Proxy) before the idle-connection lookup — so the callback
+// fires for every request and each redirect hop, fresh or reused connection alike.
+// The value recorded after an attempt completes is the proxy the transport selected for it.
+// A zero value is ready to use and safe for concurrent access.
 type ProxyRecorder struct {
 	mu  sync.Mutex
 	url string
@@ -66,8 +64,8 @@ func (p *ProxyRecorder) record(u *url.URL) {
 	p.mu.Unlock()
 }
 
-// Last returns the most recently recorded proxy URL, or "" when no proxy was
-// selected for the request (direct connection, or no recorder attached).
+// Last returns the most recently recorded proxy URL,
+// or "" when no proxy was selected for the request (direct connection, or no recorder attached).
 func (p *ProxyRecorder) Last() string {
 	if p == nil {
 		return ""

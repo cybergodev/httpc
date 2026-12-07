@@ -139,7 +139,7 @@ result, _ := httpc.Request(ctx, "PROPFIND", url)
 |------|------|
 | **请求头** | `WithHeader(key, value)`, `WithHeaderMap(map)`, `WithUserAgent(ua)` |
 | **认证** | `WithBearerToken(token)`, `WithBasicAuth(user, pass)`, `WithAuthFunc(func(ctx, req))`（逐次尝试的动态认证），无状态 Digest 辅助（`ParseWWWAuthenticate`、`BuildDigestAuthorization`、`NewDigestCNonce`） |
-| **查询参数** | `WithQuery(key, value)`, `WithQueryMap(map)` |
+| **查询参数** | `WithQuery(key, value)`, `WithQueryMap(map)`, `WithQueryValues(url.Values)`（支持重复键） |
 | **请求体** | `WithJSON(data)`, `WithXML(data)`, `WithForm(map)`, `WithFormData(*FormData)`, `WithFile(field, filename, content)`, `WithFileFromPath(field, path)` / `WithFileStream(field, filename, reader)`（常量内存流式上传）, `WithBody(data, ...BodyKind)`, `WithBinary([]byte, ...contentType)`, `WithStreamBody(bool)` |
 | **Cookie** | `WithCookies([]http.Cookie)`, `WithCookieMap(map)`, `WithCookieString("a=1; b=2")`, `WithSecureCookie(config)` |
 | **控制** | `WithTimeout(dur)`, `WithNoTimeout()`, `WithMaxRetries(n)`, `WithRetryNonIdempotent(bool)`, `WithContext(ctx)`, `WithAllowPrivateIPs(bool)` |
@@ -366,6 +366,7 @@ config.Retry.MaxRetries = 3
 | **TLS 1.2+** | 默认使用现代加密标准 |
 | **证书固定** | 即使 CA 被攻破也能防御中间人攻击 (MITM) |
 | **SSRF 防护** | 双层 DNS 验证阻断私有 IP |
+| **DoH Fail-Closed（DoH 严格失败）** | 可选：所有 DoH 提供方失败时硬失败，不静默回退操作系统解析器 |
 | **CRLF 注入防护** | 请求头和 URL 验证 |
 | **路径遍历防护** | 安全的文件操作 |
 | **域名白名单** | 限制重定向到允许的域名 |

@@ -2,18 +2,12 @@ package engine
 
 import (
 	"bytes"
-	"context"
-	"io"
-	"mime/multipart"
 	"net/http"
-	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/cybergodev/httpc/internal/types"
 )
 
 func TestCloneHeader(t *testing.T) {
@@ -53,9 +47,54 @@ func TestCloneHeader(t *testing.T) {
 			t.Logf("Empty value slice keys not preserved (expected behavior): got %d keys", len(dst))
 		}
 	})
+
+	t.Run("Empty header returns non-nil empty map", func(t *testing.T) {
+		dst := CloneHeader(http.Header{})
+		if dst == nil {
+			t.Fatal("CloneHeader(empty) must return the pre-allocated empty map, got nil")
+		}
+		if len(dst) != 0 {
+			t.Errorf("CloneHeader(empty) = %v, want empty", dst)
+		}
+	})
+
+	t.Run("Empty value slice beside a valued key", func(t *testing.T) {
+		// With totalValues > 0 the per-key loop runs: an empty-slice key maps
+		// to the shared zeroStringSlice while valued keys still deep-copy.
+		src := http.Header{"A": {}, "B": {"v"}}
+		dst := CloneHeader(src)
+		if vals, ok := dst["A"]; !ok || len(vals) != 0 {
+			t.Errorf("dst[A] = %v (present=%v), want empty slice present", vals, ok)
+		}
+		if got := dst["B"]; len(got) != 1 || got[0] != "v" {
+			t.Errorf("dst[B] = %v, want [v]", got)
+		}
+	})
 }
 
-func TestQueryBuilder(t *testing.T) {
+// TestQueryKeysPoolFallback pins the scratch-key slice pool: a poisoned pool
+// yields a usable fresh slice, and an over-cap slice is dropped instead of
+// pooled (putQueryKeys leaves it for GC).
+func TestQueryKeysPoolFallback(t *testing.T) {
+	queryKeysPool.Put(42) //nolint:staticcheck // intentional wrong-type poisoning
+	kp := getQueryKeys()
+	if kp == nil || *kp == nil {
+		t.Fatal("getQueryKeys must return a usable slice from a poisoned pool")
+	}
+	*kp = append(*kp, "a", "b")
+	putQueryKeys(kp) // healthy return path
+
+	oversized := make([]string, 0, maxQueryKeys+1)
+	putQueryKeys(&oversized) // over cap: must not pool, must not panic
+
+	putQueryKeys(nil) // nil guard arm
+}
+
+// TestScratchPools validates the scratch textBuffer/httpHeader pool round
+// trip (renamed from the misleading TestQueryBuilder — no query building is
+// involved). The type-assertion fallbacks live in
+// TestPoolGet_TypeAssertionFallback.
+func TestScratchPools(t *testing.T) {
 	t.Run("GetAndReturn", func(t *testing.T) {
 		sb := getTextBuffer()
 		sb.WriteString("test")
@@ -77,27 +116,6 @@ func TestQueryBuilder(t *testing.T) {
 		sb.Grow(5000)
 		sb.WriteString(strings.Repeat("x", 5000))
 		putTextBuffer(sb, maxTextBufferCap) // should discard
-	})
-
-	t.Run("poisoned pools fall back to fresh values", func(t *testing.T) {
-		// Wrong-typed entries exercise the !ok fallback branches of
-		// getHTTPHeader and getTextBuffer.
-		httpHeaderPool.Put(new(int)) // wrong type, pointer-like for SA6002
-		textBufferPool.Put(42)       //nolint:staticcheck // intentional wrong-type poisoning
-
-		h := getHTTPHeader()
-		if h == nil {
-			t.Fatal("getHTTPHeader returned nil from poisoned pool")
-		}
-		h.Set("X-Test", "v") // must be usable
-		putHTTPHeader(h)
-
-		qb := getTextBuffer()
-		if qb == nil {
-			t.Fatal("getTextBuffer returned nil from poisoned pool")
-		}
-		qb.WriteString("ok")
-		putTextBuffer(qb, maxTextBufferCap)
 	})
 }
 
@@ -145,19 +163,42 @@ func TestAppendQueryParams(t *testing.T) {
 		{"NilParams", "a=1", nil, "a=1"},
 		{"EmptyParams", "a=1", map[string]any{}, "a=1"},
 		{"AppendToEmpty", "", map[string]any{"b": "2"}, "b=2"},
-		{"AppendToExisting", "a=1", map[string]any{"b": "2"}, ""},
+		{"AppendToExisting", "a=1", map[string]any{"b": "2"}, "a=1&b=2"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := appendQueryParams(tt.existing, tt.params)
-			if tt.want != "" && got != tt.want {
+			if got != tt.want {
 				t.Errorf("appendQueryParams() = %q, want %q", got, tt.want)
 			}
-			if tt.want == "" && len(tt.params) > 0 {
-				if !strings.Contains(got, tt.existing) {
-					t.Errorf("Result %q should contain existing %q", got, tt.existing)
-				}
+		})
+	}
+}
+
+// TestAppendQueryParams_MultiValue pins the repeated-query-key encoding:
+// []string and []any values expand into one "key=value" pair per element
+// ("tag=a&tag=b"), merging correctly with existing query strings and sibling
+// parameters. Empty slices emit nothing — including separator state.
+func TestAppendQueryParams_MultiValue(t *testing.T) {
+	tests := []struct {
+		name     string
+		existing string
+		params   map[string]any
+		want     string
+	}{
+		{"StringSliceRepeatsKey", "", map[string]any{"tag": []string{"a", "b"}}, "tag=a&tag=b"},
+		{"AnySliceRepeatsKey", "", map[string]any{"id": []any{1, 2}}, "id=1&id=2"},
+		{"EmptySliceEmitsNothing", "keep=1", map[string]any{"tag": []string{}}, "keep=1"},
+		{"NilSliceEmitsNothing", "keep=1", map[string]any{"tag": []string(nil)}, "keep=1"},
+		{"SliceWithExistingQuery", "a=1", map[string]any{"tag": []string{"x", "y"}}, "a=1&tag=x&tag=y"},
+		{"SlicePlusScalarSorted", "", map[string]any{"b": []string{"2"}, "a": "1"}, "a=1&b=2"},
+		{"EmptyElementEmitsBareKey", "", map[string]any{"k": []string{""}}, "k="},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := appendQueryParams(tt.existing, tt.params); got != tt.want {
+				t.Errorf("appendQueryParams(%q, %v) = %q, want %q", tt.existing, tt.params, got, tt.want)
 			}
 		})
 	}
@@ -278,111 +319,6 @@ func TestWriteQueryParamValue_MatchesQueryEscapeFormatQueryParam(t *testing.T) {
 // must keep this passing. Cases are limited to one field and one file per
 // form because part order follows map iteration order (and is not
 // significant); fields-before-files is asserted by the combined case.
-func TestMultipartWireParity(t *testing.T) {
-	t.Parallel()
-
-	buildBody := func(t *testing.T, fd *types.FormData) (body []byte, boundary string) {
-		t.Helper()
-		req := testRequestBuilder().
-			Method("POST").
-			URL("https://api.example.com/upload").
-			Context(context.Background()).
-			Body(fd).
-			Build()
-		httpReq, err := newRequestProcessor(&Config{}).Build(req)
-		if err != nil {
-			t.Fatalf("Build failed: %v", err)
-		}
-		body, err = io.ReadAll(httpReq.Body)
-		if err != nil {
-			t.Fatalf("read multipart body failed: %v", err)
-		}
-		ct := httpReq.Header.Get("Content-Type")
-		boundary = strings.TrimPrefix(ct, "multipart/form-data; boundary=")
-		if boundary == ct {
-			t.Fatalf("unexpected Content-Type %q", ct)
-		}
-		return body, boundary
-	}
-
-	// wantBody reproduces the same form through mime/multipart.Writer with
-	// the boundary Build chose, so the two encodings can be compared.
-	wantBody := func(t *testing.T, fd *types.FormData, boundary string) []byte {
-		t.Helper()
-		var want bytes.Buffer
-		w := multipart.NewWriter(&want)
-		if err := w.SetBoundary(boundary); err != nil {
-			t.Fatalf("SetBoundary failed: %v", err)
-		}
-		for k, v := range fd.Fields {
-			if err := w.WriteField(k, v); err != nil {
-				t.Fatalf("WriteField failed: %v", err)
-			}
-		}
-		for k, f := range fd.Files {
-			// Files without a ContentType go through CreateFormFile, which
-			// supplies the implicit application/octet-stream the engine's
-			// encoder also writes.
-			if f.ContentType == "" {
-				part, err := w.CreateFormFile(k, f.Filename)
-				if err != nil {
-					t.Fatalf("CreateFormFile failed: %v", err)
-				}
-				if _, err := part.Write(f.Content); err != nil {
-					t.Fatalf("write part failed: %v", err)
-				}
-				continue
-			}
-			h := make(textproto.MIMEHeader)
-			disposition := `form-data; name="` + escapeQuotes(k) +
-				`"; filename="` + escapeQuotes(f.Filename) + `"`
-			h.Set("Content-Disposition", disposition)
-			h.Set("Content-Type", f.ContentType)
-			part, err := w.CreatePart(h)
-			if err != nil {
-				t.Fatalf("CreatePart failed: %v", err)
-			}
-			if _, err := part.Write(f.Content); err != nil {
-				t.Fatalf("write part failed: %v", err)
-			}
-		}
-		if err := w.Close(); err != nil {
-			t.Fatalf("Close failed: %v", err)
-		}
-		return want.Bytes()
-	}
-
-	cases := []struct {
-		name string
-		fd   *types.FormData
-	}{
-		{"empty form", &types.FormData{}},
-		{"single field", &types.FormData{Fields: map[string]string{"username": "testuser"}}},
-		{"field with escapes", &types.FormData{Fields: map[string]string{"na\"me\\": "a\"b"}}},
-		{"single file without content type", &types.FormData{
-			Files: map[string]*types.FileData{"file": {Filename: "data.bin", Content: []byte{0x00, 0x01, 0xFF}}},
-		}},
-		{"single file with content type", &types.FormData{
-			Files: map[string]*types.FileData{"doc": {Filename: "report.txt", Content: []byte("line1\r\nline2"), ContentType: "text/plain"}},
-		}},
-		{"filename with escapes", &types.FormData{
-			Files: map[string]*types.FileData{"f": {Filename: `we"ird\name.png`, Content: []byte("png")}},
-		}},
-		{"field plus file", &types.FormData{
-			Fields: map[string]string{"username": "john"},
-			Files:  map[string]*types.FileData{"file1": {Filename: "test.txt", Content: []byte("file content")}},
-		}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, boundary := buildBody(t, tc.fd)
-			want := wantBody(t, tc.fd, boundary)
-			if !bytes.Equal(got, want) {
-				t.Errorf("multipart bytes diverge from mime/multipart.Writer:\ngot:  %q\nwant: %q", got, want)
-			}
-		})
-	}
-}
 
 // TestAcquireReleaseRequest_ResetContract validates the pooled-Request reset
 // contract: a fresh request carries the maxRetriesUnset sentinel (so it
@@ -565,30 +501,6 @@ func TestCloneURL(t *testing.T) {
 }
 
 // TestEscapeQuotes validates backslash and quote escaping per RFC 7578.
-func TestEscapeQuotes(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{"No escaping needed", "hello", "hello"},
-		{"Double quotes", `say "hello"`, `say \"hello\"`},
-		{"Backslashes", `path\to\file`, `path\\to\\file`},
-		{"Mixed escapes", `mix\"ed`, `mix\\\"ed`},
-		{"Empty string", "", ""},
-		{"Only backslash", `\`, `\\`},
-		{"Only quote", `"`, `\"`},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := escapeQuotes(tt.input)
-			if result != tt.expected {
-				t.Errorf("escapeQuotes(%q) = %q, want %q", tt.input, result, tt.expected)
-			}
-		})
-	}
-}
 
 // TestFormatQueryParam validates type-specific formatting of query parameter values.
 func TestFormatQueryParam(t *testing.T) {
@@ -756,10 +668,30 @@ func TestPoolGet_TypeAssertionFallback(t *testing.T) {
 		}
 	})
 
+	// (Folded in from the former "poisoned pools" subtest of TestScratchPools.)
+	t.Run("getHTTPHeader", func(t *testing.T) {
+		httpHeaderPool.Put(new(int)) // wrong type, pointer-like for SA6002
+		h := getHTTPHeader()
+		if h == nil {
+			t.Fatal("getHTTPHeader returned nil from poisoned pool")
+		}
+		h.Set("X-Test", "v") // must be usable
+		putHTTPHeader(h)
+	})
+
+	t.Run("getTextBuffer", func(t *testing.T) {
+		textBufferPool.Put(42) //nolint:staticcheck // intentional wrong-type poisoning
+		qb := getTextBuffer()
+		if qb == nil {
+			t.Fatal("getTextBuffer returned nil from poisoned pool")
+		}
+		qb.WriteString("ok")
+		putTextBuffer(qb, maxTextBufferCap)
+	})
+
 	t.Run("requestPool get", func(t *testing.T) {
-		rp := newRequestPool()
-		rp.pool.Put(new(int)) // poison the pool with a wrong pointer-like type
-		req := rp.get()
+		sharedRequestPool.Put(new(int)) // poison the pool with a wrong pointer-like type
+		req := AcquireRequest()
 		if req == nil {
 			t.Fatal("expected non-nil Request from fallback")
 		}

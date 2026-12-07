@@ -1,6 +1,3 @@
-// Package types provides shared type definitions used across the httpc library.
-// This package eliminates interface duplication between public and internal layers,
-// enabling compile-time type checking without runtime type assertions.
 package types
 
 import (
@@ -20,21 +17,23 @@ import (
 // the middleware chain (Handler) and by RequestOption, where a value must be
 // both inspected and modified.
 
-// DefaultUserAgent is the value httpc's Defaults.UserAgent carries when the
-// caller does not override it. It lives here — the one internal package both
-// the facade (DefaultConfig) and the fingerprint adapter (which must
-// recognize the engine-side default to drop it in favor of the browser
-// preset's UA) already import — so the two can never drift: a changed literal
-// in one place only would silently stop the fingerprint path from dropping
-// the old default.
+// DefaultUserAgent is the value httpc's Defaults.UserAgent carries when the caller does not override it.
+// It lives here — the one internal package both the facade (DefaultConfig) and the fingerprint adapter
+// (which must recognize the engine-side default to drop it in favor of the browser preset's UA)
+// already import — so the two can never drift:
+// a changed literal in one place only would silently stop the fingerprint path from dropping the old default.
 const DefaultUserAgent = "httpc/1.0"
 
 // RequestReader provides read-only access to request data.
-// Use it when a consumer only inspects request properties without modifying
-// them (mirroring how ResponseReader is used by RetryPolicy).
+// Use it when a consumer only inspects request properties without modifying them
+// (mirroring how ResponseReader is used by RetryPolicy).
 type RequestReader interface {
 	Method() string
 	URL() string
+	// Headers returns the request headers as map[string]string — one value
+	// per key, keys canonicalized. Unlike ResponseReader.Headers (http.Header),
+	// the request side carries no multi-value or case fidelity: the engine's
+	// request model is a single-value map by design.
 	Headers() map[string]string
 	QueryParams() map[string]any
 	Body() any
@@ -65,29 +64,28 @@ type RequestWriter interface {
 	SetStreamBody(bool)
 }
 
-// RequestMutator provides read-write access to request data for middleware and
-// request options. It embeds RequestReader and RequestWriter for full access to
-// request properties. Middleware can inspect and modify request properties
-// before the request is sent.
+// RequestMutator provides read-write access to request data for middleware and request options.
+// It embeds RequestReader and RequestWriter for full access to request properties.
+// Middleware can inspect and modify request properties before the request is sent.
 //
-// LIFETIME CONTRACT: the maps returned by Headers() and QueryParams() are
-// pooled internal storage, valid only for the duration of the request. Do not
-// retain references beyond the middleware call (e.g. in async logging or
-// audit pipelines) — after the request completes the maps are cleared and
-// recycled for unrelated requests. Copy the data if you need to keep it.
+// LIFETIME CONTRACT: the maps returned by Headers() and QueryParams() are pooled internal storage,
+// valid only for the duration of the request. Do not retain references beyond the middleware call
+// (e.g. in async logging or audit pipelines) —
+// after the request completes the maps are cleared and recycled for unrelated requests.
+// Copy the data if you need to keep it.
 //
-// OWNERSHIP CONTRACT (setter side): SetHeaders and SetQueryParams COPY the
-// supplied maps into engine-owned pooled storage. Passing a caller-owned or
-// shared map is safe — the engine never retains the argument, and later
-// mutations to it do not affect the in-flight request.
+// OWNERSHIP CONTRACT (setter side):
+// SetHeaders and SetQueryParams COPY the supplied maps into engine-owned pooled storage.
+// Passing a caller-owned or shared map is safe —
+// the engine never retains the argument, and later mutations to it do not affect the in-flight request.
 type RequestMutator interface {
 	RequestReader
 	RequestWriter
 }
 
 // ResponseReader provides read-only access to response data for middleware.
-// Use this interface when middleware only needs to inspect response properties
-// without modifying them. It is also the interface consumed by RetryPolicy.
+// Use this interface when middleware only needs to inspect response properties without modifying them.
+// It is also the interface consumed by RetryPolicy.
 type ResponseReader interface {
 	StatusCode() int
 	Status() string
@@ -109,11 +107,10 @@ type ResponseReader interface {
 // ResponseWriter provides write-only access to response data.
 // Use it when a consumer only modifies response properties without reading them.
 //
-// Note on SetHeader: the key is stored exactly as given — it is NOT
-// canonicalized (unlike the request-side SetHeader). Writing "content-type"
-// alongside a server-sent canonical "Content-Type" yields two distinct
-// entries; pass http.CanonicalMIMEHeaderKey spelling to replace an
-// existing header.
+// Note on SetHeader: the key is stored exactly as given — it is NOT canonicalized
+// (unlike the request-side SetHeader). Writing "content-type"
+// alongside a server-sent canonical "Content-Type" yields two distinct entries;
+// pass http.CanonicalMIMEHeaderKey spelling to replace an existing header.
 type ResponseWriter interface {
 	SetStatusCode(int)
 	SetStatus(string)
@@ -134,9 +131,9 @@ type ResponseWriter interface {
 }
 
 // ResponseMutator provides read-write access to response data for middleware.
-// It embeds ResponseReader and ResponseWriter for full access to response
-// properties. Middleware can inspect and modify response properties after the
-// request completes. This is useful for:
+// It embeds ResponseReader and ResponseWriter for full access to response properties.
+// Middleware can inspect and modify response properties after the request completes.
+// This is useful for:
 //   - Response caching middleware
 //   - Response transformation (e.g., JSON pretty-printing)
 //   - Content encoding/decoding
@@ -155,8 +152,7 @@ type Handler func(ctx context.Context, req RequestMutator) (ResponseMutator, err
 type MiddlewareFunc func(Handler) Handler
 
 // RetryPolicy defines the interface for custom retry behavior.
-// Implementations can provide custom retry strategies beyond the default
-// exponential backoff with jitter.
+// Implementations can provide custom retry strategies beyond the default exponential backoff with jitter.
 //
 // Example implementation:
 //
@@ -182,8 +178,8 @@ type MiddlewareFunc func(Handler) Handler
 //	    return p.maxRetries
 //	}
 type RetryPolicy interface {
-	// ShouldRetry determines if a request should be retried based on the
-	// response, error, and current attempt number (0-indexed).
+	// ShouldRetry determines if a request should be retried based on the response, error,
+	// and current attempt number (0-indexed).
 	// Return true to retry, false to stop.
 	ShouldRetry(resp ResponseReader, err error, attempt int) bool
 
@@ -194,15 +190,14 @@ type RetryPolicy interface {
 	MaxRetries() int
 }
 
-// The narrow capability interfaces below let the httpc facade reach request
-// fields that are intentionally NOT on the public RequestMutator surface:
-// per-request SSRF/retry/no-timeout overrides, the lazy query-param
-// initializer, and the engine's pre/post callbacks. They mirror the
-// sanitizedURLer pattern in package httpc: the facade asserts one of these
-// small contracts instead of downcasting to a concrete engine type, so a
-// third-party RequestMutator implementation degrades gracefully (no-op or a
-// clear error) rather than panicking. The engine's request type satisfies each
-// one by construction, so no engine change is required for these.
+// PrivateIPSetter is one of the narrow capability interfaces,
+// letting the httpc facade reach request fields that are not on the public RequestMutator surface:
+// per-request SSRF/retry/no-timeout overrides, the lazy query-param initializer,
+// and the engine's pre/post callbacks. They mirror the sanitizedURLer pattern in package httpc:
+// the facade asserts one of these small contracts instead of downcasting to a concrete engine type,
+// so a third-party RequestMutator implementation degrades gracefully (no-op or a clear error),
+// rather than panicking. The engine's request type satisfies each one by construction;
+// no engine change is required for these.
 //
 // These are separate interfaces rather than extra methods on RequestWriter:
 // RequestWriter is public and intended for external implementation, and adding
@@ -221,18 +216,17 @@ type NoTimeoutSetter interface {
 	SetNoTimeout(v bool)
 }
 
-// QueryParamsEnsurer lazily initializes and returns the request's query-param
-// map. It backs WithQuery/WithQueryMap, which mutate the returned map in place.
+// QueryParamsEnsurer lazily initializes and returns the request's query-param map.
+// It backs WithQuery/WithQueryMap, which mutate the returned map in place.
 type QueryParamsEnsurer interface {
 	EnsureQueryParams() map[string]any
 }
 
-// RequestCallbackSetter reads and installs the engine's pre-request and
-// post-response callbacks. The callback signatures use the public mutator
-// interfaces (not concrete engine types) so this contract stays in the leaf
-// types package and never imports the engine. The *Mutator method names avoid
-// colliding with the engine's concrete OnRequest/SetOnRequest accessors, whose
-// signatures carry the concrete request type.
+// RequestCallbackSetter reads and installs the engine's pre-request and post-response callbacks.
+// The callback signatures use the public mutator interfaces (not concrete engine types)
+// so this contract stays in the leaf types package and never imports the engine.
+// The *Mutator method names avoid colliding with the engine's concrete OnRequest/SetOnRequest accessors,
+// whose signatures carry the concrete request type.
 type RequestCallbackSetter interface {
 	OnRequestMutator() func(RequestMutator) error
 	SetOnRequestMutator(cb func(RequestMutator) error)
@@ -240,10 +234,9 @@ type RequestCallbackSetter interface {
 	SetOnResponseMutator(cb func(ResponseMutator) error)
 }
 
-// AuthFuncSetter installs the engine's per-attempt dynamic Authorization
-// hook. Same interface-first shape as RequestCallbackSetter: the public
-// facade installs the hook through this contract without naming the concrete
-// engine Request.
+// AuthFuncSetter installs the engine's per-attempt dynamic Authorization hook.
+// Same interface-first shape as RequestCallbackSetter:
+// the public facade installs the hook through this contract without naming the concrete engine Request.
 type AuthFuncSetter interface {
 	AuthFuncMutator() func(RequestMutator) error
 	SetAuthFuncMutator(cb func(RequestMutator) error)

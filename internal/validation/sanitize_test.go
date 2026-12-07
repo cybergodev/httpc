@@ -307,6 +307,21 @@ func TestSanitizeURL_FailClosed(t *testing.T) {
 			mustNotContain: []string{"pa$$w0rd", "user"},
 			mustContain:    []string{"***@proxy:8080"},
 		},
+		// AD-002: the unparseable path used to return OAuth implicit-grant
+		// fragments verbatim — the parseable path clears Fragment unconditionally,
+		// so redactUnparseableURL must not become the leak path for "#access_token=...".
+		{
+			name:           "unparseable URL with OAuth fragment",
+			input:          "http://h/p%zz#access_token=SK123",
+			mustNotContain: []string{"SK123", "access_token"},
+			mustContain:    []string{"http://h/p%zz"},
+		},
+		{
+			name:           "fragment on opaque URL with credentials",
+			input:          "user:pass@host/path#access_token=SK123",
+			mustNotContain: []string{"SK123", "user:pass", "access_token"},
+			mustContain:    []string{"***@"},
+		},
 	}
 
 	for _, tt := range tests {

@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cybergodev/httpc/internal/engine"
+	"github.com/cybergodev/httpc/internal/validation"
 )
 
 // ============================================================================
@@ -203,6 +205,180 @@ func TestErrorSentinels_ProducibleViaErrorsIs(t *testing.T) {
 				return ValidateConfig(&cfg)
 			},
 		},
+		{
+			name:     "ErrNilClient from SetDefaultClient(nil)",
+			sentinel: ErrNilClient,
+			produce: func(t *testing.T) error {
+				return SetDefaultClient(nil)
+			},
+		},
+		{
+			name:     "ErrForeignClient from an external Client implementation",
+			sentinel: ErrForeignClient,
+			produce: func(t *testing.T) error {
+				return SetDefaultClient(struct{ Client }{})
+			},
+		},
+		{
+			name:     "ErrClientClosed from SetDefaultClient on a closed client",
+			sentinel: ErrClientClosed,
+			produce: func(t *testing.T) error {
+				cfg := DefaultConfig()
+				client, err := New(cfg)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				_ = client.Close()
+				return SetDefaultClient(client)
+			},
+		},
+		{
+			name:     "ErrMiddlewareContract from a handler returning neither response nor error",
+			sentinel: ErrMiddlewareContract,
+			produce: func(t *testing.T) error {
+				cfg := DefaultConfig()
+				cfg.Security.AllowPrivateIPs = true
+				cfg.Middleware.Middlewares = []MiddlewareFunc{
+					func(next Handler) Handler {
+						return func(ctx context.Context, req RequestMutator) (ResponseMutator, error) {
+							return nil, nil // contract violation: neither a response nor an error
+						}
+					},
+				}
+				client, err := New(cfg)
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				defer func() { _ = client.Close() }()
+				// Loopback closed port: the middleware short-circuits before any dialing.
+				_, err = client.Get("http://127.0.0.1:1/")
+				return err
+			},
+		},
+		{
+			name:     "ErrInvalidCookie from a cookie with an invalid name",
+			sentinel: ErrInvalidCookie,
+			produce: func(t *testing.T) error {
+				req := engine.AcquireRequest()
+				defer engine.ReleaseRequest(req)
+				return WithCookies([]http.Cookie{{Name: "bad\x00name", Value: "v"}}).apply(req)
+			},
+		},
+		{
+			name:     "ErrRoutingOptionScope from WithProxy on a client instance",
+			sentinel: ErrRoutingOptionScope,
+			produce: func(t *testing.T) error {
+				return WithProxy("http://127.0.0.1:7890").apply(nil)
+			},
+		},
+		{
+			name:     "ErrRoutingOptionScope from WithSystemProxy on a client instance",
+			sentinel: ErrRoutingOptionScope,
+			produce: func(t *testing.T) error {
+				return WithSystemProxy().apply(nil)
+			},
+		},
+		{
+			name:     "ErrRoutingOptionScope from WithTLSFingerprint on a client instance",
+			sentinel: ErrRoutingOptionScope,
+			produce: func(t *testing.T) error {
+				return WithTLSFingerprint("chrome").apply(nil)
+			},
+		},
+		{
+			name:     "ErrNilBody from WithJSON(nil)",
+			sentinel: ErrNilBody,
+			produce: func(t *testing.T) error {
+				return WithJSON(nil).apply(nil)
+			},
+		},
+		{
+			name:     "ErrNilBody from WithXML(nil)",
+			sentinel: ErrNilBody,
+			produce: func(t *testing.T) error {
+				return WithXML(nil).apply(nil)
+			},
+		},
+		{
+			name:     "ErrNilBody from WithBody(nil)",
+			sentinel: ErrNilBody,
+			produce: func(t *testing.T) error {
+				return WithBody(nil).apply(nil)
+			},
+		},
+		{
+			name:     "ErrInvalidBodyKind from an out-of-range BodyKind",
+			sentinel: ErrInvalidBodyKind,
+			produce: func(t *testing.T) error {
+				return WithBody("x", BodyKind(42)).apply(nil)
+			},
+		},
+		{
+			name:     "ErrInvalidQuery from an oversized query value",
+			sentinel: ErrInvalidQuery,
+			produce: func(t *testing.T) error {
+				req := engine.AcquireRequest()
+				defer engine.ReleaseRequest(req)
+				return WithQuery("k", strings.Repeat("x", validation.MaxValueLen+1)).apply(req)
+			},
+		},
+		{
+			name:     "ErrInvalidQuery from a query map with an invalid key",
+			sentinel: ErrInvalidQuery,
+			produce: func(t *testing.T) error {
+				req := engine.AcquireRequest()
+				defer engine.ReleaseRequest(req)
+				return WithQueryMap(map[string]any{"bad\x00key": "v"}).apply(req)
+			},
+		},
+		{
+			name:     "ErrNilAuthFunc from WithAuthFunc(nil)",
+			sentinel: ErrNilAuthFunc,
+			produce: func(t *testing.T) error {
+				return WithAuthFunc(nil).apply(nil)
+			},
+		},
+		{
+			name:     "ErrNilSessionManager from a nil-receiver SetHeader",
+			sentinel: ErrNilSessionManager,
+			produce: func(t *testing.T) error {
+				var s *SessionManager
+				return s.SetHeader("k", "v")
+			},
+		},
+		{
+			name:     "ErrNilDownloadConfig from Download(nil cfg)",
+			sentinel: ErrNilDownloadConfig,
+			produce: func(t *testing.T) error {
+				_, err := Download(context.Background(), "http://127.0.0.1:1/", nil)
+				return err
+			},
+		},
+		{
+			name:     "ErrInvalidDigestChallenge from a non-Digest WWW-Authenticate",
+			sentinel: ErrInvalidDigestChallenge,
+			produce: func(t *testing.T) error {
+				_, err := ParseWWWAuthenticate(`Basic realm="example"`)
+				return err
+			},
+		},
+		{
+			name:     "ErrInvalidDigestChallenge from a challenge missing the nonce",
+			sentinel: ErrInvalidDigestChallenge,
+			produce: func(t *testing.T) error {
+				_, err := ParseWWWAuthenticate(`Digest realm="example"`)
+				return err
+			},
+		},
+		{
+			name:     "ErrInvalidDigestInput from an empty username",
+			sentinel: ErrInvalidDigestInput,
+			produce: func(t *testing.T) error {
+				ch := DigestChallenge{Realm: "example", Nonce: "n"}
+				_, err := BuildDigestAuthorization(ch, "", "pw", "GET", "/x", "cnonce", 1)
+				return err
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -240,6 +416,21 @@ func TestErrorSentinels_IdentityAndMessages(t *testing.T) {
 		"ErrStreamBodyRequiresDownload": ErrStreamBodyRequiresDownload,
 		"ErrDownloadInProgress":         ErrDownloadInProgress,
 		"ErrProxyConnectionFailed":      ErrProxyConnectionFailed,
+		"ErrInvalidUserAgent":           ErrInvalidUserAgent,
+		"ErrInvalidMaxRoutedClients":    ErrInvalidMaxRoutedClients,
+		"ErrNilClient":                  ErrNilClient,
+		"ErrForeignClient":              ErrForeignClient,
+		"ErrMiddlewareContract":         ErrMiddlewareContract,
+		"ErrInvalidCookie":              ErrInvalidCookie,
+		"ErrRoutingOptionScope":         ErrRoutingOptionScope,
+		"ErrNilBody":                    ErrNilBody,
+		"ErrInvalidBodyKind":            ErrInvalidBodyKind,
+		"ErrInvalidQuery":               ErrInvalidQuery,
+		"ErrNilAuthFunc":                ErrNilAuthFunc,
+		"ErrNilSessionManager":          ErrNilSessionManager,
+		"ErrNilDownloadConfig":          ErrNilDownloadConfig,
+		"ErrInvalidDigestChallenge":     ErrInvalidDigestChallenge,
+		"ErrInvalidDigestInput":         ErrInvalidDigestInput,
 	} {
 		if sentinel == nil {
 			t.Errorf("%s is nil", name)
@@ -249,4 +440,39 @@ func TestErrorSentinels_IdentityAndMessages(t *testing.T) {
 			t.Errorf("%s has an empty message", name)
 		}
 	}
+}
+
+// TestSentinelPair_BackwardCompatibility pins the dual-sentinel contract of
+// the two checks that moved to correctly-named sentinels: the error must match
+// BOTH the new sentinel and the legacy one it used to wrap, so existing
+// errors.Is callers keep working across the rename.
+func TestSentinelPair_BackwardCompatibility(t *testing.T) {
+	t.Run("MaxRoutedClients matches new and legacy sentinels", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.MaxRoutedClients = -1
+		err := ValidateConfig(&cfg)
+		if err == nil {
+			t.Fatal("expected a validation error, got nil")
+		}
+		if !errors.Is(err, ErrInvalidMaxRoutedClients) {
+			t.Errorf("errors.Is(err, ErrInvalidMaxRoutedClients) = false, got: %v", err)
+		}
+		if !errors.Is(err, ErrInvalidConnection) {
+			t.Errorf("legacy match errors.Is(err, ErrInvalidConnection) = false, got: %v", err)
+		}
+	})
+	t.Run("UserAgent matches new and legacy sentinels", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Defaults.UserAgent = strings.Repeat("x", 600)
+		err := ValidateConfig(&cfg)
+		if err == nil {
+			t.Fatal("expected a validation error, got nil")
+		}
+		if !errors.Is(err, ErrInvalidUserAgent) {
+			t.Errorf("errors.Is(err, ErrInvalidUserAgent) = false, got: %v", err)
+		}
+		if !errors.Is(err, ErrInvalidMiddleware) {
+			t.Errorf("legacy match errors.Is(err, ErrInvalidMiddleware) = false, got: %v", err)
+		}
+	})
 }

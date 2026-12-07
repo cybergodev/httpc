@@ -74,42 +74,14 @@ func putQueryParamsMap(m map[string]any) {
 	queryParamsPool.Put(m)
 }
 
-// requestPool is a typed pool for Request objects that eliminates
-// repetitive get/put/zeroing boilerplate.
-type requestPool struct {
-	pool sync.Pool
-}
-
-func newRequestPool() requestPool {
-	return requestPool{
-		pool: sync.Pool{
-			New: func() any {
-				return &Request{maxRetries: maxRetriesUnset}
-			},
-		},
-	}
-}
-
-func (p *requestPool) get() *Request {
-	req, ok := p.pool.Get().(*Request)
-	if !ok || req == nil {
-		return &Request{maxRetries: maxRetriesUnset}
-	}
-	return req
-}
-
 // resetRequest clears every field of a pooled Request and returns its pooled
-// maps. Both requestPool.put and ReleaseRequest must go through here so a
-// future Request field is reset in exactly one place.
+// maps. ReleaseRequest — the single put path now that every acquirer shares
+// sharedRequestPool — must go through here so a future Request field is reset
+// in exactly one place.
 func resetRequest(req *Request) {
 	putHeadersMap(req.headers)
 	putQueryParamsMap(req.queryParams)
 	*req = Request{maxRetries: maxRetriesUnset}
-}
-
-func (p *requestPool) put(req *Request) {
-	resetRequest(req)
-	p.pool.Put(req)
 }
 
 // sharedRequestPool is a global pool for Request objects used by external packages
@@ -148,8 +120,8 @@ type responseCallback func(resp *Response) error
 
 // Request represents an HTTP request with method, URL, headers, body, and options.
 //
-// The exported accessor and mutator methods below implement the
-// types.RequestMutator interface (which embeds both read and write methods).
+// The exported accessor and mutator methods below implement types.RequestMutator
+// (which embeds both read and write methods).
 // They are trivial field pass-throughs and intentionally lack per-method godoc;
 // refer to the interface definition for their contract.
 type Request struct {
@@ -164,8 +136,8 @@ type Request struct {
 	// intentional, narrow exception to the "do not store context in a struct"
 	// guideline: Request is a short-lived, pooled, request-scoped object whose
 	// lifetime is bounded by a single request — mirroring net/http.Request. It is
-	// reset to its zero value when returned to the pool (see requestPool.put /
-	// ReleaseRequest) and is never retained beyond the request. Long-lived structs
+	// reset to its zero value when returned to the pool (see ReleaseRequest)
+	// and is never retained beyond the request. Long-lived structs
 	// that outlive a request must continue to take context.Context as the first
 	// parameter instead.
 	context         context.Context
@@ -208,19 +180,19 @@ var (
 	_ types.AuthFuncSetter           = (*Request)(nil)
 )
 
-// Accessors (implement RequestMutator)
+// Method returns the request's HTTP method (accessor with URL; implements RequestMutator).
 func (r *Request) Method() string { return r.method }
 func (r *Request) URL() string    { return r.url }
 
-// Headers returns the internal pooled headers map. Keys are stored in
-// canonical (http.CanonicalHeaderKey) form — see SetHeader. The reference is
-// valid only for the lifetime of this request: after the request is released
-// the map is cleared and recycled for other requests. Callers that need to
-// retain the data (async logging, audit) must copy it.
+// Headers returns the internal pooled headers map.
+// Keys are stored in canonical (http.CanonicalHeaderKey) form — see SetHeader.
+// The reference is valid only for the lifetime of this request:
+// after the request is released the map is cleared and recycled for other requests.
+// Callers that need to retain the data (async logging, audit) must copy it.
 func (r *Request) Headers() map[string]string { return r.headers }
 
-// QueryParams returns the internal pooled query-parameter map, subject to
-// the same lifetime contract as Headers — copy before retaining.
+// QueryParams returns the internal pooled query-parameter map,
+// subject to the same lifetime contract as Headers — copy before retaining.
 func (r *Request) QueryParams() map[string]any { return r.queryParams }
 func (r *Request) Body() any                   { return r.body }
 func (r *Request) Timeout() time.Duration      { return r.timeout }
@@ -235,26 +207,31 @@ func (r *Request) NoTimeout() bool             { return r.noTimeout }
 func (r *Request) SanitizedURL() string        { return r.sanitizedURL }
 func (r *Request) SetSanitizedURL(v string)    { r.sanitizedURL = v }
 
-// Mutators
+// SetMethod sets the request's HTTP method (mutator group with SetURL).
 func (r *Request) SetMethod(v string) { r.method = v }
 func (r *Request) SetURL(v string)    { r.url = v }
 
 // SetHeaders replaces all headers with a COPY of v held in a pooled map,
 // canonicalizing each key (see SetHeader). Keys are visited in sorted order
-// so that when v holds one header under multiple casings (e.g. "Cache-Control"
-// and "cache-control"), the later key in sort order deterministically wins —
+// so that when v holds one header under multiple casings (e.g. "Cache-Control" and "cache-control"),
+// the later key in sort order deterministically wins —
 // not Go's randomized map iteration order.
 //
 // SECURITY (pool poisoning): Request objects are pooled, and resetRequest
 // returns whatever map is stored here to the shared headersMapPool (after
 // clearing it). Storing a caller-owned map by reference would hand that map
 // to an unrelated future request — concurrent map writes, or request A's
-// headers appearing in request B. User middleware reaches this method via the
-// RequestMutator interface, so the setter must copy. Internal zero-copy
-// moves of engine-owned pooled maps use moveHeaders (see Apply).
+// headers appearing in request B. User middleware reaches this method via the RequestMutator interface,
+// so the setter must copy. Internal zero-copy moves of engine-owned pooled maps use moveHeaders (see Apply).
 func (r *Request) SetHeaders(v map[string]string) {
-	if v == nil {
+	// Recycle the previously held pooled map: r.headers is always engine-owned
+	// (every assignment site draws from getHeadersMap/moveHeaders), so a repeated
+	// SetHeaders on the same request can return it instead of orphaning it to GC.
+	if r.headers != nil {
+		putHeadersMap(r.headers)
 		r.headers = nil
+	}
+	if v == nil {
 		return
 	}
 	h := getHeadersMap()
@@ -269,15 +246,12 @@ func (r *Request) SetHeaders(v map[string]string) {
 // (engine-owned) and that no other reference retains it. Used by Apply.
 func (r *Request) moveHeaders(v map[string]string) { r.headers = v }
 
-// SetHeader stores a single header, canonicalizing the key via
-// http.CanonicalHeaderKey. The same header set under multiple casings
-// ("Cache-Control" and "cache-control") therefore collapses onto one
-// canonical entry with the last write winning deterministically, matching
-// http.Header.Set semantics; previously the two raw keys coexisted in the
-// map and the build-time canonicalizer let Go's random iteration order pick
-// the winner. CanonicalHeaderKey leaves keys it cannot canonicalize (set
-// directly by middleware, which bypasses option validation) unchanged, so
-// such keys behave exactly as before.
+// SetHeader stores a single header, canonicalizing the key via http.CanonicalHeaderKey.
+// The same header set under multiple casings ("Cache-Control" and "cache-control")
+// therefore collapses onto one canonical entry with the last write winning deterministically,
+// matching http.Header.Set semantics.
+// CanonicalHeaderKey leaves keys it cannot canonicalize unchanged;
+// such keys are set directly by middleware, which bypasses option validation.
 func (r *Request) SetHeader(key, value string) {
 	if r.headers == nil {
 		r.headers = getHeadersMap()
@@ -285,11 +259,15 @@ func (r *Request) SetHeader(key, value string) {
 	r.headers[http.CanonicalHeaderKey(key)] = value
 }
 
-// SetQueryParams replaces all query parameters with a COPY of v held in a
-// pooled map. See SetHeaders for why copying is mandatory (pool poisoning).
+// SetQueryParams replaces all query parameters with a COPY of v held in a pooled map.
+// See SetHeaders for why copying is mandatory (pool poisoning), and for the
+// recycling of the previously held map.
 func (r *Request) SetQueryParams(v map[string]any) {
-	if v == nil {
+	if r.queryParams != nil {
+		putQueryParamsMap(r.queryParams)
 		r.queryParams = nil
+	}
+	if v == nil {
 		return
 	}
 	q := getQueryParamsMap()
@@ -320,23 +298,31 @@ func (r *Request) SetNoTimeout(v bool)           { r.noTimeout = v }
 func (r *Request) StreamBody() bool              { return r.streamBody }
 func (r *Request) SetStreamBody(v bool)          { r.streamBody = v }
 
-// Apply transfers all per-request mutable state from src onto r. It exists so
-// callers that forward a request through a fresh engine.Request call — e.g.
-// the facade middleware chain's terminal handler — stay in sync with the
-// Request type by construction instead of enumerating fields by hand.
+// Apply transfers all per-request mutable state from src onto r.
+// It exists so callers that forward a request through a fresh engine.Request call —
+// e.g. the facade middleware chain's terminal handler —
+// stay in sync with the Request type by construction instead of enumerating fields by hand.
 //
-// Ownership: the pooled headers and query-parameter maps are MOVED, not
-// copied — src's references are cleared so a later release of src cannot
-// return the same maps to the pool twice. The context is not transferred:
-// it is owned by the engine.Client.Request call that created r. Optional
-// fields (followRedirects, maxRedirects, allowPrivateIPs, callbacks) are
-// copied only when set on src, preserving r's defaults otherwise.
+// Ownership: the pooled headers and query-parameter maps are MOVED, not copied —
+// src's references are cleared so a later release of src cannot return the same maps to the pool twice.
+// The context is not transferred: it is owned by the engine.Client.Request call that created r.
+// Optional fields (followRedirects, maxRedirects, allowPrivateIPs, callbacks)
+// are copied only when set on src, preserving r's defaults otherwise.
 func (r *Request) Apply(src *Request) {
 	r.SetMethod(src.method)
 	r.SetURL(src.url)
 	// Zero-copy MOVE of engine-owned pooled maps (see moveHeaders for the
 	// ownership contract). The public SetHeaders/SetQueryParams copy because
 	// middleware can call them with caller-owned maps.
+	// Recycle r's previously held maps first so a repeated Apply does not orphan them.
+	if r.headers != nil {
+		putHeadersMap(r.headers)
+		r.headers = nil
+	}
+	if r.queryParams != nil {
+		putQueryParamsMap(r.queryParams)
+		r.queryParams = nil
+	}
 	r.moveHeaders(src.headers)
 	r.moveQueryParams(src.queryParams)
 	r.SetBody(src.body)
@@ -381,14 +367,14 @@ func (r *Request) Apply(src *Request) {
 	src.queryParams = nil
 }
 
-// Callback accessors
+// OnRequest returns the pre-request callback; SetOnRequest/SetOnResponse are the mutators.
 func (r *Request) OnRequest() requestCallback        { return r.onRequest }
 func (r *Request) OnResponse() responseCallback      { return r.onResponse }
 func (r *Request) SetOnRequest(cb requestCallback)   { r.onRequest = cb }
 func (r *Request) SetOnResponse(cb responseCallback) { r.onResponse = cb }
 
-// AuthFunc returns the per-attempt dynamic Authorization hook (nil when
-// unset). See SetAuthFunc.
+// AuthFunc returns the per-attempt dynamic Authorization hook (nil when unset).
+// See SetAuthFunc.
 func (r *Request) AuthFunc() requestCallback { return r.authFunc }
 
 // SetAuthFunc stores the per-attempt dynamic Authorization hook: the engine
@@ -407,8 +393,8 @@ func (r *Request) AuthFuncMutator() func(types.RequestMutator) error {
 	return func(req types.RequestMutator) error { return r.authFunc(req.(*Request)) }
 }
 
-// SetAuthFuncMutator stores the auth hook supplied as
-// func(types.RequestMutator) error (see SetOnRequestMutator).
+// SetAuthFuncMutator stores the auth hook supplied as func(types.RequestMutator) error
+// (see SetOnRequestMutator).
 func (r *Request) SetAuthFuncMutator(cb func(types.RequestMutator) error) {
 	if cb == nil {
 		r.authFunc = nil
@@ -417,11 +403,10 @@ func (r *Request) SetAuthFuncMutator(cb func(types.RequestMutator) error) {
 	r.authFunc = func(req *Request) error { return cb(req) }
 }
 
-// OnRequestMutator returns the pre-request callback as a
-// func(types.RequestMutator) error. The field stores the concrete
-// requestCallback type whose underlying representation is func(*Request) error;
-// the two named func types differ, so the concrete callback is adapted by
-// wrapping (a *Request is a types.RequestMutator) rather than converted.
+// OnRequestMutator returns the pre-request callback as a func(types.RequestMutator) error.
+// The field stores the concrete requestCallback type whose underlying representation is func(*Request) error;
+// the two named func types differ, so the concrete callback is adapted by wrapping
+// (a *Request is a types.RequestMutator) rather than converted.
 func (r *Request) OnRequestMutator() func(types.RequestMutator) error {
 	if r.onRequest == nil {
 		return nil
@@ -429,9 +414,8 @@ func (r *Request) OnRequestMutator() func(types.RequestMutator) error {
 	return func(req types.RequestMutator) error { return r.onRequest(req.(*Request)) }
 }
 
-// OnResponseMutator returns the post-response callback as a
-// func(types.ResponseMutator) error (see OnRequestMutator for the adaptation
-// note).
+// OnResponseMutator returns the post-response callback as a func(types.ResponseMutator) error
+// (see OnRequestMutator for the adaptation note).
 func (r *Request) OnResponseMutator() func(types.ResponseMutator) error {
 	if r.onResponse == nil {
 		return nil
@@ -439,14 +423,12 @@ func (r *Request) OnResponseMutator() func(types.ResponseMutator) error {
 	return func(resp types.ResponseMutator) error { return r.onResponse(resp.(*Response)) }
 }
 
-// SetOnRequestMutator stores a pre-request callback supplied as
-// func(types.RequestMutator) error, adapting it to the concrete
-// requestCallback type the field stores (which the engine invokes with a
-// *Request). The type assertion narrows the interface parameter back to the
-// concrete request the engine always passes. These two methods are the sole
-// bridge the types.RequestCallbackSetter contract needs: the public facade
-// installs callbacks through this interface-facing pair so it never names
-// *engine.Request.
+// SetOnRequestMutator stores a pre-request callback supplied as func(types.RequestMutator) error,
+// adapting it to the concrete requestCallback type the field stores
+// (which the engine invokes with a *Request).
+// The type assertion narrows the interface parameter back to the concrete request the engine always passes.
+// These two methods are the sole bridge the types.RequestCallbackSetter contract needs:
+// the public facade installs callbacks through this interface-facing pair so it never names *engine.Request.
 func (r *Request) SetOnRequestMutator(cb func(types.RequestMutator) error) {
 	if cb == nil {
 		r.onRequest = nil
@@ -455,8 +437,8 @@ func (r *Request) SetOnRequestMutator(cb func(types.RequestMutator) error) {
 	r.onRequest = func(req *Request) error { return cb(req) }
 }
 
-// SetOnResponseMutator stores a post-response callback supplied as
-// func(types.ResponseMutator) error (see SetOnRequestMutator).
+// SetOnResponseMutator stores a post-response callback supplied as func(types.ResponseMutator) error
+// (see SetOnRequestMutator).
 func (r *Request) SetOnResponseMutator(cb func(types.ResponseMutator) error) {
 	if cb == nil {
 		r.onResponse = nil
@@ -465,10 +447,11 @@ func (r *Request) SetOnResponseMutator(cb func(types.ResponseMutator) error) {
 	r.onResponse = func(resp *Response) error { return cb(resp) }
 }
 
-// definition for the requestProcessor.Build and Client.executeRequest call
-// sites, which previously mirrored each other's inline resolution by hand —
-// drift there would desync the replay-body decision (Build) from the actual
-// redirect behavior (executeRequest).
+// effectiveFollowRedirects is the single resolution definition
+// for the requestProcessor.Build and Client.executeRequest call sites,
+// which previously mirrored each other's inline resolution by hand —
+// drift there would desync the replay-body decision (Build)
+// from the actual redirect behavior (executeRequest).
 func effectiveFollowRedirects(config *Config, req *Request) bool {
 	if req.FollowRedirects() != nil {
 		return *req.FollowRedirects()
@@ -581,191 +564,9 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 	// SetRedirectPolicy call site in Client.executeRequest applies.
 	followRedirects := effectiveFollowRedirects(p.config, req)
 
-	var body io.Reader
-	var contentType string
-	// replaySrc holds the body from a stable (non-pooled) source so GetBody can
-	// produce a fresh reader per 307/308 hop: string/[]byte sources are closed
-	// over as-is (immutable or caller-owned, same exposure as net/http's own
-	// NewRequest); JSON/multipart bytes live in pooled buffers that are
-	// recycled on body Close — which happens before any redirect hop needs
-	// GetBody — so they are cloned once, and only when redirects are enabled.
-	// The three concrete reader types net/http itself makes replayable
-	// (*strings.Reader, *bytes.Reader, *bytes.Buffer) are snapshotted the same
-	// way net/http's NewRequest does; every other io.Reader body is left nil
-	// (not replayable — a consumed stream cannot be rewound), and the retry
-	// path has already buffered those to []byte.
-	var replaySrc any
-	// rebuildBody lazily derives a fresh reader for a 307/308 replay hop from
-	// stable inputs: the streamed-multipart preamble plus re-opened file
-	// handles, a re-serialized buffered multipart form, or a re-encoded JSON
-	// body — always with the SAME boundary/length the Content-Type and
-	// Content-Length headers already carry (redirects preserve both). Deferring
-	// the derivation replaces the eager full-body bytes.Clone the snapshot
-	// approach required: the overwhelming majority of requests never see a
-	// 307/308, so the clone was pure waste on them.
-	var rebuildBody func() (io.ReadCloser, error)
-
-	if req.Body() != nil {
-		switch v := req.Body().(type) {
-		case string:
-			body = getPooledStringsReader(v)
-			contentType = "text/plain"
-			replaySrc = v
-		case []byte:
-			body = getPooledBytesReader(v)
-			contentType = "application/octet-stream"
-			if req.bodyFromRawReader {
-				// Buffered from a raw io.Reader for retry safety: keep the
-				// raw-reader contract — no automatic Content-Type (the
-				// facade deliberately leaves raw readers to the caller) —
-				// so enabling retries does not change the wire.
-				contentType = ""
-			}
-			replaySrc = v
-		case io.Reader:
-			if isNilReader(v) {
-				return nil, fmt.Errorf("request body is a nil io.Reader (%T)", v)
-			}
-			body = v
-			// net/http-replayable concrete types keep 307/308 replay here too
-			// (previously they fell into the generic non-replayable bucket,
-			// so a bodied POST receiving 307/308 surfaced the 3xx unfollowed —
-			// a silent divergence from plain net/http for exactly the reader
-			// types the stdlib replays). The snapshot is taken BEFORE the
-			// limit-reader wrap so GetBody reproduces the same bytes.
-			switch v.(type) {
-			case *strings.Reader, *bytes.Reader, *bytes.Buffer:
-				replaySrc = v
-			}
-			// SECURITY: MaxRequestBodySize must not fail open for streaming
-			// bodies — the pre-send validator can only size known types
-			// (string/[]byte/url.Values/*types.FormData). Wrap in a counting
-			// reader that aborts the transfer once the limit is crossed; a
-			// body exactly at the limit still passes.
-			if limit := p.config.MaxRequestBodySize; limit > 0 {
-				body = newBodyLimitReader(v, limit)
-			}
-		default:
-			// Header keys are stored canonicalized (SetHeader), so the map
-			// already holds "Content-Type" under hdrContentType; read it
-			// directly instead of re-canonicalizing on every lookup.
-			existingContentType := req.Headers()[hdrContentType]
-			// Client-level Config.Headers participate in the marshal
-			// decision: auto-detection writes its Content-Type first and
-			// config headers only fill empty slots in the header assembly
-			// below, so without this lookup a configured "application/xml"
-			// would be silently overridden by the detected
-			// "application/json" (both in the marshaling and on the wire).
-			if existingContentType == "" {
-				existingContentType = p.canonicalHeaders[hdrContentType]
-			}
-
-			if isXMLContentType(existingContentType) {
-				xmlData, err := xml.Marshal(v)
-				if err != nil {
-					return nil, fmt.Errorf("marshal XML failed: %w", err)
-				}
-				body = getPooledBytesReader(xmlData)
-				contentType = "application/xml"
-				replaySrc = xmlData
-			} else if fd, ok := v.(*types.FormData); ok {
-				if fd == nil {
-					// A typed-nil (*FormData)(nil) passes the assertion above;
-					// the field accesses below would panic on it.
-					return nil, fmt.Errorf("multipart body is a nil *FormData")
-				}
-				boundary, err := newMultipartBoundary()
-				if err != nil {
-					return nil, err
-				}
-				contentType = "multipart/form-data; boundary=" + boundary
-
-				if len(fd.Streams) == 0 {
-					// Fully-buffered path (see SECURITY note below — the sink
-					// validation lives in writeBufferedMultipartParts).
-					buf := getMultipartBuffer()
-					first := true
-					if err := writeBufferedMultipartParts(buf, fd, boundary, &first); err != nil {
-						putMultipartBuffer(buf)
-						return nil, err
-					}
-					// Closing delimiter — byte-identical to multipart.Writer.Close,
-					// including the leading CRLF it emits even for an empty form.
-					buf.WriteString("\r\n--")
-					buf.WriteString(boundary)
-					buf.WriteString("--\r\n")
-
-					body = getPooledMultipartBufferWrapper(buf)
-					if followRedirects {
-						// Lazy 307/308 replay: re-serialize fd with the SAME
-						// boundary only when a redirect actually occurs, instead
-						// of cloning the whole body up front (see
-						// rebuildBufferedMultipart for the length guard).
-						wantLen := buf.Len()
-						rebuildBody = func() (io.ReadCloser, error) {
-							return rebuildBufferedMultipart(fd, boundary, wantLen)
-						}
-					}
-				} else {
-					// Streamed path: fields and buffered Files go into the
-					// immutable preamble; each Stream source is opened lazily
-					// at send time and never buffered. Token validation and
-					// Path stat'ing happen in newMultipartStreamBody (the same
-					// sink rules as the buffered path).
-					sb, err := newMultipartStreamBody(fd, boundary)
-					if err != nil {
-						return nil, err
-					}
-					if sb.allSized() {
-						body = sb
-						if followRedirects {
-							// 307/308 replay re-opens the Path sources and
-							// MUST serialize with this same boundary: the
-							// redirect preserves the Content-Type header
-							// verbatim, so a regenerated boundary would no
-							// longer match the body.
-							rebuildBody = func() (io.ReadCloser, error) { return sb.cloneFresh(), nil }
-						}
-					} else {
-						// Generic-reader sources: no exact Content-Length
-						// (chunked), no 307/308 replay (unfollowed, matching
-						// the raw io.Reader contract). MaxRequestBodySize
-						// enforces via the counting reader — the wrap hides
-						// the length, which is unknown here anyway.
-						if limit := p.config.MaxRequestBodySize; limit > 0 {
-							body = newBodyLimitReader(sb, limit)
-						} else {
-							body = sb
-						}
-					}
-				}
-			} else {
-				// Use pooled buffer for JSON encoding to reduce allocations
-				buf := getJSONBuffer()
-				encoder := json.NewEncoder(buf)
-				if err := encoder.Encode(v); err != nil {
-					putJSONBuffer(buf)
-					return nil, fmt.Errorf("marshal JSON failed: %w", err)
-				}
-				// Trim trailing newline added by json.Encoder.Encode
-				// to maintain compatibility with json.Marshal behavior
-				if b := buf.Bytes(); len(b) > 0 && b[len(b)-1] == '\n' {
-					buf.Truncate(len(b) - 1)
-				}
-				body = getPooledJSONBufferWrapper(buf)
-				contentType = "application/json"
-				if followRedirects {
-					// Lazy 307/308 replay: re-encode v only when a redirect
-					// actually occurs, instead of cloning the pooled buffer up
-					// front (see rebuildJSONBody for the determinism and
-					// length guards).
-					wantLen := buf.Len()
-					rebuildBody = func() (io.ReadCloser, error) {
-						return rebuildJSONBody(v, wantLen)
-					}
-				}
-			}
-		}
+	body, contentType, replaySrc, rebuildBody, err := p.buildRequestBody(req, followRedirects)
+	if err != nil {
+		return nil, err
 	}
 
 	// Construct http.Request directly to avoid:
@@ -822,49 +623,8 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 
 	// GetBody lets net/http replay the body on 307/308 redirects (method and
 	// body are preserved for these codes). Without it, a bodied request that
-	// receives 307/308 is returned the 3xx response unfollowed. Each call
-	// returns a fresh reader over the stable replay source; length always
-	// matches ContentLength because both derive from the same bytes.
-	if followRedirects && replaySrc != nil {
-		switch src := replaySrc.(type) {
-		case string:
-			httpReq.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(strings.NewReader(src)), nil
-			}
-		case []byte:
-			httpReq.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(src)), nil
-			}
-		case *strings.Reader:
-			// net/http's own snapshot semantics (http.NewRequest): a struct
-			// copy of the reader carries its read position, and each GetBody
-			// call replays from that snapshot via a fresh copy.
-			snapshot := *src
-			httpReq.GetBody = func() (io.ReadCloser, error) {
-				r := snapshot
-				return io.NopCloser(&r), nil
-			}
-		case *bytes.Reader:
-			snapshot := *src
-			httpReq.GetBody = func() (io.ReadCloser, error) {
-				r := snapshot
-				return io.NopCloser(&r), nil
-			}
-		case *bytes.Buffer:
-			buf := src.Bytes()
-			httpReq.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(buf)), nil
-			}
-		}
-	}
-
-	// Lazy replay (streamed multipart with all-Path sources, buffered
-	// multipart, JSON): each call re-derives a fresh reader from stable
-	// inputs. ContentLength stays exact because the streamed open-time stat
-	// check rejects file drift and the buffered/JSON guards reject size drift.
-	if rebuildBody != nil {
-		httpReq.GetBody = rebuildBody
-	}
+	// receives 307/308 is returned the 3xx response unfollowed.
+	setRequestGetBody(httpReq, followRedirects, replaySrc, rebuildBody)
 
 	// Header values are stored in http.Header as []string. http.Header.Set
 	// allocates a fresh []string{value} on every call; assigning len-1 windows
@@ -943,39 +703,24 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 	// This replaces per-cookie http.Request.AddCookie calls, which each
 	// allocate via fmt.Sprintf + Header.Get + Header.Set. For N cookies the
 	// old path allocated ~3N objects; this path allocates 1 (the header string).
-	// When EnableCookies is true and a CookieJar is configured, net/http's
-	// send() appends the jar's cookies to this header after Build returns:
-	// drop explicit cookies whose names the jar already covers so each name
-	// is sent exactly once. Both stores derive from the same Set-Cookie, so
-	// the values agree — without this, a jar-backed client with per-request
-	// cookie replay (e.g. DomainClient) emitted "Cookie: sid=a; sid=a".
+	// When the client carries a cookie jar, the transport parses this header
+	// into a per-request overlay jar whose manual entries REPLACE jar entries
+	// with the same name (transport.cookieOverlayJar): per-request cookies win
+	// over jar cookies, the header itself is consumed per hop, and the overlay
+	// supplies exactly one value per name — so no jar-based dedup happens here.
+	// (An earlier version dropped jar-covered names at Build time, which
+	// silently defeated the overlay's documented manual-wins contract.)
 	cookies := req.Cookies()
-	if len(cookies) > 0 && p.config.EnableCookies {
-		if jar := p.config.Connection.CookieJar; jar != nil {
-			if jarCookies := jar.Cookies(parsedURL); len(jarCookies) > 0 {
-				names := make(map[string]struct{}, len(jarCookies))
-				for _, jc := range jarCookies {
-					names[jc.Name] = struct{}{}
-				}
-				kept := make([]http.Cookie, 0, len(cookies))
-				for _, c := range cookies {
-					if _, dup := names[c.Name]; !dup {
-						kept = append(kept, c)
-					}
-				}
-				cookies = kept
-			}
-		}
-	}
 	if len(cookies) > 0 {
 		built := buildCookieHeader(cookies)
 		// Merge with an explicit Cookie header (WithHeader/WithHeaderMap)
 		// instead of overwriting it: the user header stays first, so a
-		// same-name entry resolves to it (servers read the first match, like
-		// net/http's r.Cookie) — the previous unconditional overwrite
-		// silently dropped it. net/http's send() still appends jar cookies
-		// after this when EnableCookies is set; a user header sharing a name
-		// with the jar therefore remains duplicated (unchanged pre-merge).
+		// same-name entry resolves to it. That holds on both paths: jar-less
+		// clients send the header verbatim and servers read the first match
+		// (like net/http's r.Cookie); jar-backed clients resolve it through
+		// the overlay, whose first-manual-occurrence-wins rule keeps the
+		// header entry ahead of a same-name WithCookies entry. The previous
+		// unconditional overwrite silently dropped the user header.
 		if existing := httpReq.Header[hdrCookie]; len(existing) > 0 && existing[0] != "" {
 			built = existing[0] + "; " + built
 		}
@@ -983,6 +728,244 @@ func (p *requestProcessor) Build(req *Request) (*http.Request, error) {
 	}
 
 	return httpReq, nil
+}
+
+// buildRequestBody marshals req's body into the wire reader and plans 307/308
+// replay. It owns the body type switch — string/[]byte/io.Reader sources, XML,
+// buffered and streamed multipart, JSON — and returns:
+//   - body: the wire reader (a size-limit reader wraps streaming sources when
+//     MaxRequestBodySize is set)
+//   - contentType: the detected Content-Type ("" = none; a pre-set
+//     Content-Type header on the request or config suppresses detection)
+//   - replaySrc: a stable (non-pooled) snapshot source for GetBody —
+//     string/[]byte sources are closed over as-is (immutable or caller-owned,
+//     same exposure as net/http's own NewRequest); the three concrete reader
+//     types net/http itself makes replayable (*strings.Reader, *bytes.Reader,
+//     *bytes.Buffer) are snapshotted the same way net/http's NewRequest does;
+//     every other io.Reader body is left nil (not replayable — a consumed
+//     stream cannot be rewound), and the retry path has already buffered
+//     those to []byte
+//   - rebuildBody: a lazy re-derivation for pooled-body types — the
+//     streamed-multipart preamble plus re-opened file handles, a re-serialized
+//     buffered multipart form, or a re-encoded JSON body — always with the
+//     SAME boundary/length the Content-Type and Content-Length headers already
+//     carry (redirects preserve both). Deferring the derivation replaces the
+//     eager full-body clone the snapshot approach required: the overwhelming
+//     majority of requests never see a 307/308, so it was pure waste on them.
+//
+// Build assembles httpReq.GetBody from replaySrc/rebuildBody via
+// setRequestGetBody when redirects are enabled.
+func (p *requestProcessor) buildRequestBody(req *Request, followRedirects bool) (body io.Reader, contentType string, replaySrc any, rebuildBody func() (io.ReadCloser, error), err error) {
+	if req.Body() == nil {
+		return nil, "", nil, nil, nil
+	}
+	switch v := req.Body().(type) {
+	case string:
+		body = getPooledStringsReader(v)
+		contentType = "text/plain"
+		replaySrc = v
+	case []byte:
+		body = getPooledBytesReader(v)
+		contentType = "application/octet-stream"
+		if req.bodyFromRawReader {
+			// Buffered from a raw io.Reader for retry safety: keep the
+			// raw-reader contract — no automatic Content-Type (the
+			// facade deliberately leaves raw readers to the caller) —
+			// so enabling retries does not change the wire.
+			contentType = ""
+		}
+		replaySrc = v
+	case io.Reader:
+		if isNilReader(v) {
+			return nil, "", nil, nil, fmt.Errorf("request body is a nil io.Reader (%T)", v)
+		}
+		body = v
+		// net/http-replayable concrete types keep 307/308 replay here too
+		// (previously they fell into the generic non-replayable bucket,
+		// so a bodied POST receiving 307/308 surfaced the 3xx unfollowed —
+		// a silent divergence from plain net/http for exactly the reader
+		// types the stdlib replays). The snapshot is taken BEFORE the
+		// limit-reader wrap so GetBody reproduces the same bytes.
+		switch v.(type) {
+		case *strings.Reader, *bytes.Reader, *bytes.Buffer:
+			replaySrc = v
+		}
+		// SECURITY: MaxRequestBodySize must not fail open for streaming
+		// bodies — the pre-send validator can only size known types
+		// (string/[]byte/url.Values/*types.FormData). Wrap in a counting
+		// reader that aborts the transfer once the limit is crossed; a
+		// body exactly at the limit still passes.
+		if limit := p.config.MaxRequestBodySize; limit > 0 {
+			body = newBodyLimitReader(v, limit)
+		}
+	default:
+		// Header keys are stored canonicalized (SetHeader), so the map
+		// already holds "Content-Type" under hdrContentType; read it
+		// directly instead of re-canonicalizing on every lookup.
+		existingContentType := req.Headers()[hdrContentType]
+		// Client-level Config.Headers participate in the marshal
+		// decision: auto-detection writes its Content-Type first and
+		// config headers only fill empty slots in Build's header assembly,
+		// so without this lookup a configured "application/xml"
+		// would be silently overridden by the detected
+		// "application/json" (both in the marshaling and on the wire).
+		if existingContentType == "" {
+			existingContentType = p.canonicalHeaders[hdrContentType]
+		}
+
+		if isXMLContentType(existingContentType) {
+			xmlData, err := xml.Marshal(v)
+			if err != nil {
+				return nil, "", nil, nil, fmt.Errorf("marshal XML failed: %w", err)
+			}
+			body = getPooledBytesReader(xmlData)
+			contentType = "application/xml"
+			replaySrc = xmlData
+		} else if fd, ok := v.(*types.FormData); ok {
+			if fd == nil {
+				// A typed-nil (*FormData)(nil) passes the assertion above;
+				// the field accesses below would panic on it.
+				return nil, "", nil, nil, fmt.Errorf("multipart body is a nil *FormData")
+			}
+			boundary, err := newMultipartBoundary()
+			if err != nil {
+				return nil, "", nil, nil, err
+			}
+			contentType = "multipart/form-data; boundary=" + boundary
+
+			if len(fd.Streams) == 0 {
+				// Fully-buffered path (see SECURITY note below — the sink
+				// validation lives in writeBufferedMultipartParts).
+				buf := getMultipartBuffer()
+				first := true
+				if err := writeBufferedMultipartParts(buf, fd, boundary, &first); err != nil {
+					putMultipartBuffer(buf)
+					return nil, "", nil, nil, err
+				}
+				// Closing delimiter — byte-identical to multipart.Writer.Close,
+				// including the leading CRLF it emits even for an empty form.
+				buf.WriteString("\r\n--")
+				buf.WriteString(boundary)
+				buf.WriteString("--\r\n")
+
+				body = getPooledMultipartBufferWrapper(buf)
+				if followRedirects {
+					// Lazy 307/308 replay: re-serialize fd with the SAME
+					// boundary only when a redirect actually occurs, instead
+					// of cloning the whole body up front (see
+					// rebuildBufferedMultipart for the length guard).
+					wantLen := buf.Len()
+					rebuildBody = func() (io.ReadCloser, error) {
+						return rebuildBufferedMultipart(fd, boundary, wantLen)
+					}
+				}
+			} else {
+				// Streamed path: fields and buffered Files go into the
+				// immutable preamble; each Stream source is opened lazily
+				// at send time and never buffered. Token validation and
+				// Path stat'ing happen in newMultipartStreamBody (the same
+				// sink rules as the buffered path).
+				sb, err := newMultipartStreamBody(fd, boundary)
+				if err != nil {
+					return nil, "", nil, nil, err
+				}
+				if sb.allSized() {
+					body = sb
+					if followRedirects {
+						// 307/308 replay re-opens the Path sources and
+						// MUST serialize with this same boundary: the
+						// redirect preserves the Content-Type header
+						// verbatim, so a regenerated boundary would no
+						// longer match the body.
+						rebuildBody = func() (io.ReadCloser, error) { return sb.cloneFresh(), nil }
+					}
+				} else {
+					// Generic-reader sources: no exact Content-Length
+					// (chunked), no 307/308 replay (unfollowed, matching
+					// the raw io.Reader contract). MaxRequestBodySize
+					// enforces via the counting reader — the wrap hides
+					// the length, which is unknown here anyway.
+					if limit := p.config.MaxRequestBodySize; limit > 0 {
+						body = newBodyLimitReader(sb, limit)
+					} else {
+						body = sb
+					}
+				}
+			}
+		} else {
+			// Use pooled buffer for JSON encoding to reduce allocations
+			buf := getJSONBuffer()
+			encoder := json.NewEncoder(buf)
+			if err := encoder.Encode(v); err != nil {
+				putJSONBuffer(buf)
+				return nil, "", nil, nil, fmt.Errorf("marshal JSON failed: %w", err)
+			}
+			// Trim trailing newline added by json.Encoder.Encode
+			// to maintain compatibility with json.Marshal behavior
+			if b := buf.Bytes(); len(b) > 0 && b[len(b)-1] == '\n' {
+				buf.Truncate(len(b) - 1)
+			}
+			body = getPooledJSONBufferWrapper(buf)
+			contentType = "application/json"
+			if followRedirects {
+				// Lazy 307/308 replay: re-encode v only when a redirect
+				// actually occurs, instead of cloning the pooled buffer up
+				// front (see rebuildJSONBody for the determinism and
+				// length guards).
+				wantLen := buf.Len()
+				rebuildBody = func() (io.ReadCloser, error) {
+					return rebuildJSONBody(v, wantLen)
+				}
+			}
+		}
+	}
+	return body, contentType, replaySrc, rebuildBody, nil
+}
+
+// setRequestGetBody installs httpReq.GetBody for 307/308 replay from the
+// stable sources buildRequestBody produced. replaySrc covers the body types
+// net/http itself replays — each call returns a fresh reader over the stable
+// snapshot, and length always matches ContentLength because both derive from
+// the same bytes. rebuildBody is the lazy re-derivation for pooled bodies
+// (streamed multipart with all-Path sources, buffered multipart, JSON):
+// ContentLength stays exact because the streamed open-time stat check rejects
+// file drift and the buffered/JSON guards reject size drift.
+func setRequestGetBody(httpReq *http.Request, followRedirects bool, replaySrc any, rebuildBody func() (io.ReadCloser, error)) {
+	if followRedirects && replaySrc != nil {
+		switch src := replaySrc.(type) {
+		case string:
+			httpReq.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(src)), nil
+			}
+		case []byte:
+			httpReq.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(src)), nil
+			}
+		case *strings.Reader:
+			// net/http's own snapshot semantics (http.NewRequest): a struct
+			// copy of the reader carries its read position, and each GetBody
+			// call replays from that snapshot via a fresh copy.
+			snapshot := *src
+			httpReq.GetBody = func() (io.ReadCloser, error) {
+				r := snapshot
+				return io.NopCloser(&r), nil
+			}
+		case *bytes.Reader:
+			snapshot := *src
+			httpReq.GetBody = func() (io.ReadCloser, error) {
+				r := snapshot
+				return io.NopCloser(&r), nil
+			}
+		case *bytes.Buffer:
+			buf := src.Bytes()
+			httpReq.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(buf)), nil
+			}
+		}
+	}
+	if rebuildBody != nil {
+		httpReq.GetBody = rebuildBody
+	}
 }
 
 // setContentLength sets Content-Length on the http.Request for known body types.
@@ -1020,9 +1003,10 @@ func (p *requestProcessor) setContentLength(req *http.Request, body io.Reader) {
 //
 // MAINTENANCE: this type switch has two siblings that MUST stay in sync —
 // writeQueryParamValue (pools.go, writes the wire format) and the facade's
-// queryValueLength (public_options.go, measures length without allocating).
-// query_param_parity_test.go guards the drift; when adding a type, add it to
-// all three.
+// queryValueLength (public_options_header.go, measures length without allocating).
+// Parity tests guard the drift; when adding a type, add it to all three.
+// Slices ([]string, []any) render comma-joined here for inspection; the wire
+// path expands them into repeated "key=value" pairs instead (writeQueryParamPairs).
 func FormatQueryParam(v any) string {
 	if v == nil {
 		return ""
@@ -1048,6 +1032,14 @@ func FormatQueryParam(v any) string {
 		return strconv.FormatFloat(float64(val), 'f', -1, 32)
 	case bool:
 		return strconv.FormatBool(val)
+	case []string:
+		return strings.Join(val, ",")
+	case []any:
+		parts := make([]string, len(val))
+		for i, e := range val {
+			parts[i] = FormatQueryParam(e)
+		}
+		return strings.Join(parts, ",")
 	case fmt.Stringer:
 		return val.String()
 	default:

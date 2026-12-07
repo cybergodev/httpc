@@ -649,6 +649,10 @@ func (p *responseProcessor) createDecompressor(br *bufio.Reader, encoding string
 	case strings.EqualFold(encoding, "compress"), strings.EqualFold(encoding, "x-compress"):
 		return nil, fmt.Errorf("LZW compression not supported")
 	case strings.EqualFold(encoding, "identity"), encoding == "":
+		// Unreachable from readBody, the only production caller: it gates on
+		// encoding != "" and effectiveContentEncoding normalizes "identity"
+		// (any casing/padding) to "". Kept for direct test invocation of
+		// createDecompressor, which exercises the contract standalone.
 		return io.NopCloser(br), nil
 	default:
 		// SECURITY: an unrecognized Content-Encoding (e.g. a multi-token list
@@ -805,16 +809,16 @@ func (r *pooledZstdDecoder) Close() error {
 
 // ReleaseResponse returns a Response to the pool for reuse.
 // Call this when the Response data has been consumed and copied elsewhere.
-// After calling this, the Response must not be used. A second release of the
-// same object is a no-op: putting one pointer into the pool twice would hand
-// the identical object to two concurrent requests.
+// After calling this, the Response must not be used.
+// A second release of the same object is a no-op:
+// putting one pointer into the pool twice would hand the identical object to two concurrent requests.
 //
-// The guard is windowless because released stays set from the winning CAS
-// all the way through the Put: zeroing the fields here would clear the flag
-// first and re-open the race (a second release slipping between the zeroing
-// and the re-arm would Put the same pointer twice). Field clearing therefore
-// happens on the take side — getResponse zeroes the object after popping it
-// off the pool, while it is owned by a single goroutine.
+// The guard is windowless because released stays set from the winning CAS all the way through the Put:
+// zeroing the fields here would clear the flag first and re-open the race
+// (a second release slipping between the zeroing and the re-arm would Put the same pointer twice).
+// Field clearing therefore happens on the take side —
+// getResponse zeroes the object after popping it off the pool,
+// while it is owned by a single goroutine.
 func ReleaseResponse(r *Response) {
 	if r == nil || !r.released.CompareAndSwap(false, true) {
 		return
@@ -825,6 +829,7 @@ func ReleaseResponse(r *Response) {
 	r.bodyMu.RLock()
 	rawBodyReader := r.rawBodyReader
 	cancelFunc := r.cancelFunc
+	inFlightRelease := r.inFlightRelease
 	r.bodyMu.RUnlock()
 
 	if rawBodyReader != nil {
@@ -832,6 +837,9 @@ func ReleaseResponse(r *Response) {
 	}
 	if cancelFunc != nil {
 		cancelFunc()
+	}
+	if inFlightRelease != nil {
+		inFlightRelease() // drain accounting: the streaming slot frees here
 	}
 	// Do NOT zero the fields here (and do not Store(false)): the stale data
 	// rides the pool until getResponse clears it on take, so the released
@@ -842,10 +850,10 @@ func ReleaseResponse(r *Response) {
 // Response represents an HTTP response.
 // Response objects are safe to read from multiple goroutines after they are returned.
 //
-// The exported accessor and mutator methods below implement the
-// types.ResponseMutator interface (which embeds ResponseReader and write
-// methods). They are trivial field pass-throughs and intentionally lack
-// per-method godoc; refer to the interface definition for their contract.
+// The exported accessor and mutator methods below implement types.ResponseMutator
+// (which embeds ResponseReader and write methods).
+// They are trivial field pass-throughs and intentionally lack per-method godoc;
+// refer to the interface definition for their contract.
 type Response struct {
 	statusCode     int
 	status         string
@@ -856,6 +864,14 @@ type Response struct {
 	bodyReady      bool               // True after body string has been computed from rawBody
 	rawBodyReader  io.ReadCloser      // Set when streamBody=true; caller must close
 	cancelFunc     context.CancelFunc // Stored for streaming mode cleanup
+	// inFlightRelease, when non-nil, releases the owning engine.Client's
+	// in-flight request slot (CloseWithDrain accounting). Written only in
+	// Client.Request, after the response is final and before it escapes
+	// (single-goroutine write, same discipline as cancelFunc); ReleaseResponse
+	// fires it exactly once behind the released CAS, and getResponse's zeroing
+	// clears it on take. Responses released while Request still owns the slot
+	// (retry loop, callback failures) never carry one.
+	inFlightRelease func()
 	contentLength  int64
 	proto          string
 	duration       time.Duration
@@ -878,7 +894,7 @@ type Response struct {
 // Compile-time interface check
 var _ types.ResponseMutator = (*Response)(nil)
 
-// Accessors (implement ResponseAccessor)
+// StatusCode returns the HTTP response status code (accessor with Status and Headers).
 func (r *Response) StatusCode() int      { return r.statusCode }
 func (r *Response) Status() string       { return r.status }
 func (r *Response) Headers() http.Header { return r.headers }
@@ -903,9 +919,9 @@ func (r *Response) Body() string {
 	return b
 }
 
-// RawBody returns the raw response body bytes. Read-locked so a concurrent
-// SetRawBody (e.g. from another middleware goroutine) cannot race with this
-// read — mirroring the locking discipline of Body and SetRawBody.
+// RawBody returns the raw response body bytes. Read-locked so a concurrent SetRawBody
+// (e.g. from another middleware goroutine) cannot race with this read —
+// mirroring the locking discipline of Body and SetRawBody.
 func (r *Response) RawBody() []byte {
 	r.bodyMu.RLock()
 	b := r.rawBody
@@ -924,8 +940,8 @@ func (r *Response) RequestHeaders() http.Header { return r.requestHeaders }
 func (r *Response) RequestURL() string          { return r.requestURL }
 func (r *Response) RequestMethod() string       { return r.requestMethod }
 
-// RawBodyReader returns the streaming-mode body reader. Read-locked for the
-// same reason as RawBody: SetRawBodyReader writes the field under bodyMu.
+// RawBodyReader returns the streaming-mode body reader.
+// Read-locked for the same reason as RawBody: SetRawBodyReader writes the field under bodyMu.
 func (r *Response) RawBodyReader() io.ReadCloser {
 	r.bodyMu.RLock()
 	rc := r.rawBodyReader
@@ -934,8 +950,8 @@ func (r *Response) RawBodyReader() io.ReadCloser {
 }
 
 // TransferHeaders returns the response headers and clears the internal reference.
-// The caller takes ownership of the returned map. Used by the public layer to
-// avoid a redundant CloneHeader when converting engine.Response to Result.
+// The caller takes ownership of the returned map.
+// Used by the public layer to avoid a redundant CloneHeader when converting engine.Response to Result.
 func (r *Response) TransferHeaders() http.Header {
 	h := r.headers
 	r.headers = nil
@@ -957,7 +973,7 @@ func (r *Response) SetRawBodyReader(rc io.ReadCloser) {
 	r.bodyMu.Unlock()
 }
 
-// Mutators (implement ResponseMutator)
+// SetStatusCode sets the HTTP response status code (mutator group with SetStatus/SetHeaders).
 func (r *Response) SetStatusCode(v int)      { r.statusCode = v }
 func (r *Response) SetStatus(v string)       { r.status = v }
 func (r *Response) SetHeaders(v http.Header) { r.headers = v }

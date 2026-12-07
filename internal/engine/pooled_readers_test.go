@@ -13,116 +13,91 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 )
 
-// TestPooledBody_MultipartBuffer validates multipart buffer pool read behavior.
-func TestPooledBody_MultipartBuffer(t *testing.T) {
-	t.Run("Normal read", func(t *testing.T) {
-		buf := bytes.NewBufferString("multipart data")
-		reader := getPooledMultipartBufferWrapper(buf)
+// TestPooledBody_BufferKinds validates the multipart/JSON buffer wrappers
+// (table-driven from the former MultipartBuffer/JSONBuffer twins): reads
+// deliver payload bytes, a nil inner yields io.EOF, and EOF never releases —
+// the pool return belongs to Close, which net/http calls later (and on
+// HTTP/2 from another goroutine).
+func TestPooledBody_BufferKinds(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		mkBuf   func() *bytes.Buffer
+		wrap    func(*bytes.Buffer) *pooledBody
+	}{
+		{
+			name:    "multipart buffer",
+			payload: "multipart data",
+			mkBuf:   getMultipartBuffer,
+			wrap:    getPooledMultipartBufferWrapper,
+		},
+		{
+			name:    "json buffer",
+			payload: `{"key":"value"}`,
+			mkBuf:   getJSONBuffer,
+			wrap:    getPooledJSONBufferWrapper,
+		},
+	}
 
-		p := make([]byte, 32)
-		n, err := reader.Read(p)
-		if err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-		if n == 0 {
-			t.Error("Expected to read some bytes")
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Run("normal read", func(t *testing.T) {
+				reader := tt.wrap(bytes.NewBufferString(tt.payload))
+				p := make([]byte, 64)
+				n, err := reader.Read(p)
+				if err != nil {
+					t.Errorf("Unexpected error: %v", err)
+				}
+				if n == 0 {
+					t.Error("Expected to read some bytes")
+				}
+				_ = reader.Close()
+			})
 
-	t.Run("Read from nil inner", func(t *testing.T) {
-		reader := &pooledBody{}
-		p := make([]byte, 10)
-		_, err := reader.Read(p)
-		if err != io.EOF {
-			t.Errorf("Expected io.EOF for nil buffer, got %v", err)
-		}
-	})
+			t.Run("read from nil inner", func(t *testing.T) {
+				reader := &pooledBody{}
+				p := make([]byte, 10)
+				if _, err := reader.Read(p); err != io.EOF {
+					t.Errorf("Expected io.EOF for nil buffer, got %v", err)
+				}
+			})
 
-	t.Run("Read until EOF defers pool return to Close", func(t *testing.T) {
-		buf := getMultipartBuffer()
-		buf.WriteString("data")
-		reader := getPooledMultipartBufferWrapper(buf)
+			t.Run("EOF defers pool return to Close", func(t *testing.T) {
+				buf := tt.mkBuf()
+				buf.WriteString(tt.payload)
+				reader := tt.wrap(buf)
 
-		// Read everything
-		_, _ = io.ReadAll(reader)
+				// Read everything
+				_, _ = io.ReadAll(reader)
 
-		// EOF must NOT release: net/http closes the body after reading it
-		// (later, and on HTTP/2 from another goroutine). Releasing at EOF
-		// would recycle the wrapper while a delayed Close can still arrive
-		// and release a wrapper already reused by another request.
-		if reader.inner == nil {
-			t.Error("inner must stay owned after EOF read — release belongs to Close")
-		}
-		if reader.released.Load() {
-			t.Error("released must stay false after EOF read — release belongs to Close")
-		}
+				// EOF must NOT release: net/http closes the body after reading
+				// it (later, and on HTTP/2 from another goroutine). Releasing
+				// at EOF would recycle the wrapper while a delayed Close can
+				// still arrive and release a wrapper already reused by
+				// another request.
+				if reader.inner == nil {
+					t.Error("inner must stay owned after EOF read — release belongs to Close")
+				}
+				if reader.released.Load() {
+					t.Error("released must stay false after EOF read — release belongs to Close")
+				}
 
-		_ = reader.Close()
+				_ = reader.Close()
 
-		if reader.inner != nil {
-			t.Error("Expected inner to be nil after Close")
-		}
-		if !reader.released.Load() {
-			t.Error("Expected released to be true after Close")
-		}
-	})
-}
-
-// TestPooledBody_JSONBuffer validates JSON buffer pool read behavior.
-func TestPooledBody_JSONBuffer(t *testing.T) {
-	t.Run("Normal read", func(t *testing.T) {
-		buf := bytes.NewBufferString(`{"key":"value"}`)
-		reader := getPooledJSONBufferWrapper(buf)
-
-		p := make([]byte, 64)
-		n, err := reader.Read(p)
-		if err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-		if n == 0 {
-			t.Error("Expected to read some bytes")
-		}
-	})
-
-	t.Run("Read from nil inner", func(t *testing.T) {
-		reader := &pooledBody{}
-		p := make([]byte, 10)
-		_, err := reader.Read(p)
-		if err != io.EOF {
-			t.Errorf("Expected io.EOF for nil buffer, got %v", err)
-		}
-	})
-
-	t.Run("Read until EOF defers pool return to Close", func(t *testing.T) {
-		buf := getJSONBuffer()
-		buf.WriteString(`{"test":true}`)
-		reader := getPooledJSONBufferWrapper(buf)
-
-		// Read everything
-		_, _ = io.ReadAll(reader)
-
-		// EOF must NOT release — see the matching multipart subtest for the
-		// net/http close-after-EOF rationale.
-		if reader.inner == nil {
-			t.Error("inner must stay owned after EOF read — release belongs to Close")
-		}
-		if reader.released.Load() {
-			t.Error("released must stay false after EOF read — release belongs to Close")
-		}
-
-		_ = reader.Close()
-
-		if reader.inner != nil {
-			t.Error("Expected inner to be nil after Close")
-		}
-		if !reader.released.Load() {
-			t.Error("Expected released to be true after Close")
-		}
-	})
+				if reader.inner != nil {
+					t.Error("Expected inner to be nil after Close")
+				}
+				if !reader.released.Load() {
+					t.Error("Expected released to be true after Close")
+				}
+			})
+		})
+	}
 }
 
 // TestPooledBody_Len pins the content-length probe shared by setContentLength:
@@ -272,119 +247,66 @@ func TestPooledFlateReader(t *testing.T) {
 	})
 }
 
-// io.Closer is tested for all pooled reader/buffer types via table-driven test.
+// TestPooledReaders_Close pins the Close/release discipline of every pooled
+// body kind (table-driven from twelve copy-paste subtests): Close nils the
+// inner and is error-free, double Close is a no-op, and an already-released
+// wrapper ignores both an empty and a foreign inner.
 func TestPooledReaders_Close(t *testing.T) {
-	t.Run("StringsReader close before reading", func(t *testing.T) {
-		reader := getPooledStringsReader("hello").(*pooledBody)
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-		if reader.inner != nil {
-			t.Error("Expected inner to be nil after Close")
-		}
-	})
+	tests := []struct {
+		name string
+		mk   func() *pooledBody
+	}{
+		{"strings reader", func() *pooledBody { return getPooledStringsReader("hello").(*pooledBody) }},
+		{"bytes reader", func() *pooledBody { return getPooledBytesReader([]byte("hello")).(*pooledBody) }},
+		{"multipart buffer", func() *pooledBody {
+			buf := getMultipartBuffer()
+			buf.WriteString("multipart data")
+			return getPooledMultipartBufferWrapper(buf)
+		}},
+		{"json buffer", func() *pooledBody {
+			buf := getJSONBuffer()
+			buf.WriteString(`{"test": true}`)
+			return getPooledJSONBufferWrapper(buf)
+		}},
+	}
 
-	t.Run("StringsReader double close", func(t *testing.T) {
-		reader := getPooledStringsReader("hello").(*pooledBody)
-		_ = reader.Close()
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error on double close: %v", err)
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Run("close before read", func(t *testing.T) {
+				reader := tt.mk()
+				if err := reader.Close(); err != nil {
+					t.Errorf("Unexpected error: %v", err)
+				}
+				if reader.inner != nil {
+					t.Error("Expected inner to be nil after Close")
+				}
+			})
 
-	t.Run("BytesReader close before reading", func(t *testing.T) {
-		reader := getPooledBytesReader([]byte("hello")).(*pooledBody)
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-		if reader.inner != nil {
-			t.Error("Expected inner to be nil after Close")
-		}
-	})
+			t.Run("double close", func(t *testing.T) {
+				reader := tt.mk()
+				_ = reader.Close()
+				if err := reader.Close(); err != nil {
+					t.Errorf("Unexpected error on double close: %v", err)
+				}
+			})
+		})
+	}
 
-	t.Run("BytesReader double close", func(t *testing.T) {
-		reader := getPooledBytesReader([]byte("hello")).(*pooledBody)
-		_ = reader.Close()
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error on double close: %v", err)
-		}
-	})
-
-	t.Run("MultipartBuffer close owned", func(t *testing.T) {
-		buf := getMultipartBuffer()
-		buf.WriteString("multipart data")
-		reader := getPooledMultipartBufferWrapper(buf)
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-		if reader.inner != nil {
-			t.Error("Expected inner to be nil after Close")
-		}
-	})
-
-	t.Run("MultipartBuffer close nil", func(t *testing.T) {
+	// Already-released wrappers: Close must be a no-op whether the wrapper is
+	// empty or still holds a foreign (not-owned) inner.
+	t.Run("close after release is a no-op", func(t *testing.T) {
 		reader := &pooledBody{}
-		reader.released.Store(true) // already released: Close must be a no-op
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-	})
-
-	t.Run("MultipartBuffer close not-owned", func(t *testing.T) {
-		buf := bytes.NewBufferString("data")
-		reader := getPooledMultipartBufferWrapper(buf)
 		reader.released.Store(true)
 		if err := reader.Close(); err != nil {
 			t.Errorf("Unexpected error: %v", err)
 		}
 	})
 
-	t.Run("MultipartBuffer double close", func(t *testing.T) {
-		buf := getMultipartBuffer()
-		buf.WriteString("data")
-		reader := getPooledMultipartBufferWrapper(buf)
-		_ = reader.Close()
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error on double close: %v", err)
-		}
-	})
-
-	t.Run("JSONBuffer close owned", func(t *testing.T) {
-		buf := getJSONBuffer()
-		buf.WriteString(`{"test": true}`)
-		reader := getPooledJSONBufferWrapper(buf)
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-		if reader.inner != nil {
-			t.Error("Expected inner to be nil after Close")
-		}
-	})
-
-	t.Run("JSONBuffer close nil", func(t *testing.T) {
-		reader := &pooledBody{}
-		reader.released.Store(true) // already released: Close must be a no-op
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-	})
-
-	t.Run("JSONBuffer close not-owned", func(t *testing.T) {
-		buf := bytes.NewBufferString(`{"data":1}`)
-		reader := getPooledJSONBufferWrapper(buf)
+	t.Run("not-owned inner ignored after release", func(t *testing.T) {
+		reader := getPooledJSONBufferWrapper(bytes.NewBufferString(`{"data":1}`))
 		reader.released.Store(true)
 		if err := reader.Close(); err != nil {
 			t.Errorf("Unexpected error: %v", err)
-		}
-	})
-
-	t.Run("JSONBuffer double close", func(t *testing.T) {
-		buf := getJSONBuffer()
-		buf.WriteString(`{"test": true}`)
-		reader := getPooledJSONBufferWrapper(buf)
-		_ = reader.Close()
-		if err := reader.Close(); err != nil {
-			t.Errorf("Unexpected error on double close: %v", err)
 		}
 	})
 }
@@ -459,4 +381,25 @@ func TestPooledReaders_ConcurrentClose(t *testing.T) {
 	if _, err := rc.Read(make([]byte, 1)); err != io.EOF {
 		t.Errorf("Read after Close = %v, want io.EOF", err)
 	}
+}
+
+// TestPooledBody_LenWithoutLenInner pins the Len probe's fallback for an
+// inner lacking Len() (a plain io.Reader): zero, not a panic. The put*
+// guards run on net/http's writeLoop goroutine (HTTP/2), so a wrong-typed or
+// nil inner must be silently dropped there too.
+func TestPooledBody_LenWithoutLenInner(t *testing.T) {
+	r := &pooledBody{inner: struct{ io.Reader }{strings.NewReader("x")}}
+	if got := r.Len(); got != 0 {
+		t.Errorf("Len on a Len-less inner = %d, want 0", got)
+	}
+}
+
+// TestPutPooledReaderTypeGuards pins the comma-ok drop contracts of
+// putPooledStringsReader/putPooledBytesReader: foreign reader types and nils
+// are dropped without panicking (they can arrive from net/http's writeLoop).
+func TestPutPooledReaderTypeGuards(t *testing.T) {
+	putPooledStringsReader(bytes.NewReader(nil)) // wrong type: dropped
+	putPooledStringsReader(nil)                  // nil: dropped
+	putPooledBytesReader(strings.NewReader(""))  // wrong type: dropped
+	putPooledBytesReader(nil)                    // nil: dropped
 }

@@ -188,43 +188,8 @@ func TestResult_Unmarshal(t *testing.T) {
 }
 
 // ----------------------------------------------------------------------------
-// Note: Cookie tests have been moved to cookie_test.go for better organization
-// ----------------------------------------------------------------------------
-
-// ----------------------------------------------------------------------------
 // Nil Safety
 // ----------------------------------------------------------------------------
-
-func TestResult_NilSafety(t *testing.T) {
-	t.Parallel()
-
-	var result *Result
-
-	// All methods should handle nil gracefully
-	if result.StatusCode() != 0 {
-		t.Error("Nil result StatusCode should be 0")
-	}
-	if result.Body() != "" {
-		t.Error("Nil result Body should be empty")
-	}
-	if result.RawBody() != nil {
-		t.Error("Nil result RawBody should be nil")
-	}
-	if result.IsSuccess() {
-		t.Error("Nil result IsSuccess should be false")
-	}
-	if result.IsClientError() {
-		t.Error("Nil result IsClientError should be false")
-	}
-	if result.IsServerError() {
-		t.Error("Nil result IsServerError should be false")
-	}
-
-	var data map[string]interface{}
-	if err := result.Unmarshal(&data); err == nil {
-		t.Error("Nil result Unmarshal should return error")
-	}
-}
 
 // ----------------------------------------------------------------------------
 // IsRedirect
@@ -447,6 +412,39 @@ func TestResult_Unmarshal_Boundaries(t *testing.T) {
 
 func TestResult_String_Comprehensive(t *testing.T) {
 	t.Parallel()
+
+	t.Run("custom sensitive headers masked after setExtraSensitiveHeaders", func(t *testing.T) {
+		r := &Result{Response: &ResponseInfo{
+			StatusCode: 200,
+			Status:     "200 OK",
+			Headers: http.Header{
+				"X-Secret-Key":  {"redacted-by-String-anyway"},
+				"Authorization": {"Bearer tok"},
+				"Content-Type":  {"application/json"},
+			},
+		}}
+
+		// Hand-built Result: only the built-in set masks — String() renders
+		// header NAMES only, so the custom name shows unmasked ("X-Secret-Key"
+		// without the "***" marker) until the client lists it.
+		s := r.String()
+		if !strings.Contains(s, "Authorization: ***") {
+			t.Errorf("built-in sensitive header must be masked, got %q", s)
+		}
+		if strings.Contains(s, "X-Secret-Key: ***") {
+			t.Errorf("custom header must render unmasked before it is listed, got %q", s)
+		}
+
+		// After the client-side extra set (case-insensitive: lowercase input).
+		r.setExtraSensitiveHeaders([]string{"x-secret-key"})
+		s = r.String()
+		if !strings.Contains(s, "X-Secret-Key: ***") {
+			t.Errorf("custom credential name must render masked once listed, got %q", s)
+		}
+		if !strings.Contains(s, "Content-Type") {
+			t.Errorf("non-sensitive headers must stay visible, got %q", s)
+		}
+	})
 
 	t.Run("nil Result", func(t *testing.T) {
 		var r *Result

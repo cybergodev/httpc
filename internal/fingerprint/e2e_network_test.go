@@ -19,6 +19,8 @@
 package fingerprint_test
 
 import (
+	"strings"
+
 	"encoding/json"
 	"testing"
 	"time"
@@ -58,7 +60,7 @@ func TestPeetWSE2ESafariIOS(t *testing.T) {
 		t.Errorf("h2 hash = %q, want %q (raw=%q)",
 			out.HTTP2.H2FingerprintHash, safariIOSH2Hash, out.HTTP2.H2Fingerprint)
 	}
-	if !contains(out.UserAgent, "Version/26.0") {
+	if !strings.Contains(out.UserAgent, "Version/26.0") {
 		t.Errorf("User-Agent = %q, want Safari's Version/26.0 token", out.UserAgent)
 	}
 
@@ -146,7 +148,7 @@ func TestPeetWSE2EUserAgentCoherence(t *testing.T) {
 	if out.UserAgent == "" || out.UserAgent == "httpc/1.0" {
 		t.Errorf("User-Agent = %q, want the preset's Chrome UA", out.UserAgent)
 	}
-	if !contains(out.UserAgent, "Chrome/155.") {
+	if !strings.Contains(out.UserAgent, "Chrome/155.") {
 		t.Errorf("User-Agent = %q, want a Chrome/155 version string to match the spoofed ClientHello", out.UserAgent)
 	}
 	t.Logf("preset User-Agent: %s", out.UserAgent)
@@ -170,7 +172,7 @@ func TestPeetWSE2EFirefox(t *testing.T) {
 			out.HTTP2.H2FingerprintHash, firefoxH2Hash,
 			out.HTTP2.H2Fingerprint, firefoxH2Print)
 	}
-	if !contains(out.UserAgent, "Firefox/158.") {
+	if !strings.Contains(out.UserAgent, "Firefox/158.") {
 		t.Errorf("User-Agent = %q, want a Firefox/158 version string", out.UserAgent)
 	}
 
@@ -192,22 +194,10 @@ func TestPeetWSE2EChromeIOS(t *testing.T) {
 			out.HTTP2.H2FingerprintHash, safariIOSH2Hash,
 			out.HTTP2.H2Fingerprint, safariIOSH2Print)
 	}
-	if !contains(out.UserAgent, "CriOS/155.") {
+	if !strings.Contains(out.UserAgent, "CriOS/155.") {
 		t.Errorf("User-Agent = %q, want a CriOS/155 string", out.UserAgent)
 	}
 
 	t.Logf("chrome-ios: ja4=%s h2=%s hash=%s ua=%s",
 		out.TLS.JA4, out.HTTP2.H2Fingerprint, out.HTTP2.H2FingerprintHash, out.UserAgent)
-}
-
-// contains reports whether s contains sub.
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && (func() bool {
-		for i := 0; i+len(sub) <= len(s); i++ {
-			if s[i:i+len(sub)] == sub {
-				return true
-			}
-		}
-		return false
-	})()
 }

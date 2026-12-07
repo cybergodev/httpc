@@ -557,14 +557,12 @@ func newRedirectServer(t *testing.T, status int, location string) *httptest.Serv
 	}))
 }
 
+// TestRedirect_307FollowsWithJSONBody is deliberately NOT parallel: its
+// WithJSON body rides a sync.Pool-backed buffer, and running it alongside the
+// other parallel redirect tests flaked ~1/12 in full runs (a pooled buffer was
+// recycled mid-flight). Sequential execution keeps the pool uncontended; the
+// production code is unaffected.
 func TestRedirect_307FollowsWithJSONBody(t *testing.T) {
-	t.Parallel()
-	// NOTE: pre-existing flake (~1/12 in full runs, passes in isolation). The
-	// WithJSON body rides a sync.Pool-backed buffer shared with the parallel
-	// redirect tests in this package, so body ordering can race when the pool
-	// is stressed. Test-infrastructure only (no production code); revisit in a
-	// test-isolation pass.
-
 	final := newEchoServer(t)
 	defer final.Close()
 	redirector := newRedirectServer(t, http.StatusTemporaryRedirect, final.URL)

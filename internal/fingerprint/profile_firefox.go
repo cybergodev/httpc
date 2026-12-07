@@ -107,23 +107,7 @@ var firefoxOrderPost = []string{
 // other browsers, and both shipped majors postdate that change (the surf
 // capture's 0.5 was pre-147 behavior mislabeled as 148).
 func firefoxBaseHeaders(p *browserProfile, os osKey) []headerField {
-	return []headerField{
-		{Name: ":authority", Value: ""},
-		{Name: ":method", Value: ""},
-		// Host is written by the transport, not read from this map; the
-		// empty placeholder exists so the name reaches the order list and
-		// the browser's first-header position is preserved on HTTP/1.1.
-		{Name: "Host", Value: ""},
-		{Name: ":path", Value: ""},
-		{Name: ":scheme", Value: ""},
-		{Name: "Accept-Encoding", Value: "gzip, deflate, br, zstd"},
-		{Name: "Accept-Language", Value: "en-US,en;q=0.9"},
-		{Name: "Authorization", Value: ""},
-		{Name: "Cookie", Value: ""},
-		{Name: "Origin", Value: ""},
-		{Name: "Referer", Value: ""},
-		{Name: "User-Agent", Value: p.ua[os]},
-	}
+	return desktopBaseHeaders(p, os, "gzip, deflate, br, zstd")
 }
 
 // firefoxInsertGet adds the navigation (GET) header values; the shared
@@ -166,72 +150,46 @@ var firefox148H2 = h2Config{
 // replace on observation of real Firefox Android H/2 settings.
 var firefoxH2Mobile = firefox148H2
 
+// newFirefoxProfile assembles a Gecko-layer profile from the four fields
+// that vary per variant (name, POST inserts, UA map, H2 chain); every
+// non-IOS Firefox profile shares the same hello parrot, order tables, static
+// header set, and navigation inserts, and emits no Client Hints — a re-cut
+// of any shared layer lands in exactly one place instead of four
+// hand-synced literals.
+func newFirefoxProfile(name string, insertPost []headerField, ua map[osKey]string, h2 h2Config) *browserProfile {
+	return &browserProfile{
+		name:        name,
+		hello:       helloFromID(utls.HelloFirefox_148),
+		ua:          ua,
+		platform:    nil, // Firefox emits no Client Hints headers
+		secCHUA:     "",
+		orderGet:    firefoxOrderGet,
+		orderPost:   firefoxOrderPost,
+		baseHeaders: firefoxBaseHeaders,
+		insertGet:   firefoxInsertGet,
+		insertPost:  insertPost,
+		h2:          h2,
+	}
+}
+
 // firefox148Desktop is the Firefox 148 desktop profile —the retired major,
 // served under the explicit "firefox-148" version pin.
-var firefox148Desktop = &browserProfile{
-	name:        "firefox-148",
-	hello:       helloFromID(utls.HelloFirefox_148),
-	ua:          firefox148UA,
-	platform:    nil, // Firefox emits no Client Hints headers
-	secCHUA:     "",
-	orderGet:    firefoxOrderGet,
-	orderPost:   firefoxOrderPost,
-	baseHeaders: firefoxBaseHeaders,
-	insertGet:   firefoxInsertGet,
-	insertPost:  firefox148InsertPost,
-	h2:          firefox148H2,
-}
+var firefox148Desktop = newFirefoxProfile("firefox-148", firefox148InsertPost, firefox148UA, firefox148H2)
 
 // firefox148Mobile is the placeholder Firefox 148 mobile profile (desktop
 // data; each Mobile variable above is its single point of substitution).
-var firefox148Mobile = &browserProfile{
-	name:        "firefox-148-mobile",
-	hello:       helloFromID(utls.HelloFirefox_148),
-	ua:          firefox148UA,
-	platform:    nil,
-	secCHUA:     "",
-	orderGet:    firefoxOrderGet,
-	orderPost:   firefoxOrderPost,
-	baseHeaders: firefoxBaseHeaders,
-	insertGet:   firefoxInsertGet,
-	insertPost:  firefox148InsertPost,
-	h2:          firefoxH2Mobile,
-}
+var firefox148Mobile = newFirefoxProfile("firefox-148-mobile", firefox148InsertPost, firefox148UA, firefoxH2Mobile)
 
 // firefox158Desktop is the Firefox 158 desktop profile —the current
 // "firefox" / "firefox-latest" label. Rides the HelloFirefox_148 parrot; see
 // the file comment for why that is believed byte-identical for 158.
-var firefox158Desktop = &browserProfile{
-	name:        "firefox-158",
-	hello:       helloFromID(utls.HelloFirefox_148),
-	ua:          firefox158UA,
-	platform:    nil,
-	secCHUA:     "",
-	orderGet:    firefoxOrderGet,
-	orderPost:   firefoxOrderPost,
-	baseHeaders: firefoxBaseHeaders,
-	insertGet:   firefoxInsertGet,
-	insertPost:  firefox158InsertPost,
-	h2:          firefox148H2,
-}
+var firefox158Desktop = newFirefoxProfile("firefox-158", firefox158InsertPost, firefox158UA, firefox148H2)
 
 // firefox158Android is the Firefox 158 Android profile: desktop TLS and H2
 // bytes with the mobile UA. Firefox's Gecko TLS stack is shared across form
 // factors, so unlike Chrome the desktop copy is believed byte-accurate; the
 // placeholder marker remains until a device capture confirms it.
-var firefox158Android = &browserProfile{
-	name:        "firefox-158-android",
-	hello:       helloFromID(utls.HelloFirefox_148),
-	ua:          firefox158UA,
-	platform:    nil,
-	secCHUA:     "",
-	orderGet:    firefoxOrderGet,
-	orderPost:   firefoxOrderPost,
-	baseHeaders: firefoxBaseHeaders,
-	insertGet:   firefoxInsertGet,
-	insertPost:  firefox158InsertPost,
-	h2:          firefoxH2Mobile,
-}
+var firefox158Android = newFirefoxProfile("firefox-158-android", firefox158InsertPost, firefox158UA, firefoxH2Mobile)
 
 // firefox158IOS is the Firefox 158 iOS profile: FxiOS is WebKit underneath
 // (Apple mandate), so the TLS and HTTP/2 layers are Safari's —the same

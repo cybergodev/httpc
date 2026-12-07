@@ -399,6 +399,14 @@ func TestGetProxyFunc_ConcurrentAccess(t *testing.T) {
 // shouldUseProxy — NO_PROXY matching
 // ---------------------------------------------------------------------------
 
+// shouldUseProxy is the parse-and-match convenience form of
+// shouldUseProxyList (tests, one-off checks). Kept beside its callers:
+// production code has no use for a re-parse-per-call form — per-request
+// callers parse once at detection time (detectFromEnvironment / detectWindows).
+func shouldUseProxy(host, port, noProxy string) bool {
+	return shouldUseProxyList(host, port, parseBypassList(noProxy))
+}
+
 func TestShouldUseProxy(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -3,7 +3,6 @@ package engine
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -310,83 +309,6 @@ func TestSanitizeCookieNameValue(t *testing.T) {
 
 // TestPooledStringsReader_NoReleaseOnEOF moved to pooled_readers_test.go with
 // the other pooled reader/wrapper release-discipline coverage.
-
-// TestBuild_MultipartCRLFInjectionRejected verifies that control characters
-// in multipart field names, filenames, and per-file Content-Types are
-// rejected at the encoding sink. *FormData is a public struct constructible
-// without going through WithFile's validation, and mime/multipart.Writer
-// writes Content-Disposition values verbatim — CRLF in a token would inject
-// arbitrary MIME headers/parts into the outgoing body.
-func TestBuild_MultipartCRLFInjectionRejected(t *testing.T) {
-	tests := []struct {
-		name    string
-		fields  map[string]string
-		files   map[string]*fileDataHelper
-		wantErr bool
-	}{
-		{
-			name:    "CRLF in field name",
-			fields:  map[string]string{"field\r\nX-Injected: 1": "v"},
-			wantErr: true,
-		},
-		{
-			name:   "CRLF in field value is legal (part body, not a header)",
-			fields: map[string]string{"note": "line1\r\nline2"},
-			files:  map[string]*fileDataHelper{},
-		},
-		{
-			name:    "CRLF in filename",
-			files:   map[string]*fileDataHelper{"f": {Filename: "a\"\r\nX-Injected: 1\r\n.txt", Content: []byte("x")}},
-			wantErr: true,
-		},
-		{
-			name:    "CRLF in file field name",
-			files:   map[string]*fileDataHelper{"f\r\nX-Injected: 1": {Filename: "a.txt", Content: []byte("x")}},
-			wantErr: true,
-		},
-		{
-			name:    "CRLF in file Content-Type",
-			files:   map[string]*fileDataHelper{"f": {Filename: "a.txt", Content: []byte("x"), ContentType: "text/plain\r\nX-Injected: 1"}},
-			wantErr: true,
-		},
-		{
-			name:    "NUL in filename",
-			files:   map[string]*fileDataHelper{"f": {Filename: "a\x00.txt", Content: []byte("x")}},
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var fields map[string]string
-			if tt.fields != nil {
-				fields = tt.fields
-			}
-			formData := formDataHelper(fields, tt.files)
-			req := testRequestBuilder().
-				Method("POST").
-				URL("https://api.example.com/upload").
-				Context(context.Background()).
-				Body(formData).
-				Build()
-
-			httpReq, err := newRequestProcessor(&Config{Timeout: 30 * time.Second}).Build(req)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("Build() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if err == nil {
-				bodyBytes, readErr := io.ReadAll(httpReq.Body)
-				if readErr != nil {
-					t.Fatalf("read body: %v", readErr)
-				}
-				if strings.Contains(string(bodyBytes), "X-Injected") {
-					t.Fatalf("injection leaked into multipart body:\n%s", bodyBytes)
-				}
-			}
-		})
-	}
-}
-
 // TestRequest_SetHeadersAndQueryParams_Nil pins the nil-input contract of the
 // pooled-map setters: a nil map must clear the field (not allocate a pooled
 // map), and a non-nil map must be COPIED so the caller's map can never leak
@@ -779,7 +701,7 @@ func TestURLCache_EvictOldest(t *testing.T) {
 // on Request (OnRequestMutator/OnResponseMutator/SetOnRequestMutator/
 // SetOnResponseMutator). These methods are the sole path through which the
 // public facade installs callbacks without naming *engine.Request (see
-// types.RequestCallbackSetter and public_options.go), so they were previously
+// types.RequestCallbackSetter and public_options_request.go), so they were previously
 // 0%-covered despite being part of the exported contract.
 func TestRequest_MutatorAdapter(t *testing.T) {
 	t.Run("OnRequestMutator nil when unset", func(t *testing.T) {
@@ -892,86 +814,99 @@ func TestRequest_MutatorAdapter(t *testing.T) {
 	})
 }
 
-// TestRebuildBufferedMultipart pins the lazy 307/308 replay helper for
-// buffered multipart bodies: an unchanged FormData replays the SAME bytes
-// with the SAME boundary, and a mutated form whose size drifted fails the
-// replay (net/http carries the original Content-Length across the hop, so a
-// size-mismatched body would corrupt the redirected request).
-func TestRebuildBufferedMultipart(t *testing.T) {
-	t.Parallel()
+// TestRequestApply_EdgeCases pins Apply's optional-field forwarding that the
+// plain-fresh-dst table cannot reach: pooled-map RECYCLING on a dst that
+// already holds maps (no orphaning across a repeated Apply), the
+// retryNonIdempotent pointer forwarding, the sanitized-URL and callback
+// forwarding arms, the nil-pointer negative arms (dst keeps its own values),
+// and SetAuthFuncMutator's nil-clearing arm.
+func TestRequestApply_EdgeCases(t *testing.T) {
+	t.Run("dst pooled maps are recycled, not orphaned", func(t *testing.T) {
+		dst := AcquireRequest()
+		defer ReleaseRequest(dst)
+		dst.SetHeader("X-Old", "1")
+		dst.EnsureQueryParams()["old"] = "1"
 
-	fd := &types.FormData{
-		Fields: map[string]string{"note": "hello"},
-		Files: map[string]*types.FileData{
-			"file": {Filename: "a.txt", Content: []byte("file-content")},
-		},
-	}
+		src := AcquireRequest()
+		defer ReleaseRequest(src)
+		src.SetHeader("X-New", "2")
+		src.SetQueryParams(map[string]any{"new": "2"})
 
-	// Serialize once via the production Build sink to obtain the reference
-	// bytes and boundary.
-	var ref bytes.Buffer
-	first := true
-	if err := writeBufferedMultipartParts(&ref, fd, "testboundary", &first); err != nil {
-		t.Fatalf("writeBufferedMultipartParts: %v", err)
-	}
-	ref.WriteString("\r\n--testboundary--\r\n")
-	wantLen := ref.Len()
+		dst.Apply(src)
 
-	rc, err := rebuildBufferedMultipart(fd, "testboundary", wantLen)
-	if err != nil {
-		t.Fatalf("rebuildBufferedMultipart: %v", err)
-	}
-	got, err := io.ReadAll(rc)
-	if err != nil {
-		t.Fatalf("read replay: %v", err)
-	}
-	_ = rc.Close() // recycles the pooled buffer
-	if !bytes.Equal(got, ref.Bytes()) {
-		t.Errorf("replay bytes differ for unchanged FormData:\n got: %q\nwant: %q", got, ref.Bytes())
-	}
+		if dst.Headers()["X-New"] != "2" || dst.Headers()["X-Old"] != "" {
+			t.Errorf("headers after Apply = %v, want only X-New", dst.Headers())
+		}
+		if dst.QueryParams()["new"] != "2" {
+			t.Errorf("query params after Apply = %v, want only new", dst.QueryParams())
+		}
+		// Ownership transfer leaves src detached.
+		if src.Headers() != nil || src.QueryParams() != nil {
+			t.Errorf("src maps not detached: %v %v", src.Headers(), src.QueryParams())
+		}
+	})
 
-	// Mutating the form changes its size; the replay must fail instead of
-	// sending a body that no longer matches the original Content-Length.
-	fd.Fields["note"] = "hello-mutated-and-longer"
-	if rc, err := rebuildBufferedMultipart(fd, "testboundary", wantLen); err == nil {
-		_ = rc.Close()
-		t.Fatal("expected length-guard error for mutated FormData, got nil")
-	}
-}
+	t.Run("retryNonIdempotent pointer forwarding", func(t *testing.T) {
+		dst := AcquireRequest()
+		defer ReleaseRequest(dst)
+		if dst.RetryNonIdempotent() != nil {
+			t.Fatal("fresh dst must have nil retryNonIdempotent")
+		}
+		allow := true
+		src := AcquireRequest()
+		defer ReleaseRequest(src)
+		src.SetRetryNonIdempotent(&allow)
 
-// TestRebuildJSONBody pins the lazy 307/308 replay helper for JSON bodies:
-// an unchanged value re-encodes byte-identically (trailing newline trimmed,
-// matching Build), and a value whose encoding length drifted fails the
-// replay instead of corrupting the redirected request's Content-Length.
-func TestRebuildJSONBody(t *testing.T) {
-	t.Parallel()
+		dst.Apply(src)
+		got := dst.RetryNonIdempotent()
+		if got == nil || !*got {
+			t.Errorf("dst.RetryNonIdempotent() = %v, want &true", got)
+		}
+	})
 
-	v := map[string]any{"k": "value", "n": 42}
-	var ref bytes.Buffer
-	if err := json.NewEncoder(&ref).Encode(v); err != nil {
-		t.Fatalf("reference encode: %v", err)
-	}
-	refBytes := ref.Bytes()
-	if b := refBytes; len(b) > 0 && b[len(b)-1] == '\n' {
-		refBytes = b[:len(b)-1]
-	}
-	wantLen := len(refBytes)
+	t.Run("sanitized URL forwarding", func(t *testing.T) {
+		dst := AcquireRequest()
+		defer ReleaseRequest(dst)
+		src := AcquireRequest()
+		defer ReleaseRequest(src)
+		src.SetSanitizedURL("https://***@example.com/x")
 
-	rc, err := rebuildJSONBody(v, wantLen)
-	if err != nil {
-		t.Fatalf("rebuildJSONBody: %v", err)
-	}
-	got, err := io.ReadAll(rc)
-	if err != nil {
-		t.Fatalf("read replay: %v", err)
-	}
-	_ = rc.Close()
-	if !bytes.Equal(got, refBytes) {
-		t.Errorf("replay bytes differ for unchanged value:\n got: %s\nwant: %s", got, refBytes)
-	}
+		dst.Apply(src)
+		if dst.SanitizedURL() != "https://***@example.com/x" {
+			t.Errorf("dst.SanitizedURL() = %q, want the forwarded value", dst.SanitizedURL())
+		}
+	})
 
-	if rc, err := rebuildJSONBody(map[string]any{"k": "a-much-longer-value"}, wantLen); err == nil {
-		_ = rc.Close()
-		t.Fatal("expected length-guard error for size-drifted value, got nil")
-	}
+	t.Run("nil optional pointers keep dst defaults", func(t *testing.T) {
+		dst := AcquireRequest()
+		defer ReleaseRequest(dst)
+		allow := false
+		dst.SetAllowPrivateIPs(&allow)
+		cb := func(*Request) error { return nil }
+		dst.SetOnRequest(cb)
+
+		src := AcquireRequest()
+		defer ReleaseRequest(src)
+		dst.Apply(src)
+
+		if got := dst.AllowPrivateIPs(); got == nil || *got != false {
+			t.Errorf("dst.AllowPrivateIPs() = %v, want dst's own &false preserved", got)
+		}
+		if dst.OnRequest() == nil {
+			t.Error("dst.OnRequest() must stay dst's own callback when src's is nil")
+		}
+	})
+
+	t.Run("SetAuthFuncMutator(nil) clears the hook", func(t *testing.T) {
+		r := AcquireRequest()
+		defer ReleaseRequest(r)
+		r.SetAuthFuncMutator(func(types.RequestMutator) error { return nil })
+		if r.AuthFunc() == nil {
+			t.Fatal("mutator adapter must set authFunc")
+		}
+		r.SetAuthFuncMutator(nil)
+		if r.AuthFunc() != nil {
+			t.Error("SetAuthFuncMutator(nil) must clear authFunc")
+		}
+	})
 }

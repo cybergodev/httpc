@@ -182,18 +182,6 @@ func TestPanicSafety(t *testing.T) {
 		name string
 		fn   func()
 	}{
-		{"NilConfig", func() {
-			client, err := New(DefaultConfig())
-			if err != nil {
-				t.Errorf("New(DefaultConfig()) should succeed with defaults, got error: %v", err)
-			}
-			if client == nil {
-				t.Error("New(DefaultConfig()) should return a valid client")
-			}
-			if client != nil {
-				_ = client.Close()
-			}
-		}},
 		{"NilBody", func() {
 			cfg := testConfig()
 			client, err := New(cfg)
@@ -228,12 +216,6 @@ func TestPanicSafety(t *testing.T) {
 				t.Error("Expected error from recovered panic")
 			}
 		}},
-		{"DomainClientInvalidURL", func() {
-			_, err := NewDomain("not a url", DefaultConfig())
-			if err == nil {
-				t.Error("Expected error for invalid base URL")
-			}
-		}},
 		{"SessionManagerNilInput", func() {
 			session, err := NewSessionManagerDefault()
 			if err != nil {
@@ -264,24 +246,6 @@ func TestPanicSafety(t *testing.T) {
 			}))
 			if err == nil {
 				t.Error("Expected failing RequestOption to surface as a request error")
-			}
-		}},
-		{"ConcurrentAccess", func() {
-			cfg := testConfig()
-			client, err := New(cfg)
-			if err != nil {
-				return
-			}
-			defer func() { _ = client.Close() }()
-			done := make(chan bool, 10)
-			for i := 0; i < 10; i++ {
-				go func() {
-					_, _ = client.Get(server.URL)
-					done <- true
-				}()
-			}
-			for i := 0; i < 10; i++ {
-				<-done
 			}
 		}},
 		// SEC-003: the default safety net must convert panics to errors even when

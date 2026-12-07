@@ -215,6 +215,23 @@ resp, err := client.Get(url,
 )
 ```
 
+### Repeated Query Keys
+
+`WithQuery`/`WithQueryMap` hold one value per key. For keys that repeat
+(`?tag=a&tag=b`), use `WithQueryValues` with `url.Values` semantics:
+
+```go
+resp, err := client.Get(url,
+    httpc.WithQuery("category", "books"),
+    httpc.WithQueryValues(url.Values{
+        "tag": []string{"go", "http"},
+    }),
+)
+```
+
+Values validate with the same rules as `WithQuery` (key charset, per-element
+value length) and merge with entries already set for the same key.
+
 ## Request Body
 
 ### JSON Body
@@ -388,6 +405,13 @@ result, err := httpc.Post("https://example.com/upload",
 )
 ```
 
+> **Ownership:** an `io.Reader` body is consumed and closed by the client,
+> matching net/http semantics for request bodies. On a retry-enabled request
+> the engine buffers it in memory (capped by `Retry.MaxRetryBodySize`,
+> default 8MB) before the first send; larger streams fail fast as a
+> validation error — pass `[]byte` or `*bytes.Reader` to retain a reusable,
+> size-known body.
+>
 > **Security:** when `Security.MaxRequestBodySize > 0`, `io.Reader` bodies are
 > enforced at send time by a counting reader that aborts the transfer once the
 > limit is crossed (the pre-send validator can only size known body types).
@@ -751,6 +775,7 @@ result, err = client.Post(url, httpc.WithBody(data, httpc.BodyMultipart))
 | `WithBasicAuth(u, p)`            | Basic auth           | `WithBasicAuth("user", "pass")`         |
 | `WithQuery(key, value)`          | Add query param      | `WithQuery("page", 1)`                  |
 | `WithQueryMap(params)`           | Add multiple params  | `WithQueryMap(map[string]any{...})`     |
+| `WithQueryValues(values)`        | Add params with repeated keys | `WithQueryValues(url.Values{"tag": []string{"a","b"}})` |
 | `WithJSON(data)`                 | JSON body            | `WithJSON(struct{...})`                 |
 | `WithXML(data)`                  | XML body             | `WithXML(struct{...})`                  |
 | `WithForm(data)`                 | Form data            | `WithForm(map[string]string{...})`      |

@@ -435,9 +435,10 @@ client, err := httpc.New(config)
 | `Connection.ProxyRotatePerRequest` | `bool`          | false   | Close idle connections before each request so the transport re-evaluates the proxy pool, guaranteeing per-request rotation (adds overhead: no connection reuse). Requires ProxyPool; no effect with ProxyURL |
 | `Connection.EnableHTTP2`           | `bool`          | true    | Enable HTTP/2                                |
 | `Connection.EnableCookies`         | `bool`          | false   | Enable automatic cookie jar                  |
-| `Connection.PublicSuffixList`      | `cookiejar.PublicSuffixList` | nil | Public-suffix database for the cookie jar (recommended: `golang.org/x/net/publicsuffix.List`); without one the jar accepts cookies on public suffixes (supercookies). Zero-dependency field — the type is the stdlib interface. `SecureConfig()` wires `publicsuffix.List` for you (and enables cookies) |
+| `Connection.PublicSuffixList`      | `cookiejar.PublicSuffixList` | nil | Public-suffix database for the cookie jar (recommended: `golang.org/x/net/publicsuffix.List`); without one the jar accepts cookies on public suffixes (supercookies). Zero-dependency field — the type is the stdlib interface. The cookie-enabled presets (`SecureConfig()`, `PerformanceConfig()`) wire `publicsuffix.List` for you |
 | `Connection.EnableDoH`             | `bool`          | false   | Enable DNS-over-HTTPS resolution             |
 | `Connection.DoHCacheTTL`           | `time.Duration` | 5m      | DoH DNS cache TTL                            |
+| `Connection.DoHFailClosed`         | `bool`          | false   | When every DoH provider fails: false (default) falls back to the system resolver — with a one-time stderr warning when the degradation actually runs; true returns the joined provider errors and never consults the OS resolver (a network-level blocker can otherwise force plaintext DNS). No effect when `EnableDoH` is false |
 | `Connection.MaxResponseHeaderBytes`| `int64`         | 0       | Max server response header size (0 = Go stdlib default 1MB) |
 
 ### Security
@@ -468,6 +469,7 @@ client, err := httpc.New(config)
 | `Security.CertificatePinner`    | `CertificatePinner` | nil | Certificate pinning for MITM defense (see `NewSPKIHashPinner`, `NewPublicKeyPinner`) |
 | `Security.TLSFingerprint`       | `string`      | ""      | Browser TLS-fingerprint preset (e.g. `chrome-latest`, `firefox-windows`); replaces the transport with a browser emulation — see the README section "Browser Transport Fingerprinting" |
 | `Security.TLSFingerprintDisableSessionTickets` | `bool` | false | Force a full TLS handshake on every fingerprinted connection (Chrome profiles resume sessions by default) |
+| `Security.DisableRedirectOriginRefererRewrite` | `bool` | false | Opt out of the browser-fetch redirect rewrite on the fingerprint path: by default a cross-origin hop sets `Origin: null` and recomputes `Referer` under the declared `Referrer-Policy` (same-origin hops and first hops keep their bytes); true restores the byte-for-byte inheritance of earlier releases |
 
 **Note:** URL and header validation are enabled by default for security.
 
@@ -482,7 +484,7 @@ client, err := httpc.New(config)
 | `Retry.BackoffFactor`    | `float64`       | 2.0     | Exponential backoff factor |
 | `Retry.EnableJitter`     | `bool`          | true    | Enable jitter in retry delay |
 | `Retry.MaxRetryDelay`    | `time.Duration` | 30s     | Cap on maximum delay between retries |
-| `Retry.MaxRetryBodySize` | `int64`         | 100 MB  | Cap on the retry pre-buffer of `io.Reader` bodies in bytes (0 = 100MB default); a body exceeding the cap fails before the first attempt |
+| `Retry.MaxRetryBodySize` | `int64`         | 8 MB    | Cap on the retry pre-buffer of `io.Reader` bodies in bytes (0 = 8MB default); a body exceeding the cap fails before the first attempt. Ownership: an `io.Reader` body is consumed and closed by the engine (net/http semantics); pass `[]byte`/`*bytes.Reader` to retain reuse |
 | `Retry.RetryNonIdempotent` | `bool`        | false   | Retry non-idempotent methods (POST/PATCH/custom) — see note below |
 | `Retry.CustomPolicy`     | `RetryPolicy`   | nil     | Custom retry logic override |
 
@@ -505,6 +507,12 @@ headers. Redirect policy lives under Security (see the Security table above).
 |------------------------------|---------------------|-------------|----------------------------------|
 | `Defaults.UserAgent`         | `string`            | "httpc/1.0" | User-Agent header                |
 | `Defaults.Headers`           | `map[string]string` | empty map (initialized) | Default headers for all requests |
+
+### Top-Level (Routing Cache)
+
+| Field                        | Type                | Default     | Description                      |
+|------------------------------|---------------------|-------------|----------------------------------|
+| `MaxRoutedClients`           | `int`               | 0 (→ 64)    | Capacity of the package-level routed-client cache (`WithProxy` / `WithSystemProxy` / `WithTLSFingerprint` clients created by package-level calls). Eviction is FIFO without Close (in-flight requests keep working; idle connections drain via the idle timeout) — call `CloseRoutedClients()` for deterministic shutdown. Zero leaves the current cap unchanged; any `New`/`NewDomain` with a non-zero value adopts it (last explicit value wins). Default when never set: `DefaultMaxRoutedClients` (64) |
 
 ## Best Practices
 

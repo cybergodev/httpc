@@ -29,15 +29,17 @@ type CookieSecurityConfig struct {
 
 	// AllowSameSiteNone allows SameSite=None attribute.
 	// This is useful for cross-site cookies but reduces security.
-	// If false, cookies with SameSite=None are rejected regardless of
-	// RequireSameSite (even an explicit RequireSameSite: "None" is refused —
+	// If false, cookies with SameSite=None are rejected regardless of RequireSameSite
+	// (even an explicit RequireSameSite: "None" is refused —
 	// opt in via this flag instead).
 	// Recommended: false for high-security applications.
 	AllowSameSiteNone bool
 
-	// RequireSecureForSameSiteNone requires the Secure attribute when
-	// SameSite=None. Modern browsers reject SameSite=None without Secure,
-	// so this catches misconfigured cookies early. Default: true.
+	// RequireSecureForSameSiteNone requires the Secure attribute when SameSite=None.
+	// Modern browsers reject SameSite=None without Secure,
+	// so this catches misconfigured cookies early.
+	// The zero value disables the check; DefaultCookieSecurityConfig sets it to true
+	// (recommended).
 	RequireSecureForSameSiteNone bool
 }
 
@@ -90,12 +92,12 @@ func isSameSiteNone(sameSite http.SameSite) bool {
 // Returns an error if the cookie does not meet the security requirements.
 // This is the standard validation for general use.
 //
-// SECURITY: a nil config is a caller error, not "no requirements" — a
-// security gate must not silently pass open. Callers that want optional
-// enforcement nil-check the config themselves before calling (as every
-// in-repo caller does: SessionManager.validateCookieSecurity,
-// httpc.WithSecureCookie). The zero-value CookieSecurityConfig (non-nil, all
-// flags false) is the legitimate "no requirements" policy.
+// SECURITY: a nil config is a caller error, not "no requirements" —
+// a security gate must not silently pass open.
+// Callers that want optional enforcement nil-check the config themselves before calling
+// (as every in-repo caller does: SessionManager.validateCookieSecurity, httpc.WithSecureCookie).
+// The zero-value CookieSecurityConfig (non-nil, all flags false)
+// is the legitimate "no requirements" policy.
 func ValidateCookieSecurity(cookie *http.Cookie, config *CookieSecurityConfig) error {
 	if cookie == nil {
 		return fmt.Errorf("cookie is nil")

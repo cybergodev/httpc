@@ -15,9 +15,13 @@ import (
 	"github.com/cybergodev/httpc/internal/validation"
 )
 
+// readWindowsProxySettings is the seam tests replace to drive detectPlatform's
+// arms without touching the real registry (defaults to getWindowsProxySettings).
+var readWindowsProxySettings = getWindowsProxySettings
+
 // detectPlatform reads proxy settings from Windows registry/system settings
 func (d *Detector) detectPlatform() func(*http.Request) (*url.URL, error) {
-	proxyServer, proxyOverride, proxyEnable, err := getWindowsProxySettings()
+	proxyServer, proxyOverride, proxyEnable, err := readWindowsProxySettings()
 	if err != nil {
 		return nil
 	}
@@ -90,7 +94,11 @@ func getWindowsProxySettings() (proxyServer, proxyOverride string, proxyEnable b
 		&dataSize,
 	)
 
-	if err == nil && dataSize == 4 {
+	// dataType must be REG_DWORD, not just 4 bytes long: a value corrupted
+	// into a 4-byte REG_SZ would otherwise be read as a little-endian
+	// integer and misjudge the enable flag (a first byte like '0'/'1'
+	// decodes to a nonzero uint32).
+	if err == nil && dataSize == 4 && dataType == syscall.REG_DWORD {
 		var enableValue uint32
 		err = syscall.RegQueryValueEx(
 			hKey,
@@ -100,7 +108,10 @@ func getWindowsProxySettings() (proxyServer, proxyOverride string, proxyEnable b
 			(*byte)(unsafe.Pointer(&enableValue)),
 			&dataSize,
 		)
-		if err == nil {
+		// Re-check the type on the SECOND read too: a value flipped to a
+		// non-DWORD type between the two queries would otherwise still be
+		// consumed as an integer.
+		if err == nil && dataType == syscall.REG_DWORD {
 			proxyEnable = enableValue != 0
 		}
 	}

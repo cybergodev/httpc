@@ -44,8 +44,8 @@ type Request struct {
 	Headers map[string]string
 	Body    any
 	// AllowPrivateIPs carries a per-request override of the client's SSRF policy.
-	// A non-nil value overrides the Validator's configured AllowPrivateIPs for this
-	// request only. nil means "use the client-level policy".
+	// A non-nil value overrides the Validator's configured AllowPrivateIPs for this request only.
+	// nil means "use the client-level policy".
 	AllowPrivateIPs *bool
 }
 

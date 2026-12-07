@@ -352,3 +352,37 @@ func TestWithAuthFunc_NilAndError(t *testing.T) {
 		t.Errorf("hook error must propagate, got %v", err)
 	}
 }
+
+// TestParseWWWAuthenticate_EmptyAndDigestless pins the empty-input edges:
+// an empty header value errors, and a header carrying only a non-Digest
+// scheme errors the same way (no Digest challenge found).
+func TestParseWWWAuthenticate_EmptyAndDigestless(t *testing.T) {
+	for _, in := range []string{"", "Basic realm=\"x\"", "Bearer"} {
+		if _, err := ParseWWWAuthenticate(in); err == nil {
+			t.Errorf("ParseWWWAuthenticate(%q) = nil error, want a no-Digest-challenge error", in)
+		}
+	}
+}
+
+// TestBuildDigestAuthorization_ZeroNCAndEmptyCnonce pins the counter/nonce
+// edges: nc=0 renders as the RFC-mandated zero-padded 8-hex form ("00000000"),
+// and an empty cnonce is accepted and emitted verbatim (the documented error
+// list covers algorithm/realm/nonce/username/uri/qop only — callers generate
+// the cnonce, so its content is not re-validated here).
+func TestBuildDigestAuthorization_ZeroNCAndEmptyCnonce(t *testing.T) {
+	got, err := BuildDigestAuthorization(rfcChallenge(), rfcUser, rfcPass, "GET", rfcURI, rfcCNonce, 0)
+	if err != nil {
+		t.Fatalf("nc=0 must be legal: %v", err)
+	}
+	if !strings.Contains(got, `nc=00000000`) {
+		t.Errorf("nc=0 rendered as %q, want nc=\"00000000\"", got)
+	}
+
+	got, err = BuildDigestAuthorization(rfcChallenge(), rfcUser, rfcPass, "GET", rfcURI, "", 1)
+	if err != nil {
+		t.Fatalf("empty cnonce is accepted by contract: %v", err)
+	}
+	if !strings.Contains(got, `cnonce=""`) {
+		t.Errorf("empty cnonce rendered as %q, want cnonce=\"\"", got)
+	}
+}

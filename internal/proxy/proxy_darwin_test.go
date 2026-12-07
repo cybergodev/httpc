@@ -38,3 +38,32 @@ func TestMatchBypassCIDR_BareIPCanonicalization(t *testing.T) {
 		t.Error("IPv6 CIDR bypass entry must still match")
 	}
 }
+
+// TestParseNetworkSetupOutput_PortValidation pins the darwin path's parse-time
+// rejection of corrupt service ports (alignment with the shared
+// validation.ParseSystemProxyURL the environment and Windows paths use):
+// out-of-range and zero ports yield no proxy instead of one that fails only
+// at dial time. A well-formed host:port still parses to its http URL, with
+// IPv6 servers bracketed by JoinHostPort.
+func TestParseNetworkSetupOutput_PortValidation(t *testing.T) {
+	d := &Detector{}
+
+	if got := d.parseNetworkSetupOutput("Enabled: Yes\nServer: 10.0.0.1\nPort: 70000\n"); got != nil {
+		t.Errorf("port 70000 = %v, want nil (out of range)", got)
+	}
+	if got := d.parseNetworkSetupOutput("Enabled: Yes\nServer: 10.0.0.1\nPort: -1\n"); got != nil {
+		t.Errorf("port -1 = %v, want nil", got)
+	}
+	if got := d.parseNetworkSetupOutput("Enabled: Yes\nServer: 10.0.0.1\nPort: 0\n"); got != nil {
+		t.Errorf("port 0 = %v, want nil", got)
+	}
+	if got := d.parseNetworkSetupOutput("Enabled: No\nServer: 10.0.0.1\nPort: 8080\n"); got != nil {
+		t.Errorf("disabled service = %v, want nil", got)
+	}
+	if got := d.parseNetworkSetupOutput("Enabled: Yes\nServer: 10.0.0.1\nPort: 8080\n"); got == nil || got.String() != "http://10.0.0.1:8080" {
+		t.Errorf("port 8080 = %v, want http://10.0.0.1:8080", got)
+	}
+	if got := d.parseNetworkSetupOutput("Enabled: Yes\nServer: fe80::1\nPort: 8080\n"); got == nil || got.Host != "[fe80::1]:8080" {
+		t.Errorf("IPv6 server = %v, want host [fe80::1]:8080", got)
+	}
+}

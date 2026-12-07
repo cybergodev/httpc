@@ -13,12 +13,12 @@ import (
 	"golang.org/x/net/idna"
 )
 
-// IsBenchmarkIP reports whether ip falls inside 198.18.0.0/15 (RFC 2544
-// benchmarking range). Clash/Surge-style proxy tools allocate their fake-IP
-// pool there, which is why the SSRF filter allows it by default; hosts that
-// do not run such a tool should treat the range as reserved
-// (Security.BlockBenchmarkRange) — in enterprise networks 198.18.0.0/15 can
-// be real internal infrastructure that would otherwise bypass SSRF filtering.
+// IsBenchmarkIP reports whether ip falls inside 198.18.0.0/15
+// (RFC 2544 benchmarking range). Clash/Surge-style proxy tools allocate their fake-IP pool there,
+// which is why the SSRF filter allows it by default;
+// hosts that do not run such a tool should treat the range as reserved (Security.BlockBenchmarkRange) —
+// in enterprise networks 198.18.0.0/15 can be real internal infrastructure,
+// which would otherwise bypass SSRF filtering.
 func IsBenchmarkIP(ip net.IP) bool {
 	if ip4 := ip.To4(); ip4 != nil {
 		return ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)
@@ -160,6 +160,7 @@ func isIPExempted(ip net.IP, nets []*net.IPNet) bool {
 // ValidateIPWithExemptions checks if an IP is allowed, considering exempt CIDR ranges.
 // IPs that are private/reserved but match an exempt CIDR are allowed.
 // blockBenchmark additionally blocks 198.18.0.0/15 (see IsBenchmarkIP).
+// Returns an error when ip is private/reserved and not exempted.
 func ValidateIPWithExemptions(ip net.IP, exemptNets []*net.IPNet, blockBenchmark bool) error {
 	if isPrivateOrReservedIP(ip, blockBenchmark) && !isIPExempted(ip, exemptNets) {
 		return fmt.Errorf("blocked IP address")
@@ -167,22 +168,19 @@ func ValidateIPWithExemptions(ip net.IP, exemptNets []*net.IPNet, blockBenchmark
 	return nil
 }
 
-// ResolveFilteredIPs is the single implementation of the SSRF
-// resolve-and-filter rule, shared by every enforcement layer: the standard
-// dial path and the proxied-target pre-check (internal/connection/pool.go),
-// the fingerprint pre-flight (internal/fingerprint/ssrf.go), and the
-// fingerprint validating dialer (internal/fingerprint/directdial.go). The
-// four hand-maintained copies it replaced had already drifted in timeout
-// derivation and error text; a filter-rule change now applies everywhere at
-// once.
+// ResolveFilteredIPs is the single implementation of the SSRF resolve-and-filter rule,
+// shared by every enforcement layer: the standard dial path and the proxied-target pre-check
+// (internal/connection/pool.go), the fingerprint pre-flight (internal/fingerprint/ssrf.go),
+// and the fingerprint validating dialer (internal/fingerprint/directdial.go).
+// A filter-rule change applies everywhere at once.
 //
-// It resolves host via lookup (nil means net.DefaultResolver; tests
-// substitute a seam) under the shared DNS timeout policy — capped at 10s,
-// tightened to dialTimeout when dialTimeout is positive and smaller — and
-// returns the resolved IPs that survive FilterAllowedIPs. Resolution errors
-// are returned unwrapped so each layer keeps its own error prefix; an empty
-// allowed set is NOT an error here (each layer reports it with its own
-// message, some after further processing the IPs).
+// It resolves host via lookup (nil means net.DefaultResolver; tests substitute a seam)
+// under the shared DNS timeout policy — capped at 10s,
+// tightened to dialTimeout when dialTimeout is positive and smaller —
+// and returns the resolved IPs that survive FilterAllowedIPs.
+// Resolution errors are returned unwrapped so each layer keeps its own error prefix;
+// an empty allowed set is NOT an error here
+// (each layer reports it with its own message, some after further processing the IPs).
 func ResolveFilteredIPs(ctx context.Context, host string, exemptNets []*net.IPNet, blockBenchmark bool, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error)) ([]net.IP, error) {
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupIPAddr
@@ -207,25 +205,67 @@ func ResolveFilteredIPs(ctx context.Context, host string, exemptNets []*net.IPNe
 	return FilterAllowedIPs(ips, exemptNets, blockBenchmark), nil
 }
 
-// ValidatedCandidates turns "host:port" into SSRF-validated "ip:port" dial
-// candidates: an IP literal validates directly (no DNS, no rebinding
-// window); a hostname resolves once through the shared resolve-and-filter
-// rule (ResolveFilteredIPs) and every allowed address becomes a candidate so
-// callers can fail over IPv6→IPv4. Single owner of the split → validate →
-// candidate-join sequence the standard dialer, its DoH variant, and the
-// fingerprint validating dialer previously maintained as three hand-synced
-// copies — copies that had already drifted (the pool assumed port 443 for
-// addresses without a port; the fingerprint path failed closed).
+// ValidateResolvedHost is the single owner of the proxied-target SSRF
+// sequence: IDN-fold the host like net/http does at dial time, reject an
+// empty host, validate an IP literal directly (no DNS, no rebinding window),
+// and for a hostname run the shared resolve-and-filter rule
+// (ResolveFilteredIPs, fronted by the opt-in cache) under the shared DNS
+// timeout policy, rejecting a host whose every resolved address is blocked.
+// It replaces the two hand-synced copies of the sequence — the standard
+// path's validateProxiedTarget (internal/connection/pool.go) and the
+// fingerprint pre-flight (internal/fingerprint/ssrf.go) — so a change to the
+// sequence now applies to both at once; the RULES it calls live here too.
 //
-// Fail-closed: an address without a port is an error. Guessing a port would
-// dial the wrong service; both httpc dial paths receive host:port from the
-// transport, so a portless address is a caller bug worth an error, not a
-// silent 443 that dials the wrong port for any non-TLS target.
+// policyPrefix labels policy verdicts (blocked literal, all-blocked
+// resolution); stagePrefix labels transport-stage failures (empty host, DNS
+// failure). The two call sites word these differently; the prefixes
+// reproduce their established messages verbatim.
+func ValidateResolvedHost(ctx context.Context, rawHost string, exemptNets []*net.IPNet, blockBenchmark bool, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error), cache *ResolveCache, policyPrefix, stagePrefix string) error {
+	host := ASCIIFromIDN(rawHost)
+	if host == "" {
+		return fmt.Errorf("%s: empty request host", stagePrefix)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if err := ValidateIPWithExemptions(ip, exemptNets, blockBenchmark); err != nil {
+			return fmt.Errorf("%s: %w", policyPrefix, err)
+		}
+		return nil
+	}
+	var (
+		allowed []net.IP
+		err     error
+	)
+	if cache != nil {
+		allowed, err = cache.Filtered(ctx, host, exemptNets, blockBenchmark, dialTimeout, lookup)
+	} else {
+		allowed, err = ResolveFilteredIPs(ctx, host, exemptNets, blockBenchmark, dialTimeout, lookup)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: DNS resolution failed for %s: %w", stagePrefix, host, err)
+	}
+	if len(allowed) == 0 {
+		return fmt.Errorf("%s: domain %s resolves only to blocked addresses", policyPrefix, host)
+	}
+	return nil
+}
+
+// ValidatedCandidates turns "host:port" into SSRF-validated "ip:port" dial candidates:
+// an IP literal validates directly (no DNS, no rebinding window);
+// a hostname resolves once through the shared resolve-and-filter rule (ResolveFilteredIPs)
+// and every allowed address becomes a candidate so callers can fail over IPv6→IPv4.
+// Single owner of the split → validate → candidate-join sequence
+// shared by all three dial paths: the standard dialer, its DoH variant,
+// and the fingerprint validating dialer.
 //
-// Error shapes (callers add their own prefixes): a policy-rejected IP
-// returns ValidateIPWithExemptions's error verbatim; a DNS failure is
-// wrapped as "DNS resolution failed for <host>"; an empty allowed set
-// reports the shared "resolves only to blocked addresses" message.
+// Fail-closed: an address without a port is an error. Guessing a port would dial the wrong service;
+// both httpc dial paths receive host:port from the transport,
+// so a portless address is a caller bug worth an error,
+// not a silent 443 that dials the wrong port for any non-TLS target.
+//
+// Error shapes (callers add their own prefixes):
+// a policy-rejected IP returns ValidateIPWithExemptions's error verbatim;
+// a DNS failure is wrapped as "DNS resolution failed for <host>";
+// an empty allowed set reports the shared "resolves only to blocked addresses" message.
 func ValidatedCandidates(ctx context.Context, addr string, exemptNets []*net.IPNet, blockBenchmark bool, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error)) ([]string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -255,8 +295,8 @@ func ValidatedCandidates(ctx context.Context, addr string, exemptNets []*net.IPN
 // Private/reserved IPs are excluded unless they match an exempt CIDR range.
 // blockBenchmark additionally blocks 198.18.0.0/15 (see IsBenchmarkIP).
 // Returns an empty (non-nil) slice when no IPs are allowed — check len(), not nil.
-// This supports Split-Horizon DNS environments where a domain may resolve to
-// both public and private IPs — only public (or exempted) IPs are used for dialing.
+// This supports Split-Horizon DNS environments where a domain may resolve to both public and private IPs —
+// only public (or exempted) IPs are used for dialing.
 func FilterAllowedIPs(ips []net.IP, exemptNets []*net.IPNet, blockBenchmark bool) []net.IP {
 	allowed := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
@@ -388,6 +428,7 @@ func ContainsFold(s, substr string) bool {
 
 // ValidateAndParseURL validates a URL and returns the parsed result.
 // This avoids callers needing to parse the URL again after validation.
+// Returns an error if the URL is empty, too long, unparseable, or lacks an http/https scheme or host.
 func ValidateAndParseURL(urlStr string) (*url.URL, error) {
 	if urlStr == "" {
 		return nil, fmt.Errorf("URL cannot be empty")
@@ -421,18 +462,16 @@ func ValidateAndParseURL(urlStr string) (*url.URL, error) {
 	return parsedURL, nil
 }
 
-// ValidateProxyURL parses and validates a proxy URL string, returning the parsed
-// URL so callers do not need to re-parse.
+// ValidateProxyURL parses and validates a proxy URL string
+// and returns the parsed URL, so callers do not need to re-parse.
 //
-// Accepted schemes: http, https, socks5, socks5h. The socks5 schemes are
-// supported natively by net/http.Transport when set via transport.Proxy =
-// http.ProxyURL(u), so they must not be rejected here.
+// Accepted schemes: http, https, socks5, socks5h.
+// The socks5 schemes work natively in net/http.Transport via transport.Proxy = http.ProxyURL(u),
+// so they must not be rejected here.
 //
-// This is the single source of truth for proxy URL validation, shared by the
-// public Config validator (ValidateConfig) and the internal connection pool
-// (NewPoolManager). Centralizing it prevents the two layers from drifting —
-// which is what previously let the public layer accept socks5 while the pool
-// rejected it with a different error.
+// This is the single source of truth for proxy URL validation,
+// shared by the public Config validator (ValidateConfig) and the internal connection pool
+// (NewPoolManager). Centralizing it prevents the two layers from drifting.
 func ValidateProxyURL(rawURL string) (*url.URL, error) {
 	if rawURL == "" {
 		return nil, fmt.Errorf("proxy URL cannot be empty")
@@ -482,24 +521,21 @@ func redactErrorURL(err error, rawURL string) error {
 
 // ParseSystemProxyURL parses a proxy address obtained from system sources —
 // environment variables (HTTP_PROXY/HTTPS_PROXY) and platform settings
-// (Windows registry, macOS networksetup). It is the system-detection
-// counterpart of ValidateProxyURL and the single normalization point for
-// those sources: the environment and registry paths previously carried two
-// hand-maintained variants of these rules, and their drift made an
-// uppercase-scheme registry value silently disable the system proxy.
+// (Windows registry, macOS networksetup).
+// It is the system-detection counterpart of ValidateProxyURL
+// and the single normalization point for those sources.
 //
 // Normalization applied before validation:
-//   - "" (or whitespace) returns (nil, nil): "no value configured" is not an
-//     error at the system-detection layer.
+//   - "" (or whitespace) returns (nil, nil):
+//     "no value configured" is not an error at the system-detection layer.
 //   - A bare "socks" scheme is mapped to "socks5" — net/http recognizes
 //     socks5/socks5h but not "socks://".
 //   - A bare host:port ("proxy:3128", the dominant registry/env spelling,
-//     which parses with the hostname in the scheme position) gets an
-//     "http://" prefix.
+//     which parses with the hostname in the scheme position) gets an "http://" prefix.
 //
 // Everything else — including uppercase schemes, which url.Parse lowercases —
-// is validated by ValidateProxyURL unchanged, inheriting its scheme
-// allow-list, host requirement, and credential redaction.
+// is validated by ValidateProxyURL unchanged, inheriting its scheme allow-list,
+// host requirement, and credential redaction.
 func ParseSystemProxyURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -518,12 +554,12 @@ func ParseSystemProxyURL(raw string) (*url.URL, error) {
 }
 
 // schemeDefaultPorts maps proxy URL schemes to the port net/http appends when
-// the proxy URL omits one (mirrors net/http transport.schemePort, which drives
-// the address the transport actually dials).
+// the proxy URL omits one
+// (mirrors net/http transport.schemePort, which drives the address the transport actually dials).
 //
-// Deliberately separate from EffectivePort (SameOrigin, fail-closed "") and
-// proxy.canonicalPort (NO_PROXY catch-all 80): this table is transport-
-// faithful, socks included. Do not unify the three tables.
+// Deliberately separate from EffectivePort (SameOrigin, fail-closed "")
+// and proxy.canonicalPort (NO_PROXY catch-all 80):
+// this table is transport-faithful, socks included. Do not unify the three tables.
 var schemeDefaultPorts = map[string]string{
 	"http":    "80",
 	"https":   "443",
@@ -531,19 +567,19 @@ var schemeDefaultPorts = map[string]string{
 	"socks5h": "1080",
 }
 
-// CanonicalProxyAddr returns the host:port form of a proxy URL as net/http
-// will actually DIAL it. net/http's transport dials canonicalAddr(proxyURL) —
-// the URL hostname with the scheme's default port appended when the URL omits
-// one — so any comparison against the dial address (proxy SSRF exemptions,
+// CanonicalProxyAddr returns the host:port form of a proxy URL as net/http will actually DIAL it.
+// net/http's transport dials canonicalAddr(proxyURL) —
+// the URL hostname with the scheme's default port appended when the URL omits one —
+// so any comparison against the dial address (proxy SSRF exemptions,
 // proxypool health-report keys) must use this canonical form, not url.Host.
-// Before this existed, a portless entry like "socks5://internal-proxy" was
-// keyed as "internal-proxy" while the dialer saw "internal-proxy:1080": the
-// proxy SSRF exemption silently never applied and circuit-breaking failure
-// counts never incremented.
+// Without it, a portless entry like "socks5://internal-proxy"
+// is keyed as "internal-proxy" while the dialer sees "internal-proxy:1080":
+// the proxy SSRF exemption would silently never apply
+// and circuit-breaking failure counts would never increment.
 //
-// Non-ASCII (IDN) hostnames are punycoded exactly as net/http does at dial
-// time (idna.Lookup.ToASCII, left unchanged on conversion failure), so an
-// IDN proxy URL matches the dialed form with or without an explicit port.
+// Non-ASCII (IDN) hostnames are punycoded exactly as net/http does at dial time
+// (idna.Lookup.ToASCII, left unchanged on conversion failure),
+// so an IDN proxy URL matches the dialed form with or without an explicit port.
 func CanonicalProxyAddr(u *url.URL) string {
 	if u == nil {
 		return ""
@@ -564,11 +600,10 @@ func CanonicalProxyAddr(u *url.URL) string {
 }
 
 // SameOrigin reports whether two URLs share an origin per RFC 6454: scheme,
-// host, and effective port, with scheme-default ports normalized ("example.com"
-// and "example.com:80" under http are one origin; "example.com:8080" is not).
-// It is the single canonical implementation shared by the engine's redirect
-// credential-stripping and the fingerprint path's sec-fetch-site computation —
-// the two previously carried private copies whose semantics had drifted apart.
+// host, and effective port, with scheme-default ports normalized
+// ("example.com" and "example.com:80" under http are one origin; "example.com:8080" is not).
+// It is the single canonical implementation shared by the engine's redirect credential-stripping
+// and the fingerprint path's sec-fetch-site computation.
 func SameOrigin(a, b *url.URL) bool {
 	// Nil tolerance matching CanonicalProxyAddr in this file: a nil operand
 	// is not an origin, so it matches nothing (fail-closed for callers that
@@ -581,18 +616,18 @@ func SameOrigin(a, b *url.URL) bool {
 		EffectivePort(a) == EffectivePort(b)
 }
 
-// EffectivePort returns u's explicit port, or the scheme's default when the
-// URL omits one. Schemes are matched case-insensitively (url.Parse already
-// lowercases the scheme; the fold is belt-and-braces for hand-built URLs).
-// A URL with neither port nor a recognized scheme has no effective port and
-// matches only the same degenerate form — engines only route http/https
-// (ws/wss included for the transports that speak them), so the "" default is
-// unreachable through validated requests and exists to fail closed on the
-// exotic forms rather than lump them onto port 80.
+// EffectivePort returns u's explicit port, or the scheme's default when the URL omits one.
+// Schemes are matched case-insensitively (url.Parse already lowercases the scheme;
+// the fold is belt-and-braces for hand-built URLs).
+// A URL with neither port nor a recognized scheme has no effective port,
+// and matches only the same degenerate form —
+// engines only route http/https (ws/wss included for the transports that speak them),
+// so the "" default is unreachable through validated requests,
+// and exists to fail closed on the exotic forms rather than lump them onto port 80.
 //
 // That fail-closed "" is deliberate and distinct from schemeDefaultPorts
-// (transport-faithful, socks:1080) and proxy.canonicalPort (NO_PROXY
-// catch-all 80) — three policies that must not be unified.
+// (transport-faithful, socks:1080) and proxy.canonicalPort (NO_PROXY catch-all 80) —
+// three policies that must not be unified.
 func EffectivePort(u *url.URL) string {
 	// Nil tolerance matching SameOrigin/CanonicalProxyAddr in this file: a
 	// nil URL has no port and no scheme, and "" is already this function's
@@ -613,11 +648,11 @@ func EffectivePort(u *url.URL) string {
 	}
 }
 
-// IsASCII reports whether s consists solely of ASCII bytes. Exported next to
-// ASCIILower so the security package's IDNA pre-checks can share this
-// predicate instead of carrying an identical private copy: the two gate the
-// same normalization family (proxy addresses, redirect-whitelist domains) and
-// must never diverge.
+// IsASCII reports whether s consists solely of ASCII bytes. Exported next to ASCIILower,
+// so the security package's IDNA pre-checks can share this predicate,
+// instead of carrying an identical private copy:
+// the two gate the same normalization family (proxy addresses, redirect-whitelist domains)
+// and must never diverge.
 func IsASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= utf8.RuneSelf {
@@ -627,13 +662,12 @@ func IsASCII(s string) bool {
 	return true
 }
 
-// ASCIIFromIDN maps a non-ASCII (IDN) hostname to its punycode form with
-// idna.Lookup — the same conversion net/http applies at dial time — and
-// returns s unchanged when already ASCII or on conversion failure. It is the
-// single conversion shared by every site that compares a configured domain
+// ASCIIFromIDN maps a non-ASCII (IDN) hostname to its punycode form with idna.Lookup —
+// the same conversion net/http applies at dial time —
+// and returns s unchanged when already ASCII or on conversion failure.
+// It is the single conversion shared by every site that compares a configured domain
 // against a dialed/emitted form (CanonicalProxyAddr, the redirect whitelist):
-// a policy change here (stricter profile, fail-on-error) must apply to all of
-// them at once.
+// a policy change here (stricter profile, fail-on-error) must apply to all of them at once.
 func ASCIIFromIDN(s string) string {
 	if IsASCII(s) {
 		return s
@@ -644,16 +678,16 @@ func ASCIIFromIDN(s string) string {
 	return s
 }
 
-// ValidateSSRFHost checks whether a hostname (which may include a port) should be
-// blocked under SSRF protection rules: private/reserved/loopback IP literals
-// (honoring exemptNets — the same policy as the dial-layer IP checks), the bare
-// "localhost" name (unconditionally blocked), and legacy IP-literal notation.
+// ValidateSSRFHost checks whether a hostname (which may include a port)
+// should be blocked under SSRF protection rules: private/reserved/loopback IP literals
+// (honoring exemptNets — the same policy as the dial-layer IP checks),
+// the bare "localhost" name (unconditionally blocked), and legacy IP-literal notation.
 // Returns nil if the host is allowed, or an error describing why it was blocked.
 //
-// DNS resolution of hostnames is deliberately NOT performed here: the
-// connection pool dialer (internal/connection) resolves once, validates every
-// IP, and dials the validated IP directly, which also prevents DNS-rebinding
-// TOCTOU attacks a pre-check could not.
+// DNS resolution of hostnames is deliberately NOT performed here:
+// the connection pool dialer (internal/connection) resolves once, validates every IP,
+// and dials the validated IP directly,
+// which also prevents DNS-rebinding TOCTOU attacks a pre-check could not.
 func ValidateSSRFHost(host string, exemptNets []*net.IPNet, blockBenchmark bool) error {
 	// Extract hostname from host:port format
 	hostname := host

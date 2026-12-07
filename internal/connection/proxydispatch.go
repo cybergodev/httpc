@@ -44,11 +44,11 @@ func newPerProxyRoundTripper(pm *PoolManager, base *http.Transport) *perProxyRou
 	}
 }
 
-// RoundTrip selects the proxy for the request and sends it through that
-// proxy's transport. Redirect hops re-enter here (the http.Client calls its
-// Transport once per hop); the attempt index on the context is unchanged
-// within one logical attempt, so every hop of an attempt selects the same
-// proxy — the redirect-safe property the shared transport provides.
+// RoundTrip selects the proxy for the request and sends it through that proxy's transport.
+// Redirect hops re-enter here (the http.Client calls its Transport once per hop);
+// the attempt index on the context is unchanged within one logical attempt,
+// so every hop of an attempt selects the same proxy —
+// the redirect-safe property the shared transport provides.
 func (d *perProxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil {
 		// A nil request must not be delegated: http.Transport.RoundTrip

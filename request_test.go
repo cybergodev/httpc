@@ -30,39 +30,24 @@ func TestRequest_Headers(t *testing.T) {
 		// (Former "AcceptJSON"/"AcceptXML" rows removed: they invoked the same
 		// WithHeader func value with a different key/value — no distinct code
 		// path; any single-header send covers the option.)
-		tests := []struct {
-			name       string
-			key        string
-			value      string
-			optionFunc func(string, string) RequestOption
-		}{
-			{"WithHeader", "X-Custom-Header", "custom-value", WithHeader},
+		var gotVal string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotVal = r.Header.Get("X-Custom-Header")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client, _ := newTestClient()
+		defer func() { _ = client.Close() }()
+
+		_, err := client.Get(server.URL, WithHeader("X-Custom-Header", "custom-value"))
+		if err != nil {
+			t.Fatalf("Request failed: %v", err)
 		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				var gotKey, gotVal string
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					gotKey = tt.key
-					gotVal = r.Header.Get(tt.key)
-					w.WriteHeader(http.StatusOK)
-				}))
-				defer server.Close()
-
-				client, _ := newTestClient()
-				defer func() { _ = client.Close() }()
-
-				_, err := client.Get(server.URL, tt.optionFunc(tt.key, tt.value))
-				if err != nil {
-					t.Fatalf("Request failed: %v", err)
-				}
-				if gotVal != tt.value {
-					t.Errorf("Expected %s: %s, got %s", gotKey, tt.value, gotVal)
-				}
-			})
+		if gotVal != "custom-value" {
+			t.Errorf("Expected X-Custom-Header custom-value, got %s", gotVal)
 		}
 	})
-
 	t.Run("WithHeaderMap", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("X-Header-1") != "value1" {
@@ -164,32 +149,9 @@ func TestRequest_Authentication(t *testing.T) {
 		}
 	})
 
-	authErrorCases := []struct {
-		name string
-		opt  RequestOption
-	}{
-		{"EmptyUsername", WithBasicAuth("", "pass")},
-		{"EmptyBearerToken", WithBearerToken("")},
-		{"EmptyHeaderKey", WithHeader("", "value")},
-		{"EmptyHeaderKeyWithControlChars", WithHeader("X-Bad\r\n", "value")},
-	}
-
-	for _, tt := range authErrorCases {
-		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer server.Close()
-
-			client, _ := newTestClient()
-			defer func() { _ = client.Close() }()
-
-			_, err := client.Get(server.URL, tt.opt)
-			if err == nil {
-				t.Error("Expected error")
-			}
-		})
-	}
+	// The auth/validation rejection cases (empty username/bearer token, empty
+	// and control-char header keys) are pinned at the apply layer by
+	// TestOptions_ErrorPaths; this test keeps only the wire round trips.
 
 	t.Run("WithBearerToken", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -256,6 +218,89 @@ func TestRequest_QueryParameters(t *testing.T) {
 		_, err := client.Get(server.URL, WithQuery("search", "test query"))
 		if err != nil {
 			t.Fatalf("Request failed: %v", err)
+		}
+	})
+
+	// WithQueryValues carries repeated keys ("tag=a&tag=b") that the
+	// single-valued WithQuery map cannot express; it merges with WithQuery
+	// entries and validates like WithQuery (key charset, per-element length).
+	t.Run("WithQueryValues", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.URL.RawQuery; got != "key1=value1&tag=a&tag=b" {
+				t.Errorf("RawQuery = %q, want key1=value1&tag=a&tag=b", got)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client, _ := newTestClient()
+		defer func() { _ = client.Close() }()
+
+		_, err := client.Get(server.URL,
+			WithQuery("key1", "value1"),
+			WithQueryValues(url.Values{"tag": []string{"a", "b"}}),
+		)
+		if err != nil {
+			t.Fatalf("Request failed: %v", err)
+		}
+	})
+
+	// Same-key merge: an existing WithQuery value comes first, then the
+	// WithQueryValues elements — all FLAT. The earlier merge implementation
+	// appended the []string as ONE []any element, and the wire path then
+	// rendered it through %v as a literal "[b c]" value.
+	t.Run("WithQueryValuesMergeWithExistingKey", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.URL.RawQuery; got != "tag=a&tag=b&tag=c" {
+				t.Errorf("RawQuery = %q, want tag=a&tag=b&tag=c", got)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client, _ := newTestClient()
+		defer func() { _ = client.Close() }()
+
+		_, err := client.Get(server.URL,
+			WithQuery("tag", "a"),
+			WithQueryValues(url.Values{"tag": []string{"b", "c"}}),
+		)
+		if err != nil {
+			t.Fatalf("Request failed: %v", err)
+		}
+	})
+
+	// Repeated WithQueryValues on the same key flattens across calls.
+	t.Run("WithQueryValuesRepeatedSameKey", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.URL.RawQuery; got != "tag=1&tag=2&tag=3&tag=4" {
+				t.Errorf("RawQuery = %q, want tag=1&tag=2&tag=3&tag=4", got)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client, _ := newTestClient()
+		defer func() { _ = client.Close() }()
+
+		_, err := client.Get(server.URL,
+			WithQueryValues(url.Values{"tag": []string{"1", "2"}}),
+			WithQueryValues(url.Values{"tag": []string{"3", "4"}}),
+		)
+		if err != nil {
+			t.Fatalf("Request failed: %v", err)
+		}
+	})
+
+	t.Run("WithQueryValuesValidation", func(t *testing.T) {
+		client, _ := newTestClient()
+		defer func() { _ = client.Close() }()
+
+		if _, err := client.Get("http://127.0.0.1:1", WithQueryValues(url.Values{"": []string{"x"}})); err == nil {
+			t.Error("expected error for empty query key, got nil")
+		}
+		if _, err := client.Get("http://127.0.0.1:1", WithQueryValues(url.Values{"k": []string{strings.Repeat("x", validation.MaxValueLen+1)}})); err == nil {
+			t.Error("expected error for over-long query value, got nil")
 		}
 	})
 
@@ -518,10 +563,6 @@ func TestRequest_WithBody(t *testing.T) {
 		})
 	}
 }
-
-// ----------------------------------------------------------------------------
-// Note: Cookie tests have been moved to cookie_test.go for better organization
-// ----------------------------------------------------------------------------
 
 // ----------------------------------------------------------------------------
 // Timeout & Retry Options
@@ -912,83 +953,50 @@ func TestQueryValueLength(t *testing.T) {
 // convertToBinary edge cases
 // ----------------------------------------------------------------------------
 
-func TestConvertToBinary(t *testing.T) {
+// TestConvertBodyConverters pins the body-converter error/validation surface
+// (merged from the former TestConvertToBinary and TestConvertToForm — parallel
+// nil/empty/wrong-type/valid subtests over sibling converters):
+// convertToBinary accepts []byte/string and rejects empties and foreign types;
+// convertToForm accepts url.Values/map[string]string and rejects nils and
+// foreign types.
+func TestConvertBodyConverters(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil byte slice", func(t *testing.T) {
-		_, err := convertToBinary([]byte(nil))
-		if err == nil {
-			t.Error("expected error for nil byte slice")
-		}
-	})
+	tests := []struct {
+		name    string
+		convert func(any) (string, error)
+		input   any
+		want    string // expected success output; error expected when empty
+	}{
+		// convertToBinary returns []byte; the wrappers normalize to string.
+		{"binary nil bytes", func(v any) (string, error) { b, err := convertToBinary(v); return string(b), err }, []byte(nil), ""},
+		{"binary empty string", func(v any) (string, error) { b, err := convertToBinary(v); return string(b), err }, "", ""},
+		{"binary wrong type", func(v any) (string, error) { b, err := convertToBinary(v); return string(b), err }, 42, ""},
+		{"binary valid bytes", func(v any) (string, error) { b, err := convertToBinary(v); return string(b), err }, []byte("data"), "data"},
+		{"binary valid string", func(v any) (string, error) { b, err := convertToBinary(v); return string(b), err }, "hello", "hello"},
+		{"form nil url.Values", convertToForm, url.Values(nil), ""},
+		{"form wrong type", convertToForm, 42, ""},
+		{"form valid url.Values", convertToForm, url.Values{"k": {"v"}}, "k=v"},
+		{"form nil map", convertToForm, map[string]string(nil), ""},
+	}
 
-	t.Run("empty string", func(t *testing.T) {
-		_, err := convertToBinary("")
-		if err == nil {
-			t.Error("expected error for empty string")
-		}
-	})
-
-	t.Run("wrong type", func(t *testing.T) {
-		_, err := convertToBinary(42)
-		if err == nil {
-			t.Error("expected error for wrong type")
-		}
-	})
-
-	t.Run("valid bytes", func(t *testing.T) {
-		got, err := convertToBinary([]byte("data"))
-		if err != nil || string(got) != "data" {
-			t.Errorf("expected 'data', got %q, err=%v", got, err)
-		}
-	})
-
-	t.Run("valid string", func(t *testing.T) {
-		got, err := convertToBinary("hello")
-		if err != nil || string(got) != "hello" {
-			t.Errorf("expected 'hello', got %q, err=%v", got, err)
-		}
-	})
-}
-
-// ----------------------------------------------------------------------------
-// convertToForm edge cases
-// ----------------------------------------------------------------------------
-
-func TestConvertToForm(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil url.Values", func(t *testing.T) {
-		_, err := convertToForm(url.Values(nil))
-		if err == nil {
-			t.Error("expected error for nil url.Values")
-		}
-	})
-
-	t.Run("wrong type", func(t *testing.T) {
-		_, err := convertToForm(42)
-		if err == nil {
-			t.Error("expected error for wrong type")
-		}
-	})
-
-	t.Run("valid url.Values", func(t *testing.T) {
-		v := url.Values{"k": {"v"}}
-		got, err := convertToForm(v)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if got != "k=v" {
-			t.Errorf("expected 'k=v', got %q", got)
-		}
-	})
-
-	t.Run("nil map[string]string", func(t *testing.T) {
-		_, err := convertToForm(map[string]string(nil))
-		if err == nil {
-			t.Error("expected error for nil map")
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.convert(tt.input)
+			if tt.want == "" {
+				if err == nil {
+					t.Errorf("convert(%v) = %q, want error", tt.input, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("convert(%v) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
 }
 
 // TestEncodeFormFields pins the form encoder: deterministic sorted output
@@ -1211,6 +1219,8 @@ func TestOptions_ErrorPaths(t *testing.T) {
 			wantErr bool
 		}{
 			{"empty key", "", "val", true},
+			// (Folded in from the former TestRequest_Authentication e2e row.)
+			{"key with control chars", "X-Bad\r\n", "val", true},
 			{"key too long", strings.Repeat("k", validation.MaxHeaderKeyLen+1), "val", true},
 			{"nil value skipped", "key", nil, false},
 			{"valid int value", "count", 42, false},
@@ -1370,9 +1380,12 @@ func TestWithFormData_BoundaryConditions(t *testing.T) {
 
 // Moved from quality_regression_test.go (dissolved grab-bag file):
 // TestQueryValueLengthParity pins the documented invariant of queryValueLength:
-// it must return exactly len(FormatQueryParam(v)) for every supported type.
-// The MAINTENANCE note in public_options.go requires new types to be added to
-// all three formatting sites; this covers the public-package side.
+// for every SCALAR type it must return exactly len(FormatQueryParam(v)).
+// Multi-value slices are a documented carve-out (see the MAINTENANCE notes):
+// queryValueLength returns the longest element (the per-pair validation cap),
+// while FormatQueryParam renders them comma-joined — pinned in the second loop.
+// The MAINTENANCE note in public_options_header.go requires new types to be
+// added to all three formatting sites; this covers the public-package side.
 func TestQueryValueLengthParity(t *testing.T) {
 	type stringer string
 	cases := []any{
@@ -1383,6 +1396,23 @@ func TestQueryValueLengthParity(t *testing.T) {
 	for _, v := range cases {
 		if got, want := queryValueLength(v), len(engine.FormatQueryParam(v)); got != want {
 			t.Errorf("queryValueLength(%#v) = %d, want %d", v, got, want)
+		}
+	}
+
+	// Slice carve-out: validation measures per element, formatting joins.
+	sliceCases := []struct {
+		v    any
+		want int
+	}{
+		{[]string{}, 0},
+		{[]string(nil), 0},
+		{[]string{"a", "b"}, 1},
+		{[]string{"ab", "c"}, 2},
+		{[]any{1, "xy"}, 2},
+	}
+	for _, tc := range sliceCases {
+		if got := queryValueLength(tc.v); got != tc.want {
+			t.Errorf("queryValueLength(%#v) = %d, want %d (longest element)", tc.v, got, tc.want)
 		}
 	}
 }

@@ -340,6 +340,13 @@ config.Security.AllowPrivateIPs = false
 config.Security.AllowPrivateIPs = true
 ```
 
+On enterprise networks, also block the RFC 2544 benchmarking range — it is
+allowed by default (Clash/Surge fake-IP compatibility) but can be real
+internal infrastructure that bypasses SSRF filtering:
+```go
+config.Security.BlockBenchmarkRange = true // see "The 198.18.0.0/15 benchmarking range" above
+```
+
 ### 4. Set Appropriate Timeouts
 ```go
 // ✅ Good - prevents hanging requests

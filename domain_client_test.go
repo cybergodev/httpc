@@ -815,167 +815,127 @@ func TestDomainClient_RealWorldScenario(t *testing.T) {
 // These tests focus on DomainClient-specific auto-header/cookie behavior.
 // ============================================================================
 
-func TestDomainClient_Download_WithAutoHeaders(t *testing.T) {
-	content := []byte("test content with headers")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader := r.Header.Get("Authorization")
-		if authHeader != "Bearer test-token" {
-			t.Errorf("Expected Authorization header, got %s", authHeader)
-		}
+// TestDomainClient_Download pins the DomainClient Download surface (merged
+// from the former _WithAutoHeaders, _WithAutoCookies, _FullURL, and
+// _WithPathOptions — identical content/tmpFile scaffolds): session headers
+// and cookies ride along, a full URL overrides the base, and relative paths
+// join the base.
+func TestDomainClient_Download(t *testing.T) {
+	const content = "domain-download-content"
 
-		customHeader := r.Header.Get("X-Custom")
-		if customHeader != "test-value" {
-			t.Errorf("Expected X-Custom header, got %s", customHeader)
-		}
+	// Each fixture builds its own server(s) and returns the client plus the
+	// path to download (a relative path or a full URL, per the row's contract).
+	type setup func(t *testing.T, hit *bool) (httpc.DomainClienter, string)
 
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(content) // best-effort test response
-	}))
-	defer server.Close()
-
-	client := newTestDomain(t, server.URL)
-
-	err := client.SetHeader("Authorization", "Bearer test-token")
-	if err != nil {
-		t.Fatalf("SetHeader error = %v", err)
-	}
-
-	err = client.SetHeader("X-Custom", "test-value")
-	if err != nil {
-		t.Fatalf("SetHeader error = %v", err)
-	}
-
-	tmpFile := filepath.Join(t.TempDir(), "test_download_headers.txt")
-	defer func() { _ = os.Remove(tmpFile) }()
-
-	_, err = client.Download(context.Background(), "/file.txt", &httpc.DownloadConfig{FilePath: tmpFile})
-	if err != nil {
-		t.Fatalf("Download error = %v", err)
-	}
-
-	data, _ := os.ReadFile(tmpFile)
-	if string(data) != string(content) {
-		t.Errorf("File content mismatch")
-	}
-}
-
-func TestDomainClient_Download_WithAutoCookies(t *testing.T) {
-	content := []byte("test content with cookies")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie("session")
-		if err != nil {
-			t.Errorf("Expected session cookie, got error = %v", err)
-		}
-
-		if cookie.Value != "test-session-value" {
-			t.Errorf("Expected cookie value 'test-session-value', got %s", cookie.Value)
-		}
-
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(content) // best-effort test response
-	}))
-	defer server.Close()
-
-	client := newTestDomain(t, server.URL)
-
-	err := client.SetCookie(&http.Cookie{
-		Name:  "session",
-		Value: "test-session-value",
-	})
-	if err != nil {
-		t.Fatalf("SetCookie error = %v", err)
-	}
-
-	tmpFile := filepath.Join(t.TempDir(), "test_download_cookies.txt")
-	defer func() { _ = os.Remove(tmpFile) }()
-
-	_, err = client.Download(context.Background(), "/file.txt", &httpc.DownloadConfig{FilePath: tmpFile})
-	if err != nil {
-		t.Fatalf("Download error = %v", err)
-	}
-
-	data, _ := os.ReadFile(tmpFile)
-	if string(data) != string(content) {
-		t.Errorf("File content mismatch")
-	}
-}
-
-func TestDomainClient_Download_FullURL(t *testing.T) {
-	content := []byte("test full url download")
-	called := false
-
-	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("Server1 should not be called")
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server1.Close()
-
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(content) // best-effort test response
-	}))
-	defer server2.Close()
-
-	client := newTestDomain(t, server1.URL)
-
-	tmpFile := filepath.Join(t.TempDir(), "test_download_fullurl.txt")
-	defer func() { _ = os.Remove(tmpFile) }()
-
-	result, err := client.Download(context.Background(), server2.URL+"/file.txt", &httpc.DownloadConfig{FilePath: tmpFile})
-	if err != nil {
-		t.Fatalf("Download error = %v", err)
-	}
-
-	if !called {
-		t.Error("Server2 should have been called for full URL")
-	}
-
-	if result.StatusCode != http.StatusOK {
-		t.Errorf("Expected status 200, got %d", result.StatusCode)
-	}
-
-	data, _ := os.ReadFile(tmpFile)
-	if string(data) != string(content) {
-		t.Errorf("File content mismatch")
-	}
-}
-
-func TestDomainClient_Download_WithPathOptions(t *testing.T) {
 	tests := []struct {
-		name           string
-		path           string
-		expectedCalled bool
+		name  string
+		setup setup
 	}{
-		{"relative path", "/files/doc.pdf", true},
-		{"relative path without leading slash", "files/doc.pdf", true},
-		// (An "empty path" row was removed: TestDomainClient_BuildURL/
-		// "empty path returns base URL" covers the identical buildURL("")
-		// contract without a Download.)
+		{
+			name: "auto headers ride along",
+			setup: func(t *testing.T, hit *bool) (httpc.DomainClienter, string) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					*hit = true
+					if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
+						t.Errorf("Authorization = %q, want the session header", got)
+					}
+					if got := r.Header.Get("X-Custom"); got != "test-value" {
+						t.Errorf("X-Custom = %q, want the session header", got)
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(content))
+				}))
+				t.Cleanup(srv.Close)
+
+				client := newTestDomain(t, srv.URL)
+				for _, h := range [][2]string{{"Authorization", "Bearer test-token"}, {"X-Custom", "test-value"}} {
+					if err := client.SetHeader(h[0], h[1]); err != nil {
+						t.Fatalf("SetHeader(%s) error = %v", h[0], err)
+					}
+				}
+				return client, "/file.txt"
+			},
+		},
+		{
+			name: "auto cookies ride along",
+			setup: func(t *testing.T, hit *bool) (httpc.DomainClienter, string) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					*hit = true
+					cookie, err := r.Cookie("session")
+					if err != nil {
+						t.Errorf("Expected session cookie, got error = %v", err)
+					} else if cookie.Value != "test-session-value" {
+						t.Errorf("cookie value = %q, want test-session-value", cookie.Value)
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(content))
+				}))
+				t.Cleanup(srv.Close)
+
+				client := newTestDomain(t, srv.URL)
+				if err := client.SetCookie(&http.Cookie{Name: "session", Value: "test-session-value"}); err != nil {
+					t.Fatalf("SetCookie error = %v", err)
+				}
+				return client, "/file.txt"
+			},
+		},
+		{
+			name: "full URL overrides the base",
+			setup: func(t *testing.T, hit *bool) (httpc.DomainClienter, string) {
+				base := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					t.Error("base server must not be called for a full URL")
+					w.WriteHeader(http.StatusInternalServerError)
+				}))
+				t.Cleanup(base.Close)
+
+				target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					*hit = true
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(content))
+				}))
+				t.Cleanup(target.Close)
+
+				return newTestDomain(t, base.URL), target.URL + "/file.txt"
+			},
+		},
+		{
+			name: "relative path joins the base",
+			setup: func(t *testing.T, hit *bool) (httpc.DomainClienter, string) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					*hit = true
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(content))
+				}))
+				t.Cleanup(srv.Close)
+				return newTestDomain(t, srv.URL), "/files/doc.pdf"
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			called := false
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				called = true
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("content")) // best-effort test response
-			}))
-			defer server.Close()
+			hit := false
+			client, path := tt.setup(t, &hit)
 
-			client := newTestDomain(t, server.URL)
+			tmpFile := filepath.Join(t.TempDir(), "download_"+strings.ReplaceAll(tt.name, " ", "_")+".txt")
 
-			tmpFile := filepath.Join(t.TempDir(), "test_path_"+tt.name+".txt")
-			defer func() { _ = os.Remove(tmpFile) }()
-
-			_, err := client.Download(context.Background(), tt.path, &httpc.DownloadConfig{FilePath: tmpFile})
+			result, err := client.Download(context.Background(), path, &httpc.DownloadConfig{FilePath: tmpFile})
 			if err != nil {
 				t.Fatalf("Download error = %v", err)
 			}
+			if result.StatusCode != http.StatusOK {
+				t.Errorf("status = %d, want 200", result.StatusCode)
+			}
+			if !hit {
+				t.Error("target server was never called")
+			}
 
-			if tt.expectedCalled && !called {
-				t.Error("Expected server to be called")
+			data, err := os.ReadFile(tmpFile)
+			if err != nil {
+				t.Fatalf("read downloaded file: %v", err)
+			}
+			if string(data) != content {
+				t.Errorf("file content mismatch: got %q", data)
 			}
 		})
 	}

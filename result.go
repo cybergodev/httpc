@@ -11,12 +11,13 @@ import (
 	"time"
 )
 
-// resultBuilderPool reduces buffer allocations in Result.String(). It pools
-// *bytes.Buffer — NOT strings.Builder: strings.Builder.Reset discards the
-// backing array (buf = nil), so a pooled strings.Builder retains nothing but
-// its ~32-byte header and every reuse regrows from zero; bytes.Buffer.Reset
-// keeps the backing slice, so reused buffers skip the regrow. String()
-// itself returns an independent copy — only Bytes() aliases the live buffer.
+// resultBuilderPool reduces buffer allocations in Result.String().
+// It pools *bytes.Buffer, NOT strings.Builder:
+// strings.Builder.Reset discards the backing array (buf = nil),
+// so a pooled strings.Builder retains nothing but its ~32-byte header,
+// and every reuse regrows from zero; bytes.Buffer.Reset keeps the backing slice,
+// so reused buffers skip the regrow.
+// String() itself returns an independent copy; only Bytes() aliases the live buffer.
 var resultBuilderPool = sync.Pool{
 	New: func() any {
 		return &bytes.Buffer{}
@@ -25,8 +26,8 @@ var resultBuilderPool = sync.Pool{
 
 const (
 	// maxResultBuilderCap bounds the backing array retained by resultBuilderPool.
-	// Mirrors the cap guards on formBuilderPool and the engine text-buffer pool so a result
-	// with an unusually large header set cannot bloat the pooled builder.
+	// Mirrors the cap guards on formBuilderPool and the engine text-buffer pool,
+	// so a result with an unusually large header set cannot bloat the pooled builder.
 	maxResultBuilderCap = 4096
 )
 
@@ -53,29 +54,46 @@ var cachedSensitiveHeaderNames = func() []string {
 }()
 
 // Result wraps an HTTP response with request metadata and convenience methods.
-// Obtain a Result from Client.Request() or package-level functions like Get(), Post(), etc.
-// Each Result is freshly allocated per request; GC reclaims it automatically, so
-// callers need not release it. (The internal engine.Response is pooled separately
-// for performance, but that is transparent to the caller.)
-//
-// Access style: prefer the nil-safe accessor methods (StatusCode, Body, RawBody,
-// IsSuccess, GetCookie, etc.). The Request, Response, and Meta struct fields are
-// exported primarily so callers can construct Result values directly in tests and
-// mocks; reading them on a client-returned Result requires a nil-check on the
-// nested pointer (e.g. Response may be nil when the request errored).
+// Obtain a Result from Client.Request or package-level functions such as Get and Post.
+// A Result is safe to retain after the request returns;
+// internal pooling is transparent to callers.
+// Prefer the nil-safe accessors (StatusCode, Body, RawBody, IsSuccess, GetCookie, ...);
+// the Request, Response, and Meta fields are exported mainly for tests and mocks;
+// when reading them directly, nil-check the nested pointer (Response may be nil when the request errored).
 type Result struct {
-	// Request describes the request as finally sent (after redirects,
-	// retries, and middleware). On the TLS-fingerprint path, its Headers
-	// reflect the wire headers actually written by the fingerprint transport
-	// (browser profile values under browser casing), not the engine-side
-	// defaults such as the httpc/1.0 User-Agent.
+	// Request describes the request as finally sent, after redirects, retries, and middleware.
+	// See RequestInfo.Headers for the TLS-fingerprint-path caveat.
 	Request *RequestInfo
-	// Response carries the final response data; nil when the request errored
-	// before a response arrived.
+	// Response carries the final response data;
+	// nil when the request errored before a response arrived.
 	Response *ResponseInfo
-	// Meta carries request metadata (duration, attempts, proxy used); nil
-	// only for zero-value Results constructed by callers.
+	// Meta carries request metadata (duration, attempts, proxy used);
+	// nil only for zero-value Results constructed by callers.
 	Meta *RequestMeta
+
+	// extraSensitiveHeaders extends the built-in mask set with the client's
+	// Security.SensitiveHeaders names (canonical, deduped). Set by the client
+	// at construction time; nil on hand-built Results, which then mask only
+	// the built-in credential names.
+	extraSensitiveHeaders map[string]bool
+}
+
+// setExtraSensitiveHeaders records additional header names to mask in
+// String(). Names are canonicalized; duplicates and blanks are dropped.
+func (r *Result) setExtraSensitiveHeaders(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	extra := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n == "" {
+			continue
+		}
+		extra[http.CanonicalHeaderKey(n)] = true
+	}
+	if len(extra) > 0 {
+		r.extraSensitiveHeaders = extra
+	}
 }
 
 // RequestInfo contains details about the HTTP request that was sent.
@@ -84,10 +102,10 @@ type RequestInfo struct {
 	URL string
 	// Method is the HTTP method used.
 	Method string
-	// Headers contains the request headers. On the TLS-fingerprint path these
-	// are the wire headers actually written by the fingerprint transport
-	// (browser profile values under browser casing, the magic order keys
-	// omitted); otherwise they are the engine-side request headers.
+	// Headers contains the request headers;
+	// on the TLS-fingerprint path, these are the wire headers written by the fingerprint transport,
+	// with browser profile values under browser casing and the magic order keys omitted;
+	// otherwise they are the engine-side request headers.
 	Headers http.Header
 	// Cookies contains the request cookies.
 	Cookies []*http.Cookie
@@ -104,6 +122,9 @@ type ResponseInfo struct {
 	// Headers contains the response headers.
 	Headers http.Header
 	// Body is the response body as a string.
+	// It is always populated alongside RawBody, so a buffered Result holds the
+	// body twice: for large responses, prefer RawBody (or Unmarshal) and avoid
+	// touching Body to keep a single copy in memory.
 	Body string
 	// RawBody is the raw response body bytes.
 	RawBody []byte
@@ -119,15 +140,14 @@ type RequestMeta struct {
 	Duration time.Duration
 	// Attempts is the number of request attempts including retries.
 	Attempts int
-	// ProxyURL is the URL of the proxy that served the final attempt of this
-	// request, as selected by the configured proxy (a single Connection.ProxyURL
-	// or a proxy pool entry). Empty when no proxy was used or the connection
-	// was direct — note that with Connection.EnableSystemProxy the effective
-	// proxy is detected dynamically and is NOT recorded here (the field stays
-	// empty even when the system proxy carried the request). With proxy
-	// rotation each retry attempt may use a different proxy; this field
-	// reports the proxy that produced the returned response (see Attempts for
-	// the number of attempts made).
+	// ProxyURL is the URL of the proxy that served the final attempt of this request,
+	// as selected by the configured proxy (a single Connection.ProxyURL or a proxy pool entry).
+	// Empty when no proxy was used or the connection was direct.
+	// With Connection.EnableSystemProxy, the effective proxy is detected dynamically,
+	// so it is not recorded here;
+	// the field stays empty even when the system proxy carried the request.
+	// With proxy rotation, each retry attempt may use a different proxy;
+	// this field reports the proxy that produced the returned response (see Attempts).
 	ProxyURL string
 	// RedirectChain contains the URLs followed during redirects.
 	RedirectChain []string
@@ -188,11 +208,11 @@ func (r *Result) ResponseCookies() []*http.Cookie {
 	return r.Response.Cookies
 }
 
-// Unmarshal parses the JSON-encoded response body and stores the result
-// in the value pointed to by v. It follows the same conventions as json.Unmarshal.
+// Unmarshal parses the JSON-encoded response body and stores the result in v.
+// It follows the same conventions as json.Unmarshal.
 //
-// Returns ErrResponseBodyEmpty if the body is nil or empty.
-// Returns ErrResponseBodyTooLarge if the body exceeds 50MB.
+// Returns ErrResponseBodyEmpty if the body is nil or empty;
+// returns ErrResponseBodyTooLarge if the body exceeds 50MB.
 func (r *Result) Unmarshal(v any) error {
 	if r == nil || r.Response == nil {
 		return ErrResponseBodyEmpty
@@ -204,7 +224,10 @@ func (r *Result) Unmarshal(v any) error {
 	}
 
 	if bodyLen > maxJSONSize {
-		return fmt.Errorf("%w: %d bytes exceeds 50MB", ErrResponseBodyTooLarge, bodyLen)
+		// Render the limit from the constant so the message cannot drift from
+		// the check when maxJSONSize changes (the former "50MB" was a second,
+		// hand-maintained copy of the same fact).
+		return fmt.Errorf("%w: %d bytes exceeds the %d-byte limit", ErrResponseBodyTooLarge, bodyLen, maxJSONSize)
 	}
 
 	return json.Unmarshal(r.Response.RawBody, v)
@@ -243,8 +266,8 @@ func (r *Result) GetCookie(name string) *http.Cookie {
 	if r == nil || r.Response == nil {
 		return nil
 	}
-	// Hand-built Results (blessed for tests/mocks) may carry nil cookie
-	// elements; skip them instead of dereferencing.
+	// Hand-built Results (blessed for tests/mocks) may carry nil cookie elements;
+	// skip them instead of dereferencing.
 	for _, cookie := range r.Response.Cookies {
 		if cookie != nil && cookie.Name == name {
 			return cookie
@@ -277,9 +300,9 @@ func (r *Result) HasRequestCookie(name string) bool {
 }
 
 // String returns a human-readable representation of the Result.
-// Sensitive headers are masked. Body content is never included — only its
-// size — because response bodies frequently carry credentials (OAuth token
-// endpoints, session payloads) that must not reach logs.
+// Sensitive headers are masked; body content is never included, only its size,
+// because response bodies frequently carry credentials (OAuth token endpoints,
+// session payloads) that must not reach logs.
 func (r *Result) String() string {
 	if r == nil || r.Response == nil {
 		return "Result{}"
@@ -334,11 +357,12 @@ func (r *Result) String() string {
 				b.WriteString(", ")
 			}
 			first = false
-			// Canonicalize before the lookup: hand-built Results (docs
-			// bless constructing Result directly) may carry non-canonical
-			// keys ("authorization"), which a raw-key check would miss —
+			// Canonicalize before the lookup:
+			// hand-built Results (docs bless constructing Result directly) may carry non-canonical keys,
+			// e.g. "authorization", which a raw-key check would miss,
 			// printing the credential name unmasked.
-			if sensitiveHeaders[http.CanonicalHeaderKey(key)] {
+			canonical := http.CanonicalHeaderKey(key)
+			if sensitiveHeaders[canonical] || r.extraSensitiveHeaders[canonical] {
 				b.WriteString(key)
 				b.WriteString(": ***")
 			} else {
@@ -354,8 +378,8 @@ func (r *Result) String() string {
 	}
 
 	if len(r.Response.Body) > 0 {
-		// SECURITY: never include body content in String() — bodies often
-		// carry bearer tokens or session data. Size only.
+		// SECURITY: never include body content in String(),
+		// because bodies often carry bearer tokens or session data; size only.
 		b.WriteString(", Body: [")
 		b.Write(strconv.AppendInt(numBuf[:0], int64(len(r.Response.Body)), 10))
 		b.WriteString(" bytes omitted]")
@@ -364,29 +388,28 @@ func (r *Result) String() string {
 	b.WriteByte('}')
 
 	result := b.String() // String() copies; nothing aliases the pooled buffer
-	// Guard against retaining an oversized backing array in the pool — matches
-	// the cap guards on formBuilderPool and the engine text-buffer pool.
+	// Guard against retaining an oversized backing array in the pool,
+	// matching the cap guards on formBuilderPool and the engine text-buffer pool.
 	if b.Cap() <= maxResultBuilderCap {
 		resultBuilderPool.Put(b)
 	}
 	return result
 }
 
-// SaveToFile saves the response body to a file at the specified path,
-// overwriting any existing destination unconditionally (unlike Download,
-// which returns ErrFileExists unless Overwrite is set).
-// Returns ErrResponseBodyEmpty if the response body is nil or empty, or
-// ErrDownloadInProgress when a Download (or another SaveToFile) targeting
-// the same path is already running in this process.
-// The file path is validated for security (path traversal, symlinks, etc.).
+// SaveToFile saves the response body to a file at the specified path.
+// Unlike Download, which returns ErrFileExists unless Overwrite is set,
+// an existing destination is overwritten unconditionally.
+// Returns ErrResponseBodyEmpty if the body is nil or empty,
+// or ErrDownloadInProgress when another writer holds the download lock for the same path in this process.
+// The file path is validated for security (path traversal, symlinks, and Windows hazards).
 //
-// The body is written to a "<path>.httpc-tmp" sibling and atomically renamed
-// into place: a symlink swapped in after the path check is never opened for
-// writing, and an interrupted save never leaves a partial destination file.
+// The body is written to a "<path>.httpc-tmp" sibling and atomically renamed into place:
+// a symlink swapped in after the path check is never opened for writing,
+// and an interrupted save never leaves a partial destination file.
 func (r *Result) SaveToFile(filePath string) error {
-	// len check matches Unmarshal's emptiness rule: a non-nil zero-byte body
-	// (e.g. an empty chunked response) must not silently create an empty file
-	// when the documented contract says ErrResponseBodyEmpty.
+	// len check matches Unmarshal's emptiness rule:
+	// a non-nil zero-byte body (e.g. an empty chunked response) must not silently create an empty file,
+	// because the documented contract says ErrResponseBodyEmpty.
 	if r == nil || r.Response == nil || len(r.Response.RawBody) == 0 {
 		return ErrResponseBodyEmpty
 	}
@@ -396,27 +419,28 @@ func (r *Result) SaveToFile(filePath string) error {
 		return fmt.Errorf("file path validation failed: %w", err)
 	}
 
-	// Serialize with Download on the same destination: both write the same
-	// "<path>.httpc-tmp" sibling, and two concurrent writers would interleave
-	// writes and double-rename into a corrupt file with no error to either
-	// caller. Same in-process scope as Download's lock (cross-process
-	// coordination remains the caller's responsibility).
+	// Serialize with Download on the same destination:
+	// both write the same "<path>.httpc-tmp" sibling,
+	// and two concurrent writers would interleave writes and double-rename into a corrupt file,
+	// with no error to either caller.
+	// Same in-process scope as Download's lock:
+	// cross-process coordination remains the caller's responsibility.
 	release, ok := acquireDownloadLock(validatedPath)
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrDownloadInProgress, validatedPath)
 	}
 	defer release()
 
-	// Shared ladder with writeDownloadBody's fresh-download path (see
-	// atomicTempFile): the symlink defense and open flags live in one place.
+	// Shared ladder with writeDownloadBody's fresh-download path (see atomicTempFile):
+	// the symlink defense and open flags live in one place.
 	f, tmpPath, err := atomicTempFile(validatedPath)
 	if err != nil {
 		return fmt.Errorf("failed to write file: %w", err)
 	}
-	// Write via an explicit handle + Sync rather than os.WriteFile: matching
-	// writeDownloadBody's crash-consistency posture, the rename below must
-	// not publish content that a power loss could still lose. os.WriteFile
-	// never fsyncs.
+	// Write via an explicit handle + Sync rather than os.WriteFile,
+	// matching writeDownloadBody's crash-consistency posture:
+	// the rename below must not publish content that a power loss could still lose.
+	// os.WriteFile never fsyncs.
 	if _, err := f.Write(r.Response.RawBody); err != nil {
 		_ = f.Close() // best-effort cleanup of a partial write
 		_ = os.Remove(tmpPath)

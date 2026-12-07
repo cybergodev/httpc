@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cybergodev/httpc/internal/engine"
 )
 
 // ============================================================================
@@ -354,12 +356,12 @@ func TestRequest_CallbackErrors(t *testing.T) {
 	}))
 	defer server.Close()
 
+	// The nil-callback rejections are pinned at the apply layer by
+	// TestCallbackOptionBoundaries; this table keeps the propagation cases.
 	tests := []struct {
 		name string
 		opt  RequestOption
 	}{
-		{"NilOnRequestCallback", WithOnRequest(nil)},
-		{"NilOnResponseCallback", WithOnResponse(nil)},
 		{"OnRequestError", WithOnRequest(func(req RequestMutator) error { return fmt.Errorf("onRequest error") })},
 		{"OnResponseError", WithOnResponse(func(resp ResponseMutator) error { return fmt.Errorf("onResponse error") })},
 	}
@@ -374,25 +376,6 @@ func TestRequest_CallbackErrors(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestSetDefaultClient_Boundaries(t *testing.T) {
-	t.Run("nil client", func(t *testing.T) {
-		if err := SetDefaultClient(nil); err == nil {
-			t.Error("expected error for nil client")
-		}
-	})
-
-	t.Run("closed client", func(t *testing.T) {
-		cfg := DefaultConfig()
-		cfg.Security.AllowPrivateIPs = true
-		client, _ := New(cfg)
-		_ = client.Close()
-
-		if err := SetDefaultClient(client); err == nil {
-			t.Error("expected error for closed client")
-		}
-	})
 }
 
 func TestCopyConfig(t *testing.T) {
@@ -798,14 +781,29 @@ func TestBuildURLCaseInsensitiveScheme(t *testing.T) {
 // TestSetDefaultClient_NilRejected pins the nil guard: storing a nil Client
 // would make the next package-level Get dereference nil far from the
 // misconfigured call site.
-func TestSetDefaultClient_NilRejected(t *testing.T) {
+// TestSetDefaultClient_ErrorPaths covers the default-client setter guards
+// (merged from the former TestSetDefaultClient_NilRejected and
+// TestSetDefaultClient_Boundaries): a nil client and an already-closed client
+// must both be rejected with a descriptive error.
+func TestSetDefaultClient_ErrorPaths(t *testing.T) {
 	var nilClient Client // intentionally nil: exercises the guard
 	err := SetDefaultClient(nilClient)
 	if err == nil {
 		t.Fatal("expected SetDefaultClient(nil) to return an error")
 	}
-	if !strings.Contains(err.Error(), "nil client") {
-		t.Errorf("error = %v, want a nil-client message", err)
+	if !errors.Is(err, ErrNilClient) {
+		t.Errorf("error = %v, want it to wrap ErrNilClient", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Security.AllowPrivateIPs = true
+	closed, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = closed.Close()
+	if err := SetDefaultClient(closed); err == nil {
+		t.Error("expected error for closed client")
 	}
 }
 
@@ -830,5 +828,54 @@ func TestClient_OptionApplyErrorSurfaces(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failed to apply request option") {
 		t.Errorf("error = %v, want it to mention the option-apply failure", err)
+	}
+
+	// The error must be the unified *ClientError surface: errors.As holds,
+	// the type is validation (never retried), and the URL is redacted-safe.
+	var ce *engine.ClientError
+	if !errors.As(err, &ce) {
+		t.Fatalf("errors.As(*engine.ClientError) = false, err = %T (%v)", err, err)
+	}
+	if ce.Type != engine.ErrorTypeValidation {
+		t.Errorf("ClientError.Type = %v, want ErrorTypeValidation", ce.Type)
+	}
+	if ce.IsRetryable() {
+		t.Error("option-apply errors must not be retryable")
+	}
+}
+
+// TestClient_MiddlewarePathOptionErrorIsClientError covers the middleware
+// chain's option-apply error surface: the facade wraps it with the same
+// engine.NewValidationClientError used by the engine path, so errors.As holds
+// regardless of whether middlewares are configured.
+func TestClient_MiddlewarePathOptionErrorIsClientError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	cfg := testConfig()
+	cfg.Middleware.Middlewares = []MiddlewareFunc{
+		func(next Handler) Handler { return next }, // passthrough: keeps the middleware path active
+	}
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() with middleware: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	_, err = client.Get(server.URL, WithMaxRetries(-1))
+	if err == nil {
+		t.Fatal("expected the invalid option to fail the request")
+	}
+	var ce *engine.ClientError
+	if !errors.As(err, &ce) {
+		t.Fatalf("errors.As(*engine.ClientError) = false on the middleware path, err = %T (%v)", err, err)
+	}
+	if ce.Type != engine.ErrorTypeValidation {
+		t.Errorf("ClientError.Type = %v, want ErrorTypeValidation", ce.Type)
+	}
+	if ce.IsRetryable() {
+		t.Error("middleware-path option-apply errors must not be retryable")
 	}
 }

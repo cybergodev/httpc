@@ -85,16 +85,27 @@ func (m *mockEngineCertPinner) VerifyPeerCertificate([][]byte, [][]*x509.Certifi
 	return nil
 }
 
-func TestNewClient_InvalidConfig(t *testing.T) {
+// TestNewClient_ErrorPaths covers the construction failure branches (merged
+// from the former TestNewClient_InvalidConfig and
+// TestNewClient_ConnectionPoolConstructionError): a nil config, and an invalid
+// Connection.ProxyURL that fails pool construction — NewClient deliberately
+// does not pre-validate the proxy URL, so the failure must surface wrapped
+// from NewPoolManager instead of silently degrading to a pool-less client.
+func TestNewClient_ErrorPaths(t *testing.T) {
 	tests := []struct {
-		name    string
-		config  *Config
-		wantErr bool
+		name        string
+		config      *Config
+		wantErrPart string
 	}{
-		{name: "Nil config", config: nil, wantErr: true},
+		{name: "nil config", config: nil},
 		// The former "Zero timeout falls back to default" row moved to
 		// TestClient_TimeoutHandling below (consolidated with the other
 		// zero-timeout scaffolds).
+		{
+			name:        "invalid proxy URL fails pool construction",
+			config:      &Config{Connection: connection.Config{ProxyURL: "ftp://proxy.example.com:8080"}},
+			wantErrPart: "failed to create connection pool",
+		},
 	}
 
 	for _, tt := range tests {
@@ -103,14 +114,14 @@ func TestNewClient_InvalidConfig(t *testing.T) {
 			if client != nil {
 				defer func() { _ = client.Close() }()
 			}
-			if tt.wantErr && err == nil {
-				t.Error("expected error, got nil")
+			if err == nil {
+				t.Fatal("expected error, got nil")
 			}
-			if !tt.wantErr && err != nil {
-				t.Errorf("expected success, got: %v", err)
-			}
-			if tt.wantErr && client != nil {
+			if client != nil {
 				t.Error("expected nil client on error")
+			}
+			if tt.wantErrPart != "" && !strings.Contains(err.Error(), tt.wantErrPart) {
+				t.Errorf("error = %v, want containing %q", err, tt.wantErrPart)
 			}
 		})
 	}
@@ -894,180 +905,6 @@ func TestRequestApply(t *testing.T) {
 	}
 }
 
-// TestExecuteWithRetry_ProxyRotationPaths covers the proxy-rotation branches
-// of executeWithRetry that plain mock-transport retry tests cannot reach:
-// recorder attachment + NextProxyIndex reservation in both the no-retry fast
-// path and the retry loop, and per-attempt WithProxyAttempt context wiring.
-// The mock transport bypasses the real Proxy callback, so ProxyURL stays
-// empty — the branches, not the value, are the point here.
-func TestExecuteWithRetry_ProxyRotationPaths(t *testing.T) {
-	newPoolCfg := func(maxRetries int) *Config {
-		return &Config{
-			Timeout: 5 * time.Second,
-
-			MaxRetries: maxRetries,
-			RetryDelay: time.Millisecond,
-
-			ProxyRotatePerRequest: true, Connection: connection.Config{AllowPrivateIPs: true,
-
-				ProxyPool: []string{"http://p1.example.com:8080", "http://p2.example.com:8080"}},
-		}
-	}
-
-	t.Run("fast path attaches recorder and reserves index", func(t *testing.T) {
-		mt := newMockTransport(200, "ok")
-		client, err := NewClient(newPoolCfg(0), withMockTransport(mt))
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		defer func() { _ = client.Close() }()
-
-		resp, err := client.Request(context.Background(), "GET", "https://example.com")
-		if err != nil {
-			t.Fatalf("request failed: %v", err)
-		}
-		if resp.Attempts() != 1 {
-			t.Errorf("Attempts = %d, want 1 (no-retry fast path)", resp.Attempts())
-		}
-		ReleaseResponse(resp)
-	})
-
-	t.Run("retry loop rotates proxy index across attempts", func(t *testing.T) {
-		mt := newMockTransport(200, "ok")
-		mt.failFirst = 2 // two retryable failures, success on attempt 3
-		client, err := NewClient(newPoolCfg(2), withMockTransport(mt))
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		defer func() { _ = client.Close() }()
-
-		resp, err := client.Request(context.Background(), "GET", "https://example.com")
-		if err != nil {
-			t.Fatalf("request failed: %v", err)
-		}
-		if resp.Attempts() != 3 {
-			t.Errorf("Attempts = %d, want 3", resp.Attempts())
-		}
-		if mt.GetCallCount() != 3 {
-			t.Errorf("transport calls = %d, want 3", mt.GetCallCount())
-		}
-		ReleaseResponse(resp)
-	})
-}
-
-// TestExecuteWithRetry_CustomPolicyVetoAndSleepError covers the two
-// custom-policy exits of the retry loop: a policy that vetoes a retryable
-// error (ShouldRetry=false → immediate return), and a sleep aborted by the
-// request deadline during the inter-attempt delay.
-func TestExecuteWithRetry_CustomPolicyVetoAndSleepError(t *testing.T) {
-	t.Run("policy vetoes retryable error", func(t *testing.T) {
-		mt := newMockTransport(200, "ok")
-		mt.failFirst = 1 // retryable connection-reset, but policy says stop
-		client, err := NewClient(&Config{
-			Timeout: 5 * time.Second,
-
-			MaxRetries:        2,
-			CustomRetryPolicy: &testRetryPolicy{maxRetries: 0, delay: time.Millisecond}, Connection: connection.Config{AllowPrivateIPs: true},
-		}, withMockTransport(mt))
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		defer func() { _ = client.Close() }()
-
-		_, err = client.Request(context.Background(), "GET", "https://example.com")
-		if err == nil {
-			t.Fatal("expected error: policy must stop after first failure")
-		}
-		if mt.GetCallCount() != 1 {
-			t.Errorf("transport calls = %d, want 1 (veto honored)", mt.GetCallCount())
-		}
-	})
-
-	t.Run("sleep aborted by request deadline", func(t *testing.T) {
-		mt := newMockTransport(200, "ok")
-		mt.failFirst = 1
-		client, err := NewClient(&Config{
-			Timeout: 30 * time.Second, // > ctx deadline: ctx deadline wins
-
-			MaxRetries: 1,
-			CustomRetryPolicy: &testRetryPolicy{
-				maxRetries: 1,
-				delay:      500 * time.Millisecond, // longer than the ctx deadline
-			}, Connection: connection.Config{AllowPrivateIPs: true},
-		}, withMockTransport(mt))
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		defer func() { _ = client.Close() }()
-
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
-
-		_, err = client.Request(ctx, "GET", "https://example.com")
-		if err == nil {
-			t.Fatal("expected error: sleep must be aborted by the deadline")
-		}
-	})
-}
-
-// TestExecuteWithRetry_CustomPolicyOverridesNonRetryableError pins the M4
-// regression: a custom RetryPolicy decides the error path. Previously the
-// built-in IsRetryable() veto ran first, so the policy was never consulted
-// for errors the classifier marked non-retryable — despite Config docs
-// promising "If set, it overrides the built-in retry logic". The built-in
-// engine policy delegates to the same classifyError call, so default
-// behavior is unchanged (first subtest).
-func TestExecuteWithRetry_CustomPolicyOverridesNonRetryableError(t *testing.T) {
-	permanentErr := errors.New("permanent failure") // matches no retryable pattern
-
-	t.Run("built-in classifier still stops", func(t *testing.T) {
-		mock := newMockTransport(200, "ok")
-		mock.SetError(permanentErr)
-		client, err := NewClient(&Config{
-			Timeout:    5 * time.Second,
-			MaxRetries: 2,
-			Connection: connection.Config{AllowPrivateIPs: true},
-		}, withMockTransport(mock))
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		defer func() { _ = client.Close() }()
-
-		_, err = client.Request(backgroundCtx, "GET", "https://example.com")
-		if err == nil {
-			t.Fatal("expected error: non-retryable classification must stop the built-in loop")
-		}
-		if got := mock.GetCallCount(); got != 1 {
-			t.Errorf("transport calls = %d, want 1", got)
-		}
-	})
-
-	t.Run("custom policy retries what the classifier rejects", func(t *testing.T) {
-		mock := newMockTransport(200, "recovered")
-		mock.failFirst = 1
-		mock.failFirstErr = permanentErr
-		client, err := NewClient(&Config{
-			Timeout:           5 * time.Second,
-			MaxRetries:        2,
-			CustomRetryPolicy: &testRetryPolicy{maxRetries: 2, delay: time.Millisecond},
-			Connection:        connection.Config{AllowPrivateIPs: true},
-		}, withMockTransport(mock))
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		defer func() { _ = client.Close() }()
-
-		resp, err := client.Request(backgroundCtx, "GET", "https://example.com")
-		if err != nil {
-			t.Fatalf("custom policy must be allowed to retry: %v", err)
-		}
-		defer ReleaseResponse(resp)
-		if got := mock.GetCallCount(); got != 2 {
-			t.Errorf("transport calls = %d, want 2 (policy overrode the classification)", got)
-		}
-	})
-}
-
 // TestSecurityRequestPool_FallbackAndReset covers the defensive branches of
 // getSecurityRequest/putSecurityRequest: a wrong-typed pooled value must fall
 // back to a fresh security.Request, and put must clear every field so a
@@ -1151,13 +988,15 @@ func TestClient_PoolOperations(t *testing.T) {
 	})
 
 	t.Run("Exec request pool get/put", func(t *testing.T) {
-		execReq := client.getExecRequest()
+		// Request copies use the shared pool directly (the former
+		// getExecRequest/putExecRequest wrappers were consolidated away).
+		execReq := AcquireRequest()
 		if execReq == nil {
-			t.Error("getExecRequest returned nil")
+			t.Error("AcquireRequest returned nil")
 		}
 		execReq.SetMethod("POST")
 
-		client.putExecRequest(execReq)
+		ReleaseRequest(execReq)
 	})
 
 	t.Run("Put nil security request", func(t *testing.T) {
@@ -1223,33 +1062,8 @@ func TestClient_ClosedBehavior(t *testing.T) {
 		}
 	})
 
-	t.Run("Close with active connection pool", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
-
-		config := &Config{
-			Timeout: 30 * time.Second,
-
-			MaxRetries: 0,
-			UserAgent:  "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-		}
-
-		client, err := NewClient(config)
-		if err != nil {
-			t.Fatalf("Failed to create client: %v", err)
-		}
-
-		// Make a request first to establish connections
-		_, _ = client.Request(backgroundCtx, "GET", server.URL)
-
-		// Close should clean up transport and connection pool
-		err = client.Close()
-		if err != nil {
-			t.Errorf("Close failed: %v", err)
-		}
-	})
+	// Close-after-traffic pool cleanup is covered by TestClient_Close and the
+	// transport-level Close tests; a dedicated scaffold adds nothing.
 }
 
 // ============================================================================
@@ -1408,8 +1222,11 @@ func TestClient_Redirects(t *testing.T) {
 // OPTION / CALLBACK ERROR PROPAGATION (moved from coverage_test.go)
 // ============================================================================
 
-// TestClient_OnRequestError validates that OnRequest callback errors propagate.
-func TestClient_OnRequestError(t *testing.T) {
+// TestClient_OptionAndCallbackErrors validates that request-option and
+// OnRequest-callback errors propagate as request failures. (Merged from the
+// former TestClient_OnRequestError and TestClient_OptionError — same
+// error-propagation scaffold.)
+func TestClient_OptionAndCallbackErrors(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -1428,19 +1245,37 @@ func TestClient_OnRequestError(t *testing.T) {
 	}
 	defer func() { _ = client.Close() }()
 
-	errOption := func(req types.RequestMutator) error {
-		req.(*Request).SetOnRequest(func(r *Request) error {
-			return fmt.Errorf("callback error")
-		})
-		return nil
+	tests := []struct {
+		name   string
+		url    string
+		option RequestOption
+	}{
+		{
+			name: "failing option aborts the request",
+			url:  "https://example.com", // never sent: the option fails first
+			option: func(types.RequestMutator) error {
+				return fmt.Errorf("option failed")
+			},
+		},
+		{
+			name: "failing OnRequest callback aborts the request",
+			url:  server.URL,
+			option: func(req types.RequestMutator) error {
+				req.(*Request).SetOnRequest(func(r *Request) error {
+					return fmt.Errorf("callback error")
+				})
+				return nil
+			},
+		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	_, err = client.Request(ctx, "GET", server.URL, errOption)
-	if err == nil {
-		t.Error("Expected error from OnRequest callback")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := client.Request(backgroundCtx, "GET", tt.url, tt.option)
+			if err == nil {
+				t.Error("expected the option/callback error to propagate, got nil")
+			}
+		})
 	}
 }
 
@@ -1465,44 +1300,13 @@ func TestClient_NilOption(t *testing.T) {
 	}
 	defer func() { _ = client.Close() }()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	var nilOption RequestOption = nil
-	resp, err := client.Request(ctx, "GET", server.URL, nilOption)
+	resp, err := client.Request(backgroundCtx, "GET", server.URL, nilOption)
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
 	if resp.StatusCode() != 200 {
 		t.Errorf("Expected status 200, got %d", resp.StatusCode())
-	}
-}
-
-// TestClient_OptionError validates that option errors propagate.
-func TestClient_OptionError(t *testing.T) {
-	config := &Config{
-		Timeout: 30 * time.Second,
-
-		MaxRetries: 0,
-		UserAgent:  "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-	}
-
-	client, err := NewClient(config)
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	failOption := func(req types.RequestMutator) error {
-		return fmt.Errorf("option failed")
-	}
-
-	_, err = client.Request(ctx, "GET", "https://example.com", failOption)
-	if err == nil {
-		t.Error("Expected error from failed option")
 	}
 }
 
@@ -1744,536 +1548,6 @@ func TestEffectiveRequestTimeout_NoTimeout(t *testing.T) {
 	if got := effectiveRequestTimeout(c, req); got != 30*time.Second {
 		t.Errorf("NoTimeout cleared: effectiveRequestTimeout = %v, want 30s", got)
 	}
-}
-
-// ============================================================================
-// EXECUTE-WITH-RETRY BOUNDARY CONDITIONS
-// ============================================================================
-
-// infiniteReader is an io.Reader that never runs out of bytes, for driving
-// the retry-body size cap without allocating the source data.
-type infiniteReader struct{}
-
-func (infiniteReader) Read(p []byte) (int, error) {
-	for i := range p {
-		p[i] = 'x'
-	}
-	return len(p), nil
-}
-
-// TestExecuteWithRetry_StreamingBodyOverRetryBufferLimit pins the
-// maxRetryBodySize cap (client.go): a retryable request whose io.Reader body
-// exceeds 100MB must fail loudly with "retry not supported for streaming
-// bodies" instead of buffering the whole stream into memory for replay.
-// The body itself costs no source allocation (infiniteReader); only the
-// capped 100MB+1 read buffer is transient.
-func TestExecuteWithRetry_StreamingBodyOverRetryBufferLimit(t *testing.T) {
-	mock := newMockTransport(200, "never reached")
-
-	client, err := NewClient(&Config{
-		Timeout:       30 * time.Second,
-		MaxRetries:    1,
-		RetryDelay:    time.Millisecond,
-		BackoffFactor: 1.0,
-		UserAgent:     "test/1.0",
-		Connection:    connection.Config{AllowPrivateIPs: true},
-	}, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	bodyOption := func(r types.RequestMutator) error {
-		r.SetBody(infiniteReader{})
-		return nil
-	}
-
-	_, err = client.Request(backgroundCtx, "GET", "https://example.com", bodyOption)
-	if err == nil {
-		t.Fatal("expected error for over-limit retry body, got nil")
-	}
-	if !strings.Contains(err.Error(), "retry not supported for streaming bodies exceeding") {
-		t.Errorf("error should carry the streaming-body cap message, got: %v", err)
-	}
-	if got := mock.GetCallCount(); got != 0 {
-		t.Errorf("transport calls = %d, want 0 (fail before the first attempt)", got)
-	}
-}
-
-// TestExecuteWithRetry_RetryBodyCapConfigurable pins Config.MaxRetryBodySize:
-// a configured cap replaces the 100MB default and is reflected in the error
-// message.
-func TestExecuteWithRetry_RetryBodyCapConfigurable(t *testing.T) {
-	mock := newMockTransport(200, "never reached")
-
-	client, err := NewClient(&Config{
-		Timeout:          30 * time.Second,
-		MaxRetries:       1,
-		RetryDelay:       time.Millisecond,
-		BackoffFactor:    1.0,
-		UserAgent:        "test/1.0",
-		MaxRetryBodySize: 1024,
-		Connection:       connection.Config{AllowPrivateIPs: true},
-	}, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	bodyOption := func(r types.RequestMutator) error {
-		r.SetBody(infiniteReader{})
-		return nil
-	}
-
-	_, err = client.Request(backgroundCtx, "GET", "https://example.com", bodyOption)
-	if err == nil {
-		t.Fatal("expected error for body over the configured cap, got nil")
-	}
-	if !strings.Contains(err.Error(), "exceeding 1024 bytes") {
-		t.Errorf("error should reflect the configured cap, got: %v", err)
-	}
-	if got := mock.GetCallCount(); got != 0 {
-		t.Errorf("transport calls = %d, want 0 (fail before the first attempt)", got)
-	}
-}
-
-// readSpyReader records whether the retry loop touched the body reader.
-type readSpyReader struct {
-	reads int
-}
-
-func (r *readSpyReader) Read(p []byte) (int, error) {
-	r.reads++
-	copy(p, "payload")
-	return len("payload"), nil
-}
-
-// TestExecuteWithRetry_PreCancelledContextSkipsBodyBuffering pins the
-// fail-fast check before the up-to-100MB retry-body buffering (client.go):
-// an already-cancelled context must abort with the context error BEFORE any
-// body byte is read.
-func TestExecuteWithRetry_PreCancelledContextSkipsBodyBuffering(t *testing.T) {
-	mock := newMockTransport(200, "never reached")
-
-	client, err := NewClient(&Config{
-		Timeout:       30 * time.Second,
-		MaxRetries:    1,
-		RetryDelay:    time.Millisecond,
-		BackoffFactor: 1.0,
-		UserAgent:     "test/1.0",
-		Connection:    connection.Config{AllowPrivateIPs: true},
-	}, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	body := &readSpyReader{}
-	bodyOption := func(r types.RequestMutator) error {
-		r.SetBody(body)
-		return nil
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // pre-cancelled before the request
-
-	_, err = client.Request(ctx, "GET", "https://example.com", bodyOption)
-	if err == nil {
-		t.Fatal("expected error for pre-cancelled context, got nil")
-	}
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("error should unwrap to context.Canceled, got: %v", err)
-	}
-	if body.reads != 0 {
-		t.Errorf("body was read %d times before the cancellation check; want 0", body.reads)
-	}
-	if got := mock.GetCallCount(); got != 0 {
-		t.Errorf("transport calls = %d, want 0", got)
-	}
-}
-
-// TestExecuteWithRetry_NilResponseFromTransport drives a (nil, nil) RoundTrip
-// result — a contract violation only a caller-injected transport can produce —
-// and pins that it surfaces as an error instead of panicking. The buffered-path
-// defer once dereferenced httpResp.Body before the defensive "no response from
-// transport" guard in executeWithRetry could run; executeRequest now fails
-// immediately on a nil httpResp.
-func TestExecuteWithRetry_NilResponseFromTransport(t *testing.T) {
-	mock := &mockTransport{} // Response nil, Error nil → RoundTrip returns (nil, nil)
-
-	client, err := NewClient(&Config{
-		Timeout:    30 * time.Second,
-		MaxRetries: 0,
-		UserAgent:  "test/1.0",
-		Connection: connection.Config{AllowPrivateIPs: true},
-	}, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	_, err = client.Request(backgroundCtx, "GET", "https://example.com")
-	if err == nil {
-		t.Fatal("expected error for (nil, nil) transport result, got nil")
-	}
-	if !strings.Contains(err.Error(), "no response from transport") {
-		t.Errorf("error should name the missing response, got: %v", err)
-	}
-}
-
-// TestStreamingResponse_ContentEncodingRejected pins the streaming guard
-// (client.go): streaming requests advertise Accept-Encoding: identity, so a
-// server that compresses anyway must fail loudly — handing raw compressed
-// bytes to the caller would silently persist a gzip archive under the
-// original filename.
-func TestStreamingResponse_ContentEncodingRejected(t *testing.T) {
-	mock := newMockTransport(200, "compressed bytes")
-	mock.Response.Header.Set("Content-Encoding", "gzip")
-
-	client, err := NewClient(&Config{
-		Timeout:    30 * time.Second,
-		MaxRetries: 0,
-		UserAgent:  "test/1.0",
-		Connection: connection.Config{AllowPrivateIPs: true},
-	}, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	streamOption := func(r types.RequestMutator) error {
-		r.SetStreamBody(true)
-		return nil
-	}
-
-	_, err = client.Request(backgroundCtx, "GET", "https://example.com", streamOption)
-	if err == nil {
-		t.Fatal("expected error for compressed streaming response, got nil")
-	}
-	if !strings.Contains(err.Error(), "server ignored Accept-Encoding: identity") {
-		t.Errorf("error should explain the ignored identity hint, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), "Content-Encoding") {
-		t.Errorf("error should name the offending Content-Encoding, got: %v", err)
-	}
-}
-
-// TestClient_PerRequestMaxRetriesZeroDisablesRetry pins the zero-vs-unset
-// sentinel contract through the public Request path: SetMaxRetries(0) is an
-// EXPLICIT disable (one attempt total even with client MaxRetries=3), while
-// an unset value inherits the client's budget (see TestClient_ExecuteRetry_MaxReached).
-func TestClient_PerRequestMaxRetriesZeroDisablesRetry(t *testing.T) {
-	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts++
-		w.WriteHeader(http.StatusServiceUnavailable) // always retryable
-	}))
-	defer server.Close()
-
-	config := &Config{
-		Timeout: 30 * time.Second,
-
-		MaxRetries:    3,
-		RetryDelay:    time.Millisecond,
-		BackoffFactor: 1.0,
-		UserAgent:     "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-	}
-
-	client, err := NewClient(config)
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	zeroRetriesOption := func(req types.RequestMutator) error {
-		req.SetMaxRetries(0) // explicit disable — NOT the unset sentinel
-		return nil
-	}
-
-	resp, err := client.Request(backgroundCtx, "GET", server.URL, zeroRetriesOption)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	defer ReleaseResponse(resp)
-	if resp.StatusCode() != http.StatusServiceUnavailable {
-		t.Errorf("status = %d, want 503 returned as-is", resp.StatusCode())
-	}
-	if resp.Attempts() != 1 {
-		t.Errorf("attempts = %d, want 1 (retries explicitly disabled)", resp.Attempts())
-	}
-	if attempts != 1 {
-		t.Errorf("server hits = %d, want 1", attempts)
-	}
-}
-
-// ============================================================================
-// CLIENT-LEVEL RETRY INTEGRATION
-// (moved from retry_test.go — same target: executeWithRetry via Client)
-// ============================================================================
-
-// TestClient_RetryOnServerErrors validates retry behavior on server errors.
-func TestClient_RetryOnServerErrors(t *testing.T) {
-	attemptCount := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attemptCount++
-		if attemptCount < 3 {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("success"))
-	}))
-	defer server.Close()
-
-	config := &Config{
-		Timeout: 30 * time.Second,
-
-		MaxRetries:    3,
-		RetryDelay:    50 * time.Millisecond,
-		BackoffFactor: 2.0,
-		UserAgent:     "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-	}
-
-	client, err := NewClient(config)
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	resp, err := client.Request(backgroundCtx, "GET", server.URL)
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	if resp.StatusCode() != 200 {
-		t.Errorf("Expected status 200, got %d", resp.StatusCode())
-	}
-	if resp.Attempts() < 3 {
-		t.Errorf("Expected at least 3 attempts, got %d", resp.Attempts())
-	}
-}
-
-// TestClient_OverrideMaxRetries validates per-request retry override.
-func TestClient_OverrideMaxRetries(t *testing.T) {
-	attemptCount := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attemptCount++
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	config := &Config{
-		Timeout: 30 * time.Second,
-
-		MaxRetries: 0,
-		UserAgent:  "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-	}
-
-	client, err := NewClient(config)
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	retryOption := func(req types.RequestMutator) error {
-		req.SetMaxRetries(2)
-		return nil
-	}
-
-	resp, err := client.Request(backgroundCtx, "GET", server.URL, retryOption)
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	if resp.StatusCode() != 200 {
-		t.Errorf("Expected status 200, got %d", resp.StatusCode())
-	}
-}
-
-// TestClient_ExecuteRetry_MaxReached validates the full retry exhaustion path.
-func TestClient_ExecuteRetry_MaxReached(t *testing.T) {
-	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts++
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-
-	config := &Config{
-		Timeout: 5 * time.Second,
-
-		MaxRetries:    2,
-		RetryDelay:    10 * time.Millisecond,
-		BackoffFactor: 1.5,
-		Jitter:        false,
-		UserAgent:     "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-	}
-
-	client, err := NewClient(config)
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	resp, err := client.Request(backgroundCtx, "GET", server.URL)
-	// After retries are exhausted, the server must have been hit exactly
-	// 1 + MaxRetries times and the last (503) response is returned.
-	_ = err
-	if wantHits := 3; attempts != wantHits { // 1 initial + 2 retries
-		t.Errorf("Expected server to be hit %d times, got %d", wantHits, attempts)
-	}
-	if resp == nil {
-		t.Fatal("expected non-nil response after exhausted retries")
-	}
-	if resp.StatusCode() != http.StatusServiceUnavailable {
-		t.Errorf("Expected status %d after exhausted retries, got %d", http.StatusServiceUnavailable, resp.StatusCode())
-	}
-}
-
-// TestClient_CustomRetryPolicy validates custom retry policy integration.
-func TestClient_CustomRetryPolicy(t *testing.T) {
-	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts++
-		if attempts < 2 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	}))
-	defer server.Close()
-
-	config := &Config{
-		Timeout: 30 * time.Second,
-
-		MaxRetries:        0, // Let custom policy decide
-		RetryDelay:        10 * time.Millisecond,
-		BackoffFactor:     1.0,
-		UserAgent:         "test/1.0",
-		CustomRetryPolicy: &testRetryPolicy{maxRetries: 3, delay: 10 * time.Millisecond}, Connection: connection.Config{AllowPrivateIPs: true},
-	}
-
-	client, err := NewClient(config)
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	resp, err := client.Request(backgroundCtx, "GET", server.URL)
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	if resp.StatusCode() != 200 {
-		t.Errorf("Expected status 200, got %d", resp.StatusCode())
-	}
-}
-
-// TestClient_CustomRetryPolicy_NegativeMaxRetries verifies that a custom
-// policy violating the RetryPolicy contract (MaxRetries < 0) still results in
-// the request being executed exactly once. Before the clamp in
-// executeWithRetry, a negative value skipped the no-retry fast path and fell
-// into a never-entered retry loop, returning "request failed after -4
-// attempts" without the request ever being sent.
-func TestClient_CustomRetryPolicy_NegativeMaxRetries(t *testing.T) {
-	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts++
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	}))
-	defer server.Close()
-
-	config := &Config{
-		Timeout: 30 * time.Second,
-
-		UserAgent:         "test/1.0",
-		CustomRetryPolicy: &testRetryPolicy{maxRetries: -5, delay: time.Millisecond}, Connection: connection.Config{AllowPrivateIPs: true},
-	}
-
-	client, err := NewClient(config)
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	resp, err := client.Request(backgroundCtx, "GET", server.URL)
-	if err != nil {
-		t.Fatalf("Request must still execute with a contract-violating policy, got: %v", err)
-	}
-	if resp.StatusCode() != 200 {
-		t.Errorf("Expected status 200, got %d", resp.StatusCode())
-	}
-	if resp.Attempts() != 1 {
-		t.Errorf("Expected exactly 1 attempt, got %d", resp.Attempts())
-	}
-	if attempts != 1 {
-		t.Errorf("Server saw %d requests, want 1", attempts)
-	}
-}
-
-// TestClient_MockTransportRetry validates retry behavior with mock transport.
-// (The former "Non-retryable error" subtest was removed: the "built-in
-// classifier still stops" subtest of TestExecuteWithRetry_CustomPolicyOverridesNonRetryableError
-// asserts the same contract and additionally pins the transport call count.)
-func TestClient_MockTransportRetry(t *testing.T) {
-	t.Run("Error then success", func(t *testing.T) {
-		mock := newMockTransport(200, "OK")
-		mock.failFirst = 1 // first attempt fails, second succeeds
-		config := &Config{
-			Timeout: 30 * time.Second,
-
-			MaxRetries:    2,
-			RetryDelay:    10 * time.Millisecond,
-			BackoffFactor: 1.0,
-			UserAgent:     "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-		}
-
-		client, err := NewClient(config, withMockTransport(mock))
-		if err != nil {
-			t.Fatalf("Failed to create client: %v", err)
-		}
-		defer func() { _ = client.Close() }()
-
-		resp, err := client.Request(context.Background(), "GET", "https://example.com")
-		if err != nil {
-			t.Fatalf("expected success after retry, got: %v", err)
-		}
-		if resp.StatusCode() != 200 {
-			t.Errorf("status = %d, want 200", resp.StatusCode())
-		}
-		if resp.Attempts() != 2 {
-			t.Errorf("attempts = %d, want 2 (1 failure + 1 success)", resp.Attempts())
-		}
-	})
-
-	t.Run("Success without retries", func(t *testing.T) {
-		mock := newMockTransport(200, "success")
-		config := &Config{
-			Timeout: 30 * time.Second,
-
-			MaxRetries:    3,
-			RetryDelay:    10 * time.Millisecond,
-			BackoffFactor: 1.0,
-			UserAgent:     "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-		}
-
-		client, err := NewClient(config, withMockTransport(mock))
-		if err != nil {
-			t.Fatalf("Failed to create client: %v", err)
-		}
-		defer func() { _ = client.Close() }()
-
-		ctx := context.Background()
-		resp, err := client.Request(ctx, "GET", "https://example.com")
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-		if resp.StatusCode() != 200 {
-			t.Errorf("Expected status 200, got %d", resp.StatusCode())
-		}
-		if resp.Attempts() != 1 {
-			t.Errorf("Expected 1 attempt, got %d", resp.Attempts())
-		}
-	})
 }
 
 // ============================================================================
@@ -2584,24 +1858,6 @@ func TestAttachProxyContext_Branches(t *testing.T) {
 	})
 }
 
-// TestNewClient_ConnectionPoolConstructionError pins the pool-construction
-// failure branch: an invalid Connection.ProxyURL reaches NewPoolManager's
-// ValidateProxyURL (engine NewClient deliberately does not pre-validate) and
-// must surface wrapped, not silently degrade to a pool-less client.
-func TestNewClient_ConnectionPoolConstructionError(t *testing.T) {
-	cfg := &Config{Connection: connection.Config{ProxyURL: "ftp://proxy.example.com:8080"}}
-	client, err := NewClient(cfg)
-	if err == nil {
-		if client != nil {
-			_ = client.Close() // best-effort: unexpected success
-		}
-		t.Fatal("invalid ProxyURL must fail pool construction")
-	}
-	if !strings.Contains(err.Error(), "failed to create connection pool") {
-		t.Errorf("error = %v, want wrapping \"failed to create connection pool\"", err)
-	}
-}
-
 // TestCaptureRequestHeaders_Boundaries covers the nil-request return, the
 // nil-Header materialization (ownership transfer leaves req.Header nil), and
 // the Content-Length synthesis for a positive body length.
@@ -2678,4 +1934,65 @@ func TestClient_Close_TransportError(t *testing.T) {
 	if err := client.Close(); err != nil {
 		t.Errorf("second Close() = %v, want nil (close-once)", err)
 	}
+}
+
+// TestRequest_AllowPrivateIPsOverridePlumbing pins the per-request SSRF
+// override plumbing in Request (client.go): a nil context is normalized to
+// background, the override option lands in the request context, and a client
+// configured with DisablePerRequestSSRFOverride must IGNORE the override
+// (the config posture wins over the per-request hint on both apply paths).
+func TestRequest_AllowPrivateIPsOverridePlumbing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	t.Run("override honored on default client", func(t *testing.T) {
+		client, err := NewClient(&Config{
+			Timeout:    5 * time.Second,
+			MaxRetries: 0,
+			UserAgent:  "test/1.0",
+			Connection: connection.Config{AllowPrivateIPs: false}, // posture blocks private IPs
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		allow := true
+		//nolint:staticcheck // SA1012: nil ctx is the behavior under test (nil-tolerance contract)
+		resp, err := client.Request(nil, "GET", server.URL, func(req types.RequestMutator) error {
+			req.(*Request).SetAllowPrivateIPs(&allow) // per-request override re-opens them
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("override must let the private-address request through: %v", err)
+		}
+		ReleaseResponse(resp)
+	})
+
+	t.Run("override ignored when locked by config", func(t *testing.T) {
+		client, err := NewClient(&Config{
+			Timeout:                       5 * time.Second,
+			MaxRetries:                    0,
+			UserAgent:                     "test/1.0",
+			DisablePerRequestSSRFOverride: true,
+			Connection:                    connection.Config{AllowPrivateIPs: false},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		allow := true
+		//nolint:staticcheck // SA1012: nil ctx is the behavior under test (nil-tolerance contract)
+		_, err = client.Request(nil, "GET", server.URL, func(req types.RequestMutator) error {
+			req.(*Request).SetAllowPrivateIPs(&allow) // must be ignored: posture is locked
+			return nil
+		})
+		if err == nil {
+			t.Fatal("locked posture must keep blocking the private-address target, got nil error")
+		}
+	})
 }

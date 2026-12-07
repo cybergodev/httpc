@@ -1,59 +1,64 @@
-// Package fingerprint implements browser transport fingerprinting (TLS
-// ClientHello + HTTP/2 frames + ordered, case-exact header block) as a
-// standard net/http RoundTripper, so the httpc engine (redirects, retries,
-// middleware, streaming) stays authoritative.
+// Package fingerprint implements browser transport fingerprinting
+// (TLS ClientHello + HTTP/2 frames + ordered, case-exact header block)
+// as a standard net/http RoundTripper, so the httpc engine (redirects,
+// retries, middleware, streaming) stays authoritative.
 //
-// The transport is github.com/bogdanfinn/tls-client (BSD-3): it owns the uTLS
-// handshake, the HTTP/2 frame layer and the HTTP/1.1 writer that preserves
-// header casing. What this package keeps is everything the fingerprint data
-// and the httpc contract depend on — the browser profiles and their
-// ClientHello specs, the per-method header pipeline, redirect-hop coherence,
-// proxy-pool integration, SSRF pre-flight, response decoding, and the
-// certificate-pinning adapter. httpc depends on none of enetx/http,
+// The transport is github.com/bogdanfinn/tls-client (BSD-3):
+// it owns the uTLS handshake, the HTTP/2 frame layer,
+// and the HTTP/1.1 writer that preserves header casing.
+// What this package keeps is everything the fingerprint data and the httpc contract depend on —
+// the browser profiles and their ClientHello specs, the per-method header pipeline,
+// redirect-hop coherence, proxy-pool integration, SSRF pre-flight, response decoding,
+// and the certificate-pinning adapter. httpc depends on none of enetx/http,
 // enetx/http2 or refraction-networking/utls for this path any more.
 //
 // Design notes:
-//   - One backend (one tls-client instance) per proxy selection is cached; the
-//     httpc proxy pool (rotation, circuit breaking, ProxyRecorder attribution)
-//     continues to govern selection via PoolManager.SelectProxy. Proxies are
-//     baked in at construction and never swapped at runtime: tls-client's
-//     SetProxy rebuilds its transport in place without a lock, which races
-//     with in-flight requests, so rotation happens by picking a different
-//     cached backend instead.
-//   - Redirects are NOT followed by the backend: the adapter is a plain
-//     http.RoundTripper, so the engine's http.Client CheckRedirect policy
-//     drives the chain. Redirect hops stay browser-coherent (redirect.go):
+//   - One backend (one tls-client instance) per proxy selection is cached;
+//     the httpc proxy pool (rotation, circuit breaking, ProxyRecorder attribution)
+//     continues to govern selection via PoolManager.SelectProxy.
+//     Proxies are baked in at construction and never swapped at runtime:
+//     tls-client's SetProxy rebuilds its transport in place without a lock,
+//     which races with in-flight requests,
+//     so rotation happens by picking a different cached backend instead.
+//   - Redirects are NOT followed by the backend:
+//     the adapter is a plain http.RoundTripper,
+//     so the engine's http.Client CheckRedirect policy drives the chain.
+//     Redirect hops stay browser-coherent (redirect.go):
 //     sec-fetch-site is recomputed against the previous hop's URL,
-//     sec-fetch-user is dropped after the first hop, and a 301/302/303
-//     downgraded fetch chain keeps fetch-style header tables.
-//   - Protocol negotiation is the transport's own (ALPN over the profile's
-//     ClientHello). Connection.EnableHTTP2=false rewrites the ALPN list to
-//     http/1.1 and pins the stack to HTTP/1.1, mirroring the standard
-//     transport's protocol choice. HTTP/3 is deliberately never attempted: a
-//     QUIC connection uses a separate TLS stack that bypasses the certificate
-//     pinner, and it would also break the single-fingerprint invariant across
-//     a connection's lifetime.
-//   - The browser profile's header set is authoritative: the per-request
-//     pipeline replaces same-named request headers (User-Agent, Accept,
-//     Accept-Language, ...) so the wire stays coherent with the spoofed
-//     ClientHello. Custom headers pass through untouched.
-//   - Certificate pinning IS supported on this path: the public
-//     CertificatePinner runs as the transport's Pin hook on every
-//     fingerprinted handshake (under InsecureSkipVerify it becomes the only
-//     gate, pinning the leaf — the same trust model as the pooled transport
-//     path).
+//     sec-fetch-user is dropped after the first hop,
+//     and a 301/302/303 downgraded fetch chain keeps fetch-style header tables.
+//   - Protocol negotiation is the transport's own (ALPN over the profile's ClientHello).
+//     Connection.EnableHTTP2=false rewrites the ALPN list to http/1.1,
+//     pinning the stack to HTTP/1.1; this mirrors the standard transport's protocol choice.
+//     HTTP/3 is deliberately never attempted:
+//     a QUIC connection uses a separate TLS stack that bypasses the certificate pinner,
+//     and it would also break the single-fingerprint invariant across a connection's lifetime.
+//   - The browser profile's header set is authoritative:
+//     the per-request pipeline replaces same-named request headers (User-Agent,
+//     Accept, Accept-Language, ...) so the wire stays coherent with the spoofed ClientHello.
+//     Custom headers pass through untouched.
+//   - Certificate pinning IS supported on this path:
+//     the public CertificatePinner runs as the transport's Pin hook,
+//     on every fingerprinted handshake (under InsecureSkipVerify it becomes the only gate,
+//     pinning the leaf — the same trust model as the pooled transport path).
 //   - Response bodies arrive decoded (gzip/deflate/br/zstd, see decode.go);
-//     the engine sees identity bodies with Content-Length already reset. The
-//     transport's own decompression is switched off so decoding happens once.
-//   - SSRF protection: DIRECT connections dial through the validating dialer
-//     (directdial.go) — resolve once, filter to allowed IPs, dial the
-//     validated IP literals — which is the same dial-layer guarantee the
-//     standard pool has: no TOCTOU window and no mixed-record pass. A
-//     request-time pre-flight (ssrf.go) runs as defense-in-depth and fails
-//     blocked targets before any dial. PROXIED requests cannot pin (the
-//     proxy resolves the target itself), so the pre-flight is their
-//     enforcement — identical in rule and residual to the standard path's
-//     validateProxiedTarget.
+//     the engine sees identity bodies with Content-Length already reset.
+//     The transport's own decompression is switched off so decoding happens once.
+//   - SSRF protection:
+//     DIRECT connections dial through the validating dialer (directdial.go) —
+//     resolve once, filter to allowed IPs, dial the validated IP literals —
+//     which is the same dial-layer guarantee the standard pool has:
+//     no TOCTOU window and no mixed-record pass.
+//     A request-time pre-flight (ssrf.go) runs as defense-in-depth,
+//     and fails blocked targets before any dial.
+//     PROXIED requests pin exactly like direct ones: a CONNECT/SOCKS tunnel
+//     is a byte pipe, the target's TLS handshake is end-to-end, and every
+//     backend — per-proxy included — installs the pinner (transport.go,
+//     WithCertificatePinner; only the dialer differs, proxydial.go).
+//     The pre-flight stays on BOTH paths as defense-in-depth;
+//     the residual trust boundary on the proxy path is unchanged: the
+//     proxy's remote resolver answers first (the standard path's
+//     validateProxiedTarget carries the same residual).
 package fingerprint
 
 import (
@@ -84,13 +89,13 @@ type Config struct {
 	// runs unless the user explicitly opted out (verify-by-default).
 	InsecureSkipVerify bool
 
-	// AllowPrivateIPs mirrors Security.AllowPrivateIPs: when false, the
-	// pre-flight SSRF check runs for every request.
+	// AllowPrivateIPs mirrors Security.AllowPrivateIPs:
+	// when false, the pre-flight SSRF check runs for every request.
 	AllowPrivateIPs bool
 
-	// EnableHTTP2 mirrors Connection.EnableHTTP2. When false, the backend is
-	// pinned to HTTP/1.1 (ALPN restricted) so the fingerprint path honors
-	// the same protocol choice as the standard stack.
+	// EnableHTTP2 mirrors Connection.EnableHTTP2.
+	// When false, the backend is pinned to HTTP/1.1 (ALPN restricted)
+	// so the fingerprint path honors the same protocol choice as the standard stack.
 	EnableHTTP2 bool
 
 	// ExemptNets mirrors Security.SSRFExemptCIDRs (pre-parsed).
@@ -102,32 +107,39 @@ type Config struct {
 	BlockBenchmarkRange bool
 
 	// DisableSessionTickets mirrors Security.TLSFingerprintDisableSessionTickets:
-	// true forces a full TLS handshake on every connection by turning the
-	// transport's session-ticket cache off. Without it the transport resumes
-	// sessions on profiles whose ClientHello carries a pre_shared_key
-	// extension (the Chrome profiles) — per backend, so proxy pools never
-	// share ticket state — exactly like a real browser revisiting a host.
+	// true forces a full TLS handshake on every connection
+	// by turning the transport's session-ticket cache off.
+	// Without it the transport resumes sessions on profiles whose ClientHello
+	// carries a pre_shared_key extension
+	// (the Chrome profiles) — per backend, so proxy pools never share ticket state —
+	// exactly like a real browser revisiting a host.
 	DisableSessionTickets bool
 
-	// CertPinner, when set, runs as the transport's certificate-pin hook on
-	// every fingerprinted TLS handshake (nil disables pinning).
+	// DisableRedirectOriginRefererRewrite mirrors
+	// Security.DisableRedirectOriginRefererRewrite: true restores the
+	// byte-for-byte Origin/Referer inheritance of previous releases on
+	// redirect hops instead of the browser Fetch semantics (Origin "null",
+	// Referer per the previous response's Referrer-Policy).
+	DisableRedirectOriginRefererRewrite bool
+
+	// CertPinner, when set, runs as the transport's certificate-pin hook on every fingerprinted TLS handshake
+	// (nil disables pinning).
 	CertPinner certPinner
 
 	// Pool is the owning connection PoolManager (may be nil in tests); it
 	// supplies proxy selection and circuit-breaker reporting.
 	Pool *connection.PoolManager
 
-	// DNSLookup overrides the resolver used by the pre-flight SSRF check and
-	// the validating direct dialer (nil = system resolver). The engine passes
-	// PoolManager.DoHLookup() so those checks resolve through the same DoH
-	// resolver the standard dial path uses — otherwise DoH-enabled configs
-	// could have the fingerprint checks disagree with the dials.
+	// DNSLookup overrides the resolver used by the pre-flight SSRF check
+	// and the validating direct dialer (nil = system resolver).
+	// The engine passes PoolManager.DoHLookup(),
+	// so those checks resolve through the same DoH resolver the standard dial path uses —
+	// otherwise DoH-enabled configs could have the fingerprint checks disagree with the dials.
 	DNSLookup func(ctx context.Context, host string) ([]net.IPAddr, error)
 
-	// ResolveCache, when set, fronts the pre-flight's resolve-and-filter with
-	// the opt-in TTL cache (PoolManager.SSRFResolveCache()). The validating
-	// direct dialer deliberately never uses it — dial-time resolution stays
-	// fresh per connection.
+	// ResolveCache, when set, fronts the pre-flight's resolve-and-filter with the opt-in TTL cache
+	// (PoolManager.SSRFResolveCache()). The validating direct dialer deliberately never uses it —
+	// dial-time resolution stays fresh per connection.
 	ResolveCache *validation.ResolveCache
 }
 
@@ -144,10 +156,30 @@ type Adapter struct {
 	// perProxy holds one transport stack per proxy (keyed by the proxy URL
 	// string) so connection pools never mix hops. Read-mostly with rare
 	// inserts: readers take no lock (atomic COW snapshot), inserts serialize
-	// on mu and replace the map.
+	// on mu and replace the snapshot.
+	//
+	// The snapshot is bounded FIFO (maxPerProxyBackends): on every supported
+	// path the working set fits the configured proxy set (a fixed ProxyPool
+	// or a single ProxyURL — the engine selects only from those), one backend
+	// per distinct proxy URL string. A caller that mints a unique proxy URL
+	// per request (session tokens embedded in userinfo/query) evicts the
+	// oldest backend instead of growing the set without bound.
 	mu        sync.Mutex
-	perProxy  atomic.Pointer[map[string]*backend]
+	perProxy  atomic.Pointer[proxyBackendSet]
 	closeOnce sync.Once
+}
+
+// maxPerProxyBackends bounds the per-proxy backend snapshot (FIFO eviction).
+// 64 comfortably exceeds any sane proxy pool; a miss only costs a rebuild
+// with fresh connection pools.
+const maxPerProxyBackends = 64
+
+// proxyBackendSet is the copy-on-write payload of the perProxy snapshot:
+// the key→backend map plus the insertion order that bounds it FIFO.
+// Immutable after publication — readers never lock.
+type proxyBackendSet struct {
+	m     map[string]*backend
+	order []string // insertion order, oldest first — the eviction walk
 }
 
 // NewAdapter constructs the adapter. The preset must already be validated
@@ -238,15 +270,18 @@ func (a *Adapter) RoundTrip(req *http.Request) (*http.Response, error) {
 	forkReq := toForkRequest(wire)
 	applyProfileHeaders(&forkReq.Header, tableMethodFor(wire, facts), b.profile, b.os)
 	applyRedirectOverrides(&forkReq.Header, facts)
+	applyOriginRefererOverrides(&forkReq.Header, facts, !a.cfg.DisableRedirectOriginRefererRewrite)
 
 	forkResp, err := b.RoundTrip(forkReq)
 
 	// Circuit-breaker reporting for the selected proxy: only proxy-leg
 	// failures (establishing the tunnel — see proxyLegError) count against
 	// the proxy; completed exchanges — and target-leg failures, where the
-	// proxy did its job — count for it. This mirrors the standard path's
-	// documented scope (proxypool.ReportFailure observes first-hop dial
-	// outcomes ONLY).
+	// proxy did its job — count for it. The PRINCIPLE mirrors the standard
+	// path (establishment failures count, target failures do not), but the
+	// class set is wider: proxypool.ReportFailure observes raw first-hop
+	// dial outcomes ONLY, while this dialer also sees TLS/CONNECT/SOCKS
+	// establishment failures directly.
 	if proxy != nil {
 		if isProxyLegFailure(err) {
 			a.reportProxy(proxy, false)
@@ -402,8 +437,8 @@ func (a *Adapter) backendFor(proxy *url.URL) (*backend, error) {
 		return a.base, nil
 	}
 	key := proxy.String()
-	if m := a.perProxy.Load(); m != nil {
-		if b, ok := (*m)[key]; ok {
+	if s := a.perProxy.Load(); s != nil {
+		if b, ok := s.m[key]; ok {
 			return b, nil
 		}
 	}
@@ -411,8 +446,8 @@ func (a *Adapter) backendFor(proxy *url.URL) (*backend, error) {
 	defer a.mu.Unlock()
 	// Re-check under the insert lock: a concurrent miss for the same proxy
 	// may have finished the build between the unlocked check and here.
-	if m := a.perProxy.Load(); m != nil {
-		if b, ok := (*m)[key]; ok {
+	if s := a.perProxy.Load(); s != nil {
+		if b, ok := s.m[key]; ok {
 			return b, nil
 		}
 	}
@@ -420,26 +455,46 @@ func (a *Adapter) backendFor(proxy *url.URL) (*backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Copy-on-write insert: readers never lock, so the map is replaced,
-	// never mutated in place.
-	var m map[string]*backend
+	// Copy-on-write insert: readers never lock, so the snapshot is replaced,
+	// never mutated in place. The set is bounded FIFO: a caller minting
+	// unique proxy URL spellings per request evicts the oldest backend
+	// instead of growing without bound. The evicted backend's idle
+	// connections close here; its in-flight ones drain via the transport's
+	// idle timeout — live connections are never torn down (the
+	// MaxRoutedClients precedent).
+	var s *proxyBackendSet
 	if cur := a.perProxy.Load(); cur != nil {
-		m = make(map[string]*backend, len(*cur)+1)
-		maps.Copy(m, *cur)
+		s = &proxyBackendSet{
+			m:     make(map[string]*backend, len(cur.m)+1),
+			order: make([]string, 0, len(cur.order)+1),
+		}
+		maps.Copy(s.m, cur.m)
+		s.order = append(s.order, cur.order...)
 	} else {
-		m = make(map[string]*backend, 1)
+		s = &proxyBackendSet{m: make(map[string]*backend, 1)}
 	}
-	m[key] = b
-	a.perProxy.Store(&m)
+	for len(s.m) >= maxPerProxyBackends {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		if evicted := s.m[oldest]; evicted != nil {
+			evicted.CloseIdleConnections()
+		}
+		delete(s.m, oldest)
+	}
+	s.m[key] = b
+	s.order = append(s.order, key)
+	a.perProxy.Store(s)
 	return b, nil
 }
 
 // isProxyLegFailure reports whether err occurred while establishing the
 // proxy leg — dial/TLS/CONNECT/SOCKS handshake; connectDialer.DialContext
 // wraps every establishment error in proxyLegError, however the transport
-// wraps it further. Only these count against the proxy's circuit, mirroring
-// the standard path's scope (proxypool.ReportFailure observes first-hop dial
-// outcomes ONLY). Target-leg failures — a slow origin timing out through an
+// wraps it further. Only these count against the proxy's circuit. The
+// PRINCIPLE mirrors the standard path (target failures never count), but
+// the class set is wider than proxypool.ReportFailure's raw first-hop dial
+// scope — this dialer additionally observes TLS/CONNECT/SOCKS establishment
+// failures. Target-leg failures — a slow origin timing out through an
 // established tunnel, a broken target certificate, errors while reading the
 // response — report success for the proxy, and caller cancellation is never
 // the proxy's fault.
@@ -454,15 +509,14 @@ func isProxyLegFailure(err error) bool {
 	return errors.As(err, &ple)
 }
 
-// CloseIdleConnections closes every backend's idle connections (base and
-// per-proxy) while keeping the backends themselves usable — the next request
-// dials fresh. Satisfies http.RoundTripper's optional CloseIdleConnections
-// contract, and lets callers force fresh connections (for example to
-// exercise session resumption rather than idle reuse).
+// CloseIdleConnections closes every backend's idle connections
+// (base and per-proxy) while keeping the backends themselves usable — the next request dials fresh.
+// Satisfies http.RoundTripper's optional CloseIdleConnections contract,
+// and lets callers force fresh connections (for example to exercise session resumption rather than idle reuse).
 func (a *Adapter) CloseIdleConnections() {
-	// Snapshot iteration needs no lock: COW maps are never mutated in place.
-	if m := a.perProxy.Load(); m != nil {
-		for _, b := range *m {
+	// Snapshot iteration needs no lock: COW snapshots are never mutated in place.
+	if s := a.perProxy.Load(); s != nil {
+		for _, b := range s.m {
 			b.CloseIdleConnections()
 		}
 	}
@@ -471,17 +525,23 @@ func (a *Adapter) CloseIdleConnections() {
 	}
 }
 
-// Close closes idle connections on every backend (base and per-proxy) and
-// drops the per-proxy backends; the adapter itself remains usable — per-proxy
-// backends are rebuilt lazily on the next proxied request, and the base
-// backend keeps serving direct connections. Safe to call multiple times
-// (subsequent calls are no-ops).
+// Close closes idle connections on every backend (base and per-proxy)
+// and drops the per-proxy backends; the adapter itself remains usable —
+// per-proxy backends are rebuilt lazily on the next proxied request,
+// and the base backend keeps serving direct connections.
+// Safe to call multiple times (subsequent calls are no-ops).
+//
+// The once-only semantics have a documented consequence: a backend rebuilt
+// after Close escapes any further Close — its idle connections are reaped
+// only by the transport's idle timeout, and CloseIdleConnections remains
+// the explicit way to drain it. Treat Close as "drain once"; traffic on
+// this adapter after Close is a caller error upstream.
 func (a *Adapter) Close() error {
 	a.closeOnce.Do(func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if m := a.perProxy.Swap(nil); m != nil {
-			for _, b := range *m {
+		if s := a.perProxy.Swap(nil); s != nil {
+			for _, b := range s.m {
 				b.CloseIdleConnections()
 			}
 		}

@@ -14,7 +14,7 @@ import (
 // Certificate pinning protects against MITM attacks by verifying that the server's
 // certificate matches a known, expected certificate or public key.
 type CertificatePinner interface {
-	// Pin returns a string representation of the pin for logging/debugging
+	// Pin returns a string representation of the pin for logging/debugging.
 	Pin() string
 
 	// VerifyPeerCertificate verifies the peer certificate chain against the pin.
@@ -26,6 +26,7 @@ type CertificatePinner interface {
 // NewSPKIHashPinner creates a CertificatePinner from one or more base64-encoded
 // SHA-256 hashes of DER-encoded SubjectPublicKeyInfo (SPKI). This is the standard
 // HPKP pin format. Exported for use by the public httpc package.
+// Returns an error if no valid hash is provided, a hash is not valid base64, or it does not decode to exactly 32 bytes.
 func NewSPKIHashPinner(hashes ...string) (CertificatePinner, error) {
 	return newSPKIHashPinner(hashes...)
 }
@@ -34,19 +35,19 @@ func NewSPKIHashPinner(hashes ...string) (CertificatePinner, error) {
 // PKIX public keys (as returned by x509.MarshalPKIXPublicKey). Exported for use
 // by the public httpc package.
 //
-// PIN BASIS CAVEAT: verification hashes the certificate's raw
-// SubjectPublicKeyInfo bytes (cert.RawSubjectPublicKeyInfo), and
-// re-serializing a parsed key with x509.MarshalPKIXPublicKey can produce
-// different DER (e.g. a non-canonical AlgorithmIdentifier), which would
-// falsely reject the pin. Derive pins from the certificate's
-// RawSubjectPublicKeyInfo bytes directly for maximum fidelity.
+// PIN BASIS CAVEAT: verification hashes the certificate's raw SubjectPublicKeyInfo bytes
+// (cert.RawSubjectPublicKeyInfo); re-serializing a parsed key with x509.MarshalPKIXPublicKey
+// can produce different DER (e.g. a non-canonical AlgorithmIdentifier), which would falsely reject the pin.
+// Derive pins from the certificate's RawSubjectPublicKeyInfo bytes directly for maximum fidelity.
+// Returns an error if no valid public key is provided.
 func NewPublicKeyPinner(publicKeys ...[]byte) (CertificatePinner, error) {
 	return newPublicKeyPinner(publicKeys...)
 }
 
-// NewCertificatePinnerChain combines multiple pinners; the certificate is
-// accepted if ANY pinner accepts it. This enables key rotation by pinning both
-// the current and next keys. Exported for use by the public httpc package.
+// NewCertificatePinnerChain combines multiple pinners;
+// the certificate is accepted if ANY pinner accepts it.
+// This enables key rotation by pinning both the current and next keys.
+// Exported for use by the public httpc package.
 func NewCertificatePinnerChain(pinners ...CertificatePinner) CertificatePinner {
 	return newCertificatePinnerChain(pinners...)
 }
@@ -171,21 +172,21 @@ func (p *spkiHashPinner) Pin() string {
 
 // VerifyPeerCertificate verifies that one of the peer certificates matches a pinned SPKI hash.
 //
-// TRUST MODEL: a pin is only honored on certificates that are bound to the
-// connection — never on arbitrary extra certificates the server chose to
-// append to its presented chain. A MITM can download the victim's real
-// (public) certificate and stuff it into its own chain; scanning all of
-// rawCerts would then match the pin while the handshake proceeds with the
-// attacker's key ("pin stuffing"). Therefore:
+// TRUST MODEL: a pin is only honored on certificates that are bound to the connection —
+// never on arbitrary extra certificates the server chose to append to its presented chain.
+// A MITM can download the victim's real (public) certificate and stuff it into its own chain;
+// scanning all of rawCerts would then match the pin
+// while the handshake proceeds with the attacker's key ("pin stuffing"). Therefore:
 //
-//   - verifiedChains != nil (standard verification ran): only certificates
-//     appearing in a verified chain are eligible. This keeps legitimate CA /
-//     intermediate pinning working — those certs are part of the verified
-//     chain — while a stuffed cert that was never verified is not.
-//   - verifiedChains == nil (InsecureSkipVerify mode, where pinning is the
-//     sole verification gate; see connection.PoolManager): only rawCerts[0],
-//     the leaf whose key actually keys the handshake, is eligible. Pinning a
-//     CA/intermediate is not supported in that mode.
+//   - verifiedChains != nil (standard verification ran):
+//     only certificates appearing in a verified chain are eligible.
+//     This keeps legitimate CA / intermediate pinning working —
+//     those certs are part of the verified chain —
+//     while a stuffed cert that was never verified is not.
+//   - verifiedChains == nil (InsecureSkipVerify mode,
+//     where pinning is the sole verification gate; see connection.PoolManager):
+//     only rawCerts[0], the leaf whose key actually keys the handshake, is eligible.
+//     Pinning a CA/intermediate is not supported in that mode.
 func (p *spkiHashPinner) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
 	if p == nil || len(p.hashes) == 0 {
 		// Fail closed: a pinner with no pins must not silently disable

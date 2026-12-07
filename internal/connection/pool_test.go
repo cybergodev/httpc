@@ -1619,6 +1619,12 @@ func TestSSRFGuardProxyFunc(t *testing.T) {
 	if (&PoolManager{}).ssrfGuardProxyFunc(nil) != nil {
 		t.Error("ssrfGuardProxyFunc(nil) should return nil")
 	}
+
+	// nil request: the guard's defensive arm must reject with an explicit
+	// error rather than dereference the nil req.
+	if u, err := guard(nil); u != nil || err == nil || !strings.Contains(err.Error(), "nil request") {
+		t.Errorf("guard(nil) = (%v, %v), want (nil, nil-request error)", u, err)
+	}
 }
 
 // TestValidateProxiedTarget_UsesProvidedResolver pins the resolver-consistency
@@ -1726,5 +1732,40 @@ func TestPoolManager_SSRFResolveCacheAccessor(t *testing.T) {
 	defer func() { _ = pm2.Close() }()
 	if pm2.SSRFResolveCache() != nil {
 		t.Error("disabled config must leave the cache nil")
+	}
+}
+
+// TestPoolManager_DoHFailClosedWiring pins the DoHFailClosed plumbing:
+// the flag reaches the resolver only when DoH is enabled, and the default
+// leaves the resolver in its lenient (fallback-allowed) mode.
+func TestPoolManager_DoHFailClosedWiring(t *testing.T) {
+	pm, err := NewPoolManager(&Config{EnableDoH: true, DoHFailClosed: true})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	defer func() { _ = pm.Close() }()
+	if pm.dohResolver == nil {
+		t.Fatal("EnableDoH must construct the resolver")
+	}
+	if !pm.dohResolver.FailClosed() {
+		t.Error("DoHFailClosed must arm the resolver's fail-closed flag")
+	}
+
+	pm2, err := NewPoolManager(&Config{EnableDoH: true})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	defer func() { _ = pm2.Close() }()
+	if pm2.dohResolver == nil || pm2.dohResolver.FailClosed() {
+		t.Error("default config must leave fail-closed off")
+	}
+
+	pm3, err := NewPoolManager(&Config{DoHFailClosed: true})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	defer func() { _ = pm3.Close() }()
+	if pm3.dohResolver != nil {
+		t.Error("DoHFailClosed without EnableDoH must not construct a resolver")
 	}
 }

@@ -152,6 +152,35 @@ func TestRequestIDMiddleware(t *testing.T) {
 	}
 }
 
+// TestRequestIDMiddleware_InvalidHeaderName pins the factory-time validation:
+// a malformed HeaderName (e.g. from a config file) must fail every request
+// with the validation error instead of writing the bad key onto the wire.
+func TestRequestIDMiddleware_InvalidHeaderName(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	cfg := testConfig()
+	cfg.Middleware.Middlewares = []MiddlewareFunc{
+		RequestIDMiddleware(&RequestIDConfig{
+			HeaderName: "X-Request-ID\r\nX-Evil: 1",
+			Generator:  func() string { return "id" },
+		}),
+	}
+
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("failed to create client: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	_, err = client.Get(ts.URL)
+	if err == nil || !strings.Contains(err.Error(), "invalid request ID header name") {
+		t.Fatalf("want invalid-header-name error, got %v", err)
+	}
+}
+
 func TestTimeoutMiddleware(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(200 * time.Millisecond)
@@ -212,6 +241,24 @@ func TestMiddleware_NilConfig(t *testing.T) {
 			verify: func(t *testing.T) {
 				if receivedID == "" {
 					t.Error("expected request ID to be set")
+				}
+			},
+		},
+		// (Absorbed from the former TestMiddleware_ConfigDefaulting.)
+		{
+			name:       "LoggingMiddleware nil config = DefaultLoggingConfig identity",
+			middleware: LoggingMiddleware(nil),
+		},
+		{
+			name:       "AuditMiddleware nil config = DefaultAuditConfig identity",
+			middleware: AuditMiddleware(nil),
+		},
+		{
+			name:       "RequestIDMiddleware empty header name falls back to X-Request-ID",
+			middleware: RequestIDMiddleware(&RequestIDConfig{HeaderName: "", Generator: func() string { return "id-default-name" }}),
+			verify: func(t *testing.T) {
+				if receivedID != "id-default-name" {
+					t.Errorf("X-Request-ID = %q, want the generated id-default-name", receivedID)
 				}
 			},
 		},
@@ -653,108 +700,6 @@ func TestMiddlewareCanModifyResponse(t *testing.T) {
 	}
 }
 
-// mockRequest implements RequestMutator for testing
-type mockRequest struct {
-	method          string
-	url             string
-	headers         map[string]string
-	queryParams     map[string]any
-	body            any
-	timeout         time.Duration
-	maxRetries      int
-	ctx             context.Context
-	cookies         []http.Cookie
-	followRedirects *bool
-	maxRedirects    *int
-}
-
-func (m *mockRequest) Method() string                 { return m.method }
-func (m *mockRequest) URL() string                    { return m.url }
-func (m *mockRequest) Headers() map[string]string     { return m.headers }
-func (m *mockRequest) QueryParams() map[string]any    { return m.queryParams }
-func (m *mockRequest) Body() any                      { return m.body }
-func (m *mockRequest) Timeout() time.Duration         { return m.timeout }
-func (m *mockRequest) MaxRetries() int                { return m.maxRetries }
-func (m *mockRequest) Context() context.Context       { return m.ctx }
-func (m *mockRequest) Cookies() []http.Cookie         { return m.cookies }
-func (m *mockRequest) FollowRedirects() *bool         { return m.followRedirects }
-func (m *mockRequest) MaxRedirects() *int             { return m.maxRedirects }
-func (m *mockRequest) SetMethod(v string)             { m.method = v }
-func (m *mockRequest) SetURL(v string)                { m.url = v }
-func (m *mockRequest) SetHeaders(v map[string]string) { m.headers = v }
-func (m *mockRequest) SetHeader(k, v string) {
-	if m.headers == nil {
-		m.headers = make(map[string]string)
-	}
-	m.headers[k] = v
-}
-func (m *mockRequest) SetQueryParams(v map[string]any) { m.queryParams = v }
-func (m *mockRequest) SetBody(v any)                   { m.body = v }
-func (m *mockRequest) SetTimeout(v time.Duration)      { m.timeout = v }
-func (m *mockRequest) SetMaxRetries(v int)             { m.maxRetries = v }
-func (m *mockRequest) SetContext(v context.Context)    { m.ctx = v }
-func (m *mockRequest) SetCookies(v []http.Cookie)      { m.cookies = v }
-func (m *mockRequest) SetFollowRedirects(v *bool)      { m.followRedirects = v }
-func (m *mockRequest) SetMaxRedirects(v *int)          { m.maxRedirects = v }
-func (m *mockRequest) StreamBody() bool                { return false }
-func (m *mockRequest) SetStreamBody(v bool)            {}
-
-// mockResponse implements ResponseMutator for testing
-type mockResponse struct {
-	statusCode     int
-	status         string
-	proto          string
-	headers        http.Header
-	body           string
-	rawBody        []byte
-	contentLength  int64
-	duration       time.Duration
-	attempts       int
-	cookies        []*http.Cookie
-	redirectChain  []string
-	redirectCount  int
-	requestHeaders http.Header
-	requestURL     string
-	requestMethod  string
-}
-
-func (m *mockResponse) StatusCode() int             { return m.statusCode }
-func (m *mockResponse) Status() string              { return m.status }
-func (m *mockResponse) Proto() string               { return m.proto }
-func (m *mockResponse) Headers() http.Header        { return m.headers }
-func (m *mockResponse) Body() string                { return m.body }
-func (m *mockResponse) RawBody() []byte             { return m.rawBody }
-func (m *mockResponse) ContentLength() int64        { return m.contentLength }
-func (m *mockResponse) Duration() time.Duration     { return m.duration }
-func (m *mockResponse) Attempts() int               { return m.attempts }
-func (m *mockResponse) Cookies() []*http.Cookie     { return m.cookies }
-func (m *mockResponse) RedirectChain() []string     { return m.redirectChain }
-func (m *mockResponse) RedirectCount() int          { return m.redirectCount }
-func (m *mockResponse) RequestHeaders() http.Header { return m.requestHeaders }
-func (m *mockResponse) RequestURL() string          { return m.requestURL }
-func (m *mockResponse) RequestMethod() string       { return m.requestMethod }
-func (m *mockResponse) SetStatusCode(v int)         { m.statusCode = v }
-func (m *mockResponse) SetStatus(v string)          { m.status = v }
-func (m *mockResponse) SetProto(v string)           { m.proto = v }
-func (m *mockResponse) SetHeaders(v http.Header)    { m.headers = v }
-func (m *mockResponse) SetHeader(k string, v ...string) {
-	if m.headers == nil {
-		m.headers = make(http.Header)
-	}
-	m.headers[k] = v
-}
-func (m *mockResponse) SetBody(v string)                { m.body = v }
-func (m *mockResponse) SetRawBody(v []byte)             { m.rawBody = v }
-func (m *mockResponse) SetContentLength(v int64)        { m.contentLength = v }
-func (m *mockResponse) SetDuration(v time.Duration)     { m.duration = v }
-func (m *mockResponse) SetAttempts(v int)               { m.attempts = v }
-func (m *mockResponse) SetCookies(v []*http.Cookie)     { m.cookies = v }
-func (m *mockResponse) SetRedirectChain(v []string)     { m.redirectChain = v }
-func (m *mockResponse) SetRedirectCount(v int)          { m.redirectCount = v }
-func (m *mockResponse) SetRequestHeaders(v http.Header) { m.requestHeaders = v }
-func (m *mockResponse) SetRequestURL(v string)          { m.requestURL = v }
-func (m *mockResponse) SetRequestMethod(v string)       { m.requestMethod = v }
-
 // ============================================================================
 // Audit Middleware Tests
 // ============================================================================
@@ -805,6 +750,58 @@ func TestAuditMiddleware(t *testing.T) {
 	}
 }
 
+// TestAuditMiddleware_ReqHeadersOnInstalledChain pins the IncludeHeaders fix:
+// through the real Config.Middleware installation path, the terminal handler's
+// Apply transfers (and nils) the middleware request's pooled header map, so
+// ReqHeaders must be read from the response — a pre-next() snapshot of req
+// would leave ReqHeaders permanently nil on this path.
+func TestAuditMiddleware_ReqHeadersOnInstalledChain(t *testing.T) {
+	var capturedEvent AuditEvent
+	var mu sync.Mutex
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	cfg := testConfig()
+	auditCfg := DefaultAuditConfig()
+	auditCfg.IncludeHeaders = true
+	auditCfg.OnAudit = func(event AuditEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		capturedEvent = event
+	}
+	cfg.Middleware.Middlewares = []MiddlewareFunc{AuditMiddleware(auditCfg)}
+
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("failed to create client: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	_, err = client.Get(ts.URL, WithHeader("X-Custom", "visible"), WithHeader("Authorization", "Bearer secret"))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if capturedEvent.ReqHeaders == nil {
+		t.Fatal("ReqHeaders must not be nil on the installed-middleware path")
+	}
+	if v, ok := capturedEvent.ReqHeaders["X-Custom"]; !ok || len(v) != 1 || v[0] != "visible" {
+		t.Errorf("ReqHeaders[X-Custom] = %v, want [visible]", v)
+	}
+	if v, ok := capturedEvent.ReqHeaders["Authorization"]; !ok || len(v) != 1 || v[0] != "[REDACTED]" {
+		t.Errorf("ReqHeaders[Authorization] = %v, want [REDACTED]", v)
+	}
+	if capturedEvent.RespHeaders == nil {
+		t.Error("RespHeaders must not be nil for a successful response")
+	}
+}
+
 func TestAuditMiddlewareWithContextValues(t *testing.T) {
 	var capturedEvent AuditEvent
 	var mu sync.Mutex
@@ -848,6 +845,55 @@ func TestAuditMiddlewareWithContextValues(t *testing.T) {
 	}
 	if capturedEvent.UserID != "user-123" {
 		t.Errorf("expected user ID 'user-123', got: %s", capturedEvent.UserID)
+	}
+}
+
+// TestAuditMiddleware_NilChainContext pins the nil-ctx guard in contextStringValue:
+// Client.Request passes the caller's context through to the chain verbatim and the
+// engine tolerates nil, so a nil chain ctx must execute the request — with audit
+// values still resolved from the request's own context — not panic inside the handler.
+func TestAuditMiddleware_NilChainContext(t *testing.T) {
+	var capturedEvent AuditEvent
+	var mu sync.Mutex
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	cfg := testConfig()
+	auditCfg := DefaultAuditConfig()
+	auditCfg.OnAudit = func(event AuditEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		capturedEvent = event
+	}
+	cfg.Middleware.Middlewares = []MiddlewareFunc{
+		AuditMiddleware(auditCfg),
+	}
+
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("failed to create client: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// nil chain context; the audit value rides the request's own context instead.
+	// The explicit context.TODO silences SA1012 while still exercising the
+	// engine's nil-context fallback (WithForwardedContext hands the request
+	// context to the middleware chain).
+	reqCtx := context.WithValue(context.Background(), UserIDKey, "ctx-user")
+
+	_, err = client.Request(context.TODO(), "GET", ts.URL, WithContext(reqCtx))
+	if err != nil {
+		t.Fatalf("request with nil context failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if capturedEvent.UserID != "ctx-user" {
+		t.Errorf("expected user ID 'ctx-user' from request context, got: %s", capturedEvent.UserID)
 	}
 }
 
@@ -1281,68 +1327,6 @@ func TestLoggingMiddleware_DisabledIsIdentity(t *testing.T) {
 	}
 }
 
-func TestMaskStringHeaders(t *testing.T) {
-	tests := []struct {
-		name       string
-		headers    map[string]string
-		maskList   []string
-		wantMasked []string
-		wantPlain  []string
-	}{
-		{
-			name:     "nil headers returns nil",
-			headers:  nil,
-			maskList: []string{"Authorization"},
-		},
-		{
-			name:     "empty headers returns nil",
-			headers:  map[string]string{},
-			maskList: []string{"Authorization"},
-		},
-		{
-			name:       "mask authorization",
-			headers:    map[string]string{"Authorization": "Bearer secret"},
-			maskList:   []string{"Authorization"},
-			wantMasked: []string{"Authorization"},
-		},
-		{
-			name:       "mask multiple headers",
-			headers:    map[string]string{"Authorization": "Bearer token", "X-Custom": "visible"},
-			maskList:   []string{"Authorization", "Cookie"},
-			wantMasked: []string{"Authorization"},
-			wantPlain:  []string{"X-Custom"},
-		},
-		{
-			name:       "case insensitive mask match",
-			headers:    map[string]string{"authorization": "Bearer token"},
-			maskList:   []string{"Authorization"},
-			wantMasked: []string{"authorization"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := maskStringHeaders(tt.headers, buildMaskSet(tt.maskList))
-			if len(tt.headers) == 0 {
-				if result != nil {
-					t.Error("expected nil for empty/nil headers")
-				}
-				return
-			}
-			for _, k := range tt.wantMasked {
-				if v, ok := result[k]; !ok || len(v) != 1 || v[0] != "[REDACTED]" {
-					t.Errorf("header %q should be masked, got %v", k, v)
-				}
-			}
-			for _, k := range tt.wantPlain {
-				if v, ok := result[k]; !ok || len(v) != 1 || v[0] == "[REDACTED]" {
-					t.Errorf("header %q should be plain, got %v", k, v)
-				}
-			}
-		})
-	}
-}
-
 func TestSanitizeCallbackError(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -1595,6 +1579,23 @@ func TestMiddlewareReturningNilNilYieldsError(t *testing.T) {
 	}
 }
 
+// newAuditedClient builds a client whose only middleware is an AuditMiddleware
+// capturing events into the returned slice (shared by the audit-family tests).
+func newAuditedClient(t *testing.T) (*clientImpl, *[]AuditEvent) {
+	t.Helper()
+	events := []AuditEvent{}
+	cfg := TestingConfig()
+	cfg.Middleware.Middlewares = []MiddlewareFunc{AuditMiddleware(&AuditConfig{
+		OnAudit: func(e AuditEvent) { events = append(events, e) },
+	})}
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client.(*clientImpl), &events
+}
+
 // TestAuditMiddlewareContextValueSources covers both context sources for
 // SourceIP/UserID: the ctx passed to Client.Request and, since the audit
 // context-value fix, the request context set via WithContext.
@@ -1603,20 +1604,6 @@ func TestAuditMiddlewareContextValueSources(t *testing.T) {
 		_, _ = fmt.Fprint(w, "ok")
 	}))
 	defer srv.Close()
-
-	newAuditedClient := func(t *testing.T) (*clientImpl, *[]AuditEvent) {
-		events := []AuditEvent{}
-		cfg := TestingConfig()
-		cfg.Middleware.Middlewares = []MiddlewareFunc{AuditMiddleware(&AuditConfig{
-			OnAudit: func(e AuditEvent) { events = append(events, e) },
-		})}
-		client, err := New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = client.Close() })
-		return client.(*clientImpl), &events
-	}
 
 	t.Run("request ctx", func(t *testing.T) {
 		client, events := newAuditedClient(t)
@@ -1645,37 +1632,6 @@ func TestAuditMiddlewareContextValueSources(t *testing.T) {
 // MIDDLEWARE BOUNDARIES — config defaulting, error-path logging, header
 // masking, and the (response, error) middleware contract
 // ============================================================================
-
-// TestMiddleware_ConfigDefaulting pins the nil/empty-config defaults:
-// LoggingMiddleware(nil) and AuditMiddleware(nil) select their default configs
-// (both no-op identities), and RequestIDMiddleware falls back to
-// "X-Request-ID" when the configured header name is empty.
-func TestMiddleware_ConfigDefaulting(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Request-ID") == "" {
-			t.Error("expected the default X-Request-ID header to be set")
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer ts.Close()
-
-	cfg := testConfig()
-	cfg.Middleware.Middlewares = []MiddlewareFunc{
-		LoggingMiddleware(nil), // nil config -> DefaultLoggingConfig (disabled, identity)
-		AuditMiddleware(nil),   // nil config -> DefaultAuditConfig (no callback, identity)
-		RequestIDMiddleware(&RequestIDConfig{HeaderName: "", Generator: func() string { return "id-default-name" }}),
-	}
-
-	client, err := New(cfg)
-	if err != nil {
-		t.Fatalf("failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	if _, err = client.Get(ts.URL); err != nil {
-		t.Fatalf("request through defaulting middlewares failed: %v", err)
-	}
-}
 
 // TestLoggingMiddleware_ErrorPathAndURLCache covers two logging behaviors in
 // one failing request: (1) a transport error is logged through the sanitized
@@ -1784,5 +1740,57 @@ func TestMiddlewareReturnsResponseWithError(t *testing.T) {
 	}
 	if result != nil {
 		t.Fatalf("expected nil result alongside the error, got %v", result)
+	}
+}
+
+// TestAuditMiddleware_CustomMaskHeaders pins AuditConfig.MaskHeaders beyond
+// the default sensitive set: a custom-masked header is redacted in audit
+// events while unmasked request headers stay visible.
+func TestAuditMiddleware_CustomMaskHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var captured []AuditEvent
+	var mu sync.Mutex
+	cfg := testConfig()
+	cfg.Middleware.Middlewares = []MiddlewareFunc{AuditMiddleware(&AuditConfig{
+		MaskHeaders:    []string{"X-Api-Key"},
+		IncludeHeaders: true, // ReqHeaders are opt-in
+		OnAudit: func(e AuditEvent) {
+			mu.Lock()
+			captured = append(captured, e)
+			mu.Unlock()
+		},
+	})}
+
+	auditClient, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = auditClient.Close() }()
+
+	_, err = auditClient.Get(srv.URL,
+		WithHeader("X-Api-Key", "super-secret"),
+		WithHeader("X-Visible", "plain"),
+	)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) == 0 {
+		t.Fatal("no audit event captured")
+	}
+	ev := captured[len(captured)-1]
+	for k, v := range ev.ReqHeaders {
+		if strings.EqualFold(k, "X-Api-Key") && len(v) > 0 && strings.Contains(v[0], "super-secret") {
+			t.Errorf("masked header leaked into the audit event: %s=%q", k, v)
+		}
+	}
+	if got := ev.ReqHeaders["X-Visible"]; len(got) == 0 || got[0] != "plain" {
+		t.Errorf("unmasked header missing from the audit event: %v", ev.ReqHeaders)
 	}
 }

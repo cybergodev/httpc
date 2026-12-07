@@ -1,7 +1,8 @@
 // Package compression provides the deflate decoding shared by the engine's
 // buffered pipeline and the fingerprint transport adapter, so the two paths
-// cannot drift on zlib sniffing: RFC 9110's canonical "deflate" form is
-// zlib-wrapped, while some legacy servers send raw deflate.
+// cannot drift on zlib sniffing:
+// RFC 9110's canonical "deflate" form is zlib-wrapped, while some legacy
+// servers send raw deflate.
 package compression
 
 import (
@@ -12,33 +13,31 @@ import (
 	"io"
 )
 
-// ErrZlibUnsupported reports a zlib-shaped deflate stream the stdlib reader
-// cannot decode: preset dictionary (FDICT) or window size above 32K.
+// ErrZlibUnsupported reports a zlib-shaped deflate stream the stdlib reader cannot decode:
+// preset dictionary (FDICT) or window size above 32K.
 var ErrZlibUnsupported = errors.New("deflate: zlib stream requires preset dictionary or oversized window")
 
 // ZlibSniff classifies a stream's two-byte zlib header.
 type ZlibSniff int
 
 const (
-	// SniffNotZlib reports a stream that is not zlib-shaped (fewer than two
-	// readable bytes, another compression method, or failed FCHECK): the
-	// caller decodes it as raw flate.
+	// SniffNotZlib reports a stream that is not zlib-shaped
+	// (fewer than two readable bytes, another compression method, or failed FCHECK):
+	// the caller decodes it as raw flate.
 	SniffNotZlib ZlibSniff = iota
 	// SniffZlib reports a header the stdlib zlib reader will accept.
 	SniffZlib
-	// SniffZlibUnsupported reports a zlib-shaped header the stdlib reader
-	// rejects. Decoding must FAIL here: zlib.NewReader drains 2-6 header
-	// bytes before failing, so a raw-flate fallback would resume mid-payload
-	// and silently produce wrong bytes.
+	// SniffZlibUnsupported reports a zlib-shaped header the stdlib reader rejects.
+	// Decoding must FAIL here: zlib.NewReader drains 2-6 header bytes before failing,
+	// so a raw-flate fallback would resume mid-payload and silently produce wrong bytes.
 	SniffZlibUnsupported
 )
 
-// ClassifyZlib inspects the first two bytes of br without consuming them, so
-// a decoder started on br afterwards still sees the complete stream. An
-// unreadable or short stream classifies as SniffNotZlib; its real error
-// surfaces from the eventual decoder. The *bufio.Reader parameter is
-// deliberate: Peek only avoids consumption when the caller keeps decoding
-// from the same buffered reader.
+// ClassifyZlib inspects the first two bytes of br without consuming them,
+// so a decoder started on br afterwards still sees the complete stream.
+// An unreadable or short stream classifies as SniffNotZlib; its real error
+// surfaces from the eventual decoder. The *bufio.Reader parameter is deliberate:
+// Peek only avoids consumption when the caller keeps decoding from the same buffered reader.
 func ClassifyZlib(br *bufio.Reader) ZlibSniff {
 	hdr, err := br.Peek(2)
 	if err != nil || len(hdr) < 2 {

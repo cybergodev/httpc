@@ -202,17 +202,18 @@ func newTransport(config *Config, pool *connection.PoolManager) (*transport, err
 			preset = config.TLSFingerprint // validated upstream; pass through
 		}
 		t.fingerprintAdapter = fingerprint.NewAdapter(fingerprint.Config{
-			PresetName:            preset,
-			InsecureSkipVerify:    config.Connection.InsecureSkipVerify,
-			AllowPrivateIPs:       config.Connection.AllowPrivateIPs,
-			EnableHTTP2:           config.Connection.EnableHTTP2,
-			ExemptNets:            config.Connection.ExemptNets,
-			BlockBenchmarkRange:   config.Connection.BlockBenchmarkRange,
-			CertPinner:            config.CertificatePinner,
-			DisableSessionTickets: config.TLSFingerprintDisableSessionTickets,
-			Pool:                  pool,
-			DNSLookup:             pool.DoHLookup(),
-			ResolveCache:          pool.SSRFResolveCache(),
+			PresetName:                          preset,
+			InsecureSkipVerify:                  config.Connection.InsecureSkipVerify,
+			AllowPrivateIPs:                     config.Connection.AllowPrivateIPs,
+			EnableHTTP2:                         config.Connection.EnableHTTP2,
+			ExemptNets:                          config.Connection.ExemptNets,
+			BlockBenchmarkRange:                 config.Connection.BlockBenchmarkRange,
+			CertPinner:                          config.CertificatePinner,
+			DisableSessionTickets:               config.TLSFingerprintDisableSessionTickets,
+			DisableRedirectOriginRefererRewrite: config.TLSFingerprintDisableOriginRefererRewrite,
+			Pool:                                pool,
+			DNSLookup:                           pool.DoHLookup(),
+			ResolveCache:                        pool.SSRFResolveCache(),
 		})
 		httpClient.Transport = t.fingerprintAdapter
 	}
@@ -291,7 +292,11 @@ func (t *transport) checkRedirect(req *http.Request, via []*http.Request) error 
 	// net/http's own cross-origin redirect handling; stripping them here is
 	// defense-in-depth and keeps the full sensitive set (including custom
 	// credential headers like X-Api-Key) in one place.
-	if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+	// validation.SameOrigin is the canonical RFC 6454 comparison (shared with
+	// the fingerprint path): comparing hostname alone would treat
+	// "example.com:443 → example.com:8080" as same-origin and leak credentials
+	// across what is really a server change.
+	if len(via) > 0 && !validation.SameOrigin(via[0].URL, req.URL) {
 		for _, h := range t.sensitiveHeaders {
 			req.Header.Del(h)
 		}
@@ -426,16 +431,6 @@ func mergeSensitiveHeaders(extra []string) []string {
 	return merged
 }
 
-// sameOrigin reports whether the two URLs share an RFC 6454 origin; the
-// canonical implementation lives in validation.SameOrigin (shared with the
-// fingerprint path). checkRedirect uses it to decide when
-// Authorization/Cookie/Proxy-Authorization must be stripped; comparing
-// hostname alone would treat "example.com:443 → example.com:8080" as
-// same-origin and leak credentials across what is really a server change.
-func sameOrigin(a, b *url.URL) bool {
-	return validation.SameOrigin(a, b)
-}
-
 // redirectContextKey is a typed context key for redirect settings.
 // Using a typed key avoids collisions with other context keys.
 type redirectContextKey struct{}
@@ -483,7 +478,10 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 // cookieOverlayJar layers request-scoped manual cookies on top of a shared
 // base jar for the duration of one round trip. Manual cookies are matched by
 // name against the original request's hostname and win over jar cookies with
-// the same name. SetCookies forwards to the base jar only, so manual cookies
+// the same name; among manual entries themselves the FIRST occurrence wins —
+// an explicit Cookie header value precedes a same-name WithCookies value,
+// matching how jar-less clients resolve the merged header (first match).
+// SetCookies forwards to the base jar only, so manual cookies
 // are never persisted client-wide.
 type cookieOverlayJar struct {
 	base   http.CookieJar
@@ -504,6 +502,22 @@ func newCookieOverlayJar(base http.CookieJar, req *http.Request, requestCookies 
 		values[i] = *c
 		manual[i] = &values[i]
 	}
+	// First occurrence per name wins among manual entries: the merged Cookie
+	// header places an explicit header value before WithCookies values, and
+	// jar-less clients resolve same-name entries by first header match — the
+	// overlay must resolve them identically on jar-backed clients.
+	if len(manual) > 1 {
+		seen := make(map[string]struct{}, len(manual))
+		kept := manual[:0]
+		for _, m := range manual {
+			if _, dup := seen[m.Name]; dup {
+				continue
+			}
+			seen[m.Name] = struct{}{}
+			kept = append(kept, m)
+		}
+		manual = kept
+	}
 	return &cookieOverlayJar{
 		base:   base,
 		manual: manual,
@@ -512,8 +526,9 @@ func newCookieOverlayJar(base http.CookieJar, req *http.Request, requestCookies 
 }
 
 // Cookies returns the base jar's cookies with manual cookies layered on top
-// (manual wins by name) when the target hostname matches the overlay's
-// origin. Redirects to other hosts do not receive the manual cookies.
+// (manual wins by name; first manual occurrence per name wins) when the
+// target hostname matches the overlay's origin. Redirects to other hosts do
+// not receive the manual cookies.
 func (j *cookieOverlayJar) Cookies(u *url.URL) []*http.Cookie {
 	merged := j.base.Cookies(u)
 	if !strings.EqualFold(u.Hostname(), j.origin) {

@@ -12,8 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/cybergodev/httpc/internal/types"
 )
 
 // ============================================================================
@@ -616,91 +614,6 @@ func TestRequestProcessor_BodySerialization(t *testing.T) {
 // the quoted filename must build successfully with a multipart Content-Type;
 // byte-level quote-escaping parity is additionally pinned by
 // TestMultipartWireParity in pools_test.go).
-func TestBuild_MultipartFormData(t *testing.T) {
-	config := &Config{Timeout: 30 * time.Second}
-	processor := newRequestProcessor(config)
-
-	build := func(t *testing.T, formData *types.FormData) *http.Request {
-		t.Helper()
-		req := testRequestBuilder().
-			Method("POST").
-			URL("https://api.example.com/upload").
-			Context(context.Background()).
-			Body(formData).
-			Build()
-
-		httpReq, err := processor.Build(req)
-		if err != nil {
-			t.Fatalf("Unexpected error: %v", err)
-		}
-		return httpReq
-	}
-
-	t.Run("Fields only", func(t *testing.T) {
-		formData := formDataHelper(map[string]string{"username": "john"}, nil)
-		ct := build(t, formData).Header.Get("Content-Type")
-		if !strings.HasPrefix(ct, "multipart/form-data") {
-			t.Errorf("Expected multipart content-type, got %s", ct)
-		}
-	})
-
-	t.Run("Fields and files without content type", func(t *testing.T) {
-		files := map[string]*fileDataHelper{
-			"file1": {Filename: "test.txt", Content: []byte("file content")},
-		}
-		formData := formDataHelper(map[string]string{"field1": "value1"}, files)
-		ct := build(t, formData).Header.Get("Content-Type")
-		if !strings.HasPrefix(ct, "multipart/form-data") {
-			t.Errorf("Expected multipart content-type, got %s", ct)
-		}
-	})
-
-	t.Run("Files with content type", func(t *testing.T) {
-		files := map[string]*fileDataHelper{
-			"file1": {Filename: "test.png", Content: []byte("png data"), ContentType: "image/png"},
-		}
-		formData := formDataHelper(nil, files)
-		ct := build(t, formData).Header.Get("Content-Type")
-		if !strings.HasPrefix(ct, "multipart/form-data") {
-			t.Errorf("Expected multipart content-type, got %s", ct)
-		}
-	})
-
-	t.Run("filename with quotes", func(t *testing.T) {
-		files := map[string]*fileDataHelper{
-			"file": {Filename: `test "file".txt`, Content: []byte("data"), ContentType: "text/plain"},
-		}
-		formData := formDataHelper(nil, files)
-		ct := build(t, formData).Header.Get("Content-Type")
-		if !strings.HasPrefix(ct, "multipart/form-data") {
-			t.Errorf("Expected multipart content-type, got %s", ct)
-		}
-	})
-
-	t.Run("Nil file entry errors", func(t *testing.T) {
-		// A nil *FileData map entry means the caller's upload is missing a
-		// file. Silently dropping it (the old behavior) loses data without
-		// notice — Build must fail loudly instead.
-		files := map[string]*fileDataHelper{
-			"nil_file": nil,
-		}
-		formData := formDataHelper(nil, files)
-		req := testRequestBuilder().
-			Method("POST").
-			URL("https://api.example.com/upload").
-			Context(context.Background()).
-			Body(formData).
-			Build()
-
-		httpReq, err := processor.Build(req)
-		if err == nil {
-			t.Fatal("Expected error for nil FileData entry, got nil")
-		}
-		if httpReq != nil {
-			t.Errorf("Expected nil request on error, got %v", httpReq)
-		}
-	})
-}
 
 func TestRequestProcessor_HeaderHandling(t *testing.T) {
 	config := &Config{

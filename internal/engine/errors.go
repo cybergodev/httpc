@@ -60,10 +60,9 @@ const (
 	ErrorTypeTransport
 	// ErrorTypeRetryExhausted indicates the retry budget was exhausted
 	// without a successful attempt. The terminal error carries this Type
-	// (Code "RETRY_EXHAUSTED") while Cause holds the LAST attempt's
-	// classified error (Timeout, Network, …), still reachable via
-	// errors.Is/As/Unwrap; Attempts is the total attempts made and
-	// IsRetryable() is false (exhaustion is terminal).
+	// (Code "RETRY_EXHAUSTED") while Cause holds the LAST attempt's classified error
+	// (Timeout, Network, …), still reachable via errors.Is/As/Unwrap;
+	// Attempts is the total attempts made, and IsRetryable() is false (exhaustion is terminal).
 	ErrorTypeRetryExhausted
 	// ErrorTypeTLS indicates a TLS handshake or protocol error.
 	ErrorTypeTLS
@@ -89,20 +88,20 @@ type ClientError struct {
 	URL        string
 	Method     string
 	Attempts   int
-	StatusCode int    // HTTP status code if applicable
-	Host       string // Host for circuit breaker errors
-	// ProxyURL is the URL of the proxy that was selected for the final attempt
-	// of this request — the same transport-recorded source that populates
-	// RequestMeta.ProxyURL on success (Result.Meta.ProxyURL). The transport's
-	// Proxy callback runs before dialing, so even proxy dial failures carry
-	// the proxy that was about to be used. Populated on errors returned from
-	// Client request methods when a proxy (a single Connection.ProxyURL or a
-	// proxy pool entry) is configured; empty for direct connections, for
-	// errors raised before dispatch (validation, callback failures), and
-	// under EnableSystemProxy (dynamic detection is not recorded, mirroring
-	// RequestMeta.ProxyURL). Redacted form (proxy password masked), safe to
-	// log. With rotation each retry attempt may use a different proxy; this
-	// field reports the last attempt's proxy.
+	StatusCode int // HTTP status code if applicable
+	// Host is reserved for caller-set context: the library never populates it
+	// (proxy circuit breakers report failures via proxypool directly).
+	Host string
+	// ProxyURL is the URL of the proxy that was selected for the final attempt of this request —
+	// the same transport-recorded source that populates RequestMeta.ProxyURL on success (Result.Meta.ProxyURL).
+	// The transport's Proxy callback runs before dialing,
+	// so even proxy dial failures carry the proxy that was about to be used.
+	// Populated on errors returned from Client request methods when a proxy is configured
+	// (a single Connection.ProxyURL or a proxy pool entry);
+	// empty for direct connections, for errors raised before dispatch (validation, callback failures),
+	// and under EnableSystemProxy (dynamic detection is not recorded, mirroring RequestMeta.ProxyURL).
+	// Redacted form (proxy password masked), safe to log.
+	// With rotation each retry attempt may use a different proxy; this field reports the last attempt's proxy.
 	ProxyURL string
 	// urlSanitized indicates that URL has already been passed through
 	// validation.SanitizeURL (e.g., by classifyErrorWithSanitizedURL) and
@@ -119,9 +118,9 @@ type ClientError struct {
 	causeMsg string
 }
 
-// Error implements the error interface. It formats the error as
-// "METHOD url: message" (with credentials redacted from the URL) followed by
-// the cause and attempt count when present.
+// Error implements the error interface.
+// It formats the error as "METHOD url: message" (with credentials redacted from the URL)
+// followed by the cause and attempt count when present.
 func (e *ClientError) Error() string {
 	// Estimate capacity: method (~8) + URL (~64) + message (~64) + cause (~64) + overhead
 	b := getTextBuffer()
@@ -177,12 +176,11 @@ func (e *ClientError) Unwrap() error {
 // IsRetryable determines if the error is retryable based on its type and cause.
 //
 // Scope: this consults the built-in retry classification only (error type,
-// cause, and the built-in retryable HTTP status table). The retry ENGINE
-// additionally honors Connection.ExtraRetryableStatusCodes, so for a status
-// code configured there, the engine may retry a request whose ClientError
-// reports IsRetryable() == false. Treat this method as "retryable under the
-// default policy", not as a prediction of the engine's behavior for custom
-// status codes.
+// cause, and the built-in retryable HTTP status table).
+// The retry ENGINE additionally honors Connection.ExtraRetryableStatusCodes:
+// for a status code configured there, the engine may retry a request whose ClientError
+// reports IsRetryable() == false. Treat this method as "retryable under the default policy",
+// not as a prediction of the engine's behavior for custom status codes.
 func (e *ClientError) IsRetryable() bool {
 	// Check for context errors first - they are never retryable
 	if e.isContextError() {
@@ -307,11 +305,38 @@ func isRetryableSyscallError(errno syscall.Errno) bool {
 	return retryableSyscallErrorsExt(errno)
 }
 
+// containsEOFToken reports whether msg contains "eof" as a standalone token.
+// An EOF surfaces as "...: EOF" or "unexpected EOF"; the same letters inside a
+// hostname (exampleeof.com) must not read as a network condition.
+func containsEOFToken(msg string) bool {
+	for i := 0; i+3 <= len(msg); i++ {
+		if msg[i] != 'e' && msg[i] != 'E' {
+			continue
+		}
+		if (msg[i+1] != 'o' && msg[i+1] != 'O') || (msg[i+2] != 'f' && msg[i+2] != 'F') {
+			continue
+		}
+		if i > 0 && isASCIILetterOrDigit(msg[i-1]) {
+			continue
+		}
+		if i+3 < len(msg) && isASCIILetterOrDigit(msg[i+3]) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// isASCIILetterOrDigit reports whether b is an ASCII letter or digit.
+func isASCIILetterOrDigit(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
 // isRetryableNetworkMessage checks if an error message indicates a retryable network condition.
 // Uses containsFold for zero-allocation case-insensitive matching.
 func isRetryableNetworkMessage(errMsg string) bool {
 	return validation.ContainsFold(errMsg, "connection reset") ||
-		validation.ContainsFold(errMsg, "eof") ||
+		containsEOFToken(errMsg) ||
 		validation.ContainsFold(errMsg, "connection closed") ||
 		validation.ContainsFold(errMsg, "broken pipe") ||
 		validation.ContainsFold(errMsg, "network error") ||
@@ -337,7 +362,7 @@ func (e *ClientError) isRetryableResponseReadError() bool {
 		return netErr.Op == "read" || netErr.Op == "readfrom"
 	}
 	errMsg := e.Cause.Error()
-	return validation.ContainsFold(errMsg, "eof") || validation.ContainsFold(errMsg, "connection") || validation.ContainsFold(errMsg, "timeout")
+	return containsEOFToken(errMsg) || validation.ContainsFold(errMsg, "connection") || validation.ContainsFold(errMsg, "timeout")
 }
 
 // isRetryableHTTPStatus checks if HTTP status code indicates a retryable condition.
@@ -423,6 +448,28 @@ func classifyError(err error, reqURL, method string, attempts int) *ClientError 
 
 	sanitizedURL := validation.SanitizeURL(reqURL)
 	return classifyErrorWithSanitizedURL(err, sanitizedURL, method, attempts)
+}
+
+// NewValidationClientError builds the unified error surface for caller-side
+// failures that occur before dispatch — request-option application and request
+// validation. Wrapping them as *ClientError means errors.As(err, &*ClientError)
+// holds for every request error raised before dispatch (option application,
+// validation, pre-flight shape checks), IsRetryable() is false (the request
+// never reached the transport), and both the URL and the cause chain are
+// redacted for safe logging. Transport-phase failures go through classifyError
+// instead; two unreachable defensive fallbacks in the retry loop still return
+// bare fmt.Errorf.
+func NewValidationClientError(message string, cause error, reqURL, method string) *ClientError {
+	ce := &ClientError{
+		Type:    ErrorTypeValidation,
+		Message: message,
+		Cause:   cause,
+		URL:     validation.SanitizeURL(reqURL),
+		Method:  method,
+	}
+	ce.urlSanitized = true
+	ce.causeMsg = redactedCauseMessage(cause)
+	return ce
 }
 
 // redactedCauseMessage returns a redacted rendering of err's full chain when
