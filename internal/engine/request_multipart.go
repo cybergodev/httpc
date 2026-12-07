@@ -334,6 +334,14 @@ func (b *multipartStreamBody) Read(p []byte) (int, error) {
 				// io.LimitedReader caps at pathSize; EOF there means
 				// either the file ended exactly as stat'd or was
 				// shorter — distinguish below before advancing.
+				if err != nil && err != io.EOF {
+					// A mid-file I/O error must surface even when it arrives
+					// with buffered bytes (io.Reader contract: callers
+					// process n>0 first, then observe the error); the former
+					// n>0 shortcut dropped it, silently truncating the part
+					// whenever the handle did not repeat the error.
+					return n, err
+				}
 				if n > 0 {
 					return n, nil
 				}
@@ -396,12 +404,17 @@ func (b *multipartStreamBody) openPart(part *streamedFilePart) error {
 
 // verifyPathEOF distinguishes an exact-size EOF from a truncated file: the
 // LimitedReader exhausted its budget, so one probe byte decides whether the
-// file ends precisely where the build-time stat said it would.
+// file ends precisely where the build-time stat said it would. A probe-time
+// I/O error is a failure, not evidence of a clean end — the size verdict is
+// unknown, and passing would upload an unverified length.
 func (b *multipartStreamBody) verifyPathEOF(part *streamedFilePart) error {
 	var probe [1]byte
-	n, _ := b.curFile.Read(probe[:])
+	n, err := b.curFile.Read(probe[:])
 	if n > 0 {
 		return fmt.Errorf("multipart stream: %s grew since the request was built", part.path)
+	}
+	if err != nil && err != io.EOF {
+		return fmt.Errorf("multipart stream: verify %s size: %w", part.path, err)
 	}
 	return nil
 }

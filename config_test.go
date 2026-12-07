@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cybergodev/httpc/internal/connection"
 	"github.com/cybergodev/httpc/internal/types"
 )
 
@@ -127,8 +128,8 @@ func TestConfig_Defaults(t *testing.T) {
 	if config.Retry.MaxRetryDelay != 30*time.Second {
 		t.Errorf("Retry.MaxRetryDelay = %v, want 30s", config.Retry.MaxRetryDelay)
 	}
-	if config.Retry.MaxRetryBodySize != 100*1024*1024 {
-		t.Errorf("Retry.MaxRetryBodySize = %d, want 100MB", config.Retry.MaxRetryBodySize)
+	if config.Retry.MaxRetryBodySize != 8*1024*1024 {
+		t.Errorf("Retry.MaxRetryBodySize = %d, want 8MB", config.Retry.MaxRetryBodySize)
 	}
 	if config.Retry.RetryNonIdempotent {
 		t.Error("Retry.RetryNonIdempotent = true, want false")
@@ -210,6 +211,9 @@ func TestConfig_Presets(t *testing.T) {
 		if config.Timeouts.Request != 60*time.Second {
 			t.Errorf("Expected Timeout=60s, got %v", config.Timeouts.Request)
 		}
+		if config.Connection.PublicSuffixList == nil {
+			t.Error("Performance config should wire the public suffix list (supercookie guard)")
+		}
 	})
 
 	t.Run("MinimalConfig", func(t *testing.T) {
@@ -247,6 +251,12 @@ func TestConfig_Presets(t *testing.T) {
 		}
 		if config.Defaults.UserAgent != "httpc-test/1.0" {
 			t.Errorf("Expected UserAgent='httpc-test/1.0', got %q", config.Defaults.UserAgent)
+		}
+		if !config.Connection.EnableCookies {
+			t.Error("Expected EnableCookies to be true for testing")
+		}
+		if config.Connection.PublicSuffixList == nil {
+			t.Error("Testing config should wire the public suffix list (supercookie guard)")
 		}
 	})
 }
@@ -695,6 +705,7 @@ func TestValidateConfig_AdditionalBoundaries(t *testing.T) {
 		{"invalid proxy pool entry", func(c *Config) { c.Connection.ProxyPool = []string{"ftp://bad.example.com:8080"} }, true},
 		{"negative proxy failure threshold", func(c *Config) { c.Connection.ProxyFailureThreshold = -1 }, true},
 		{"negative proxy cooldown", func(c *Config) { c.Connection.ProxyCooldown = -1 * time.Second }, true},
+		{"negative max routed clients", func(c *Config) { c.MaxRoutedClients = -1 }, true},
 		{"invalid rotate status code low", func(c *Config) { c.Connection.ProxyRotateOnStatus = []int{99} }, true},
 		{"invalid rotate status code high", func(c *Config) { c.Connection.ProxyRotateOnStatus = []int{600} }, true},
 		{"valid proxy pool", func(c *Config) { c.Connection.ProxyPool = []string{"http://proxy:8080", "socks5://proxy2:1080"} }, false},
@@ -728,6 +739,30 @@ func TestValidateConfig_AdditionalBoundaries(t *testing.T) {
 			c.Security.MinTLSVersion = tls.VersionTLS12
 			c.Security.MaxTLSVersion = tls.VersionTLS12
 		}, false},
+		{"valid redirect whitelist", func(c *Config) {
+			c.Security.RedirectWhitelist = []string{"example.com", "*.trusted.org", "2001:db8::1", "münchen.de", "example.com."}
+		}, false},
+		{"redirect whitelist scheme spelling rejected", func(c *Config) {
+			c.Security.RedirectWhitelist = []string{"https://example.com"}
+		}, true},
+		{"redirect whitelist port spelling rejected", func(c *Config) {
+			c.Security.RedirectWhitelist = []string{"example.com:8443"}
+		}, true},
+		{"redirect whitelist path spelling rejected", func(c *Config) {
+			c.Security.RedirectWhitelist = []string{"example.com/admin"}
+		}, true},
+		{"redirect whitelist backslash rejected", func(c *Config) {
+			c.Security.RedirectWhitelist = []string{`example.com\admin`}
+		}, true},
+		{"redirect whitelist bracketed IPv6 rejected", func(c *Config) {
+			c.Security.RedirectWhitelist = []string{"[2001:db8::1]"}
+		}, true},
+		{"redirect whitelist empty entry rejected", func(c *Config) {
+			c.Security.RedirectWhitelist = []string{"  "}
+		}, true},
+		{"redirect whitelist embedded whitespace rejected", func(c *Config) {
+			c.Security.RedirectWhitelist = []string{"example .com"}
+		}, true},
 	}
 
 	for _, tt := range tests {
@@ -1459,5 +1494,105 @@ func TestConfig_String_EdgeRendering(t *testing.T) {
 	cfg.Security.TLSFingerprint = "chrome"
 	if s := cfg.String(); !strings.Contains(s, "TLSFingerprint: chrome") {
 		t.Errorf("configured TLSFingerprint rendering: %q", s)
+	}
+}
+
+// TestConvertToEngineConfig_DoHFailClosed pins the three-layer plumbing of
+// ConnectionConfig.DoHFailClosed: public config → engine config → the
+// connection pool arms the resolver's fail-closed flag.
+func TestConvertToEngineConfig_DoHFailClosed(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Connection.EnableDoH = true
+	cfg.Connection.DoHFailClosed = true
+
+	engineConfig, err := convertToEngineConfig(&cfg)
+	if err != nil {
+		t.Fatalf("convertToEngineConfig: %v", err)
+	}
+	if !engineConfig.Connection.EnableDoH || !engineConfig.Connection.DoHFailClosed {
+		t.Errorf("engine connection EnableDoH/DoHFailClosed = %v/%v, want true/true",
+			engineConfig.Connection.EnableDoH, engineConfig.Connection.DoHFailClosed)
+	}
+
+	pm, err := connection.NewPoolManager(&engineConfig.Connection)
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	defer func() { _ = pm.Close() }()
+	if pm.DOHResolver() == nil || !pm.DOHResolver().FailClosed() {
+		t.Error("converted connection config must arm the resolver's fail-closed flag")
+	}
+}
+
+// TestValidate_DoHFailClosed pins that the boolean takes both positions
+// through validation and defaults to false in DefaultConfig.
+func TestValidate_DoHFailClosed(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Connection.DoHFailClosed {
+		t.Error("DefaultConfig().Connection.DoHFailClosed = true, want false")
+	}
+	cfg.Connection.DoHFailClosed = true
+	if err := ValidateConfig(&cfg); err != nil {
+		t.Errorf("ValidateConfig with DoHFailClosed=true = %v, want nil", err)
+	}
+}
+
+// TestSSRFResolveCacheProxyWarning pins the cache+proxy stacking warning:
+// it fires exactly once when the verdict cache is enabled while a proxy is
+// configured (explicit URL or system detection), and never fires without
+// the proxy or without the cache.
+func TestSSRFResolveCacheProxyWarning(t *testing.T) {
+	// Non-test posture is irrelevant here: the warning has no test gate.
+	_ = os.Setenv("GO_TEST", "")
+	_ = os.Setenv("GOTEST", "")
+
+	var buf bytes.Buffer
+	SetSecurityWarnOutput(&buf)
+	t.Cleanup(func() { SetSecurityWarnOutput(nil) })
+
+	// Cache + explicit proxy: fires once.
+	ssrfResolveCacheProxyWarnOnce = sync.Once{}
+	cfg := DefaultConfig()
+	cfg.Security.SSRFResolveCacheEnabled = true
+	cfg.Connection.ProxyURL = "http://127.0.0.1:8080"
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_ = client.Close()
+	if out := buf.String(); !strings.Contains(out, "SSRFResolveCacheEnabled is set while a proxy is configured") {
+		t.Errorf("cache+proxy warning missing, got: %q", out)
+	}
+
+	// Second construction: once-per-process, no repeat.
+	buf.Reset()
+	cfg2 := DefaultConfig()
+	cfg2.Security.SSRFResolveCacheEnabled = true
+	cfg2.Connection.ProxyURL = "http://127.0.0.1:8080"
+	client2, err := New(cfg2)
+	if err != nil {
+		t.Fatalf("New(2): %v", err)
+	}
+	_ = client2.Close()
+	if out := buf.String(); out != "" {
+		t.Errorf("warning must fire once per process, got repeat: %q", out)
+	}
+
+	// Cache without a proxy: no warning.
+	buf.Reset()
+	ssrfResolveCacheProxyWarnOnce = sync.Once{}
+	if ssrfCacheProxyStacked(&Config{Security: SecurityConfig{SSRFResolveCacheEnabled: true}}) {
+		t.Error("cache alone must not stack the residual")
+	}
+	// Proxy without the cache: no warning either.
+	if ssrfCacheProxyStacked(&Config{Connection: ConnectionConfig{ProxyURL: "http://127.0.0.1:8080"}}) {
+		t.Error("proxy alone must not stack the residual")
+	}
+	// System proxy counts.
+	if !ssrfCacheProxyStacked(&Config{Security: SecurityConfig{SSRFResolveCacheEnabled: true}, Connection: ConnectionConfig{EnableSystemProxy: true}}) {
+		t.Error("system proxy must stack the residual")
+	}
+	if out := buf.String(); out != "" {
+		t.Errorf("pure predicate checks must not warn, got: %q", out)
 	}
 }

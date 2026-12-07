@@ -80,6 +80,17 @@ func TestClientError_Error(t *testing.T) {
 			expected: "GET https://example.com: network operation failed: dial tcp: refused (attempt 3)",
 		},
 		{
+			// (Absorbed from the former TestClientError_ErrorWithAttempts.)
+			name: "Zero attempts no suffix",
+			err: &ClientError{
+				Type:    ErrorTypeNetwork,
+				Message: "failed",
+				URL:     "https://example.com",
+				Method:  "GET",
+			},
+			expected: "GET https://example.com: failed",
+		},
+		{
 			name: "Without URL and Method but with cause",
 			err: &ClientError{
 				Type:    ErrorTypeTimeout,
@@ -307,6 +318,12 @@ func TestClientError_IsRetryable(t *testing.T) {
 }
 
 func TestClassifyError(t *testing.T) {
+	// nil input: classifyError returns nil rather than a zero ClientError.
+	// (Absorbed from the former TestClassifyError_NilError.)
+	if result := classifyError(nil, "", "", 0); result != nil {
+		t.Errorf("classifyError(nil) = %v, want nil", result)
+	}
+
 	tests := []struct {
 		name     string
 		inputErr error
@@ -374,14 +391,6 @@ func TestClassifyError(t *testing.T) {
 				t.Errorf("classifyError() type = %v, want %v", result.Type, tt.wantType)
 			}
 		})
-	}
-}
-
-func TestClassifyError_NilError(t *testing.T) {
-	result := classifyError(nil, "", "", 0)
-
-	if result != nil {
-		t.Errorf("Expected nil for nil error, got %v", result)
 	}
 }
 
@@ -495,34 +504,6 @@ func TestExtractStatusCode_EdgeCases(t *testing.T) {
 	}
 }
 
-func TestClientError_ErrorWithAttempts(t *testing.T) {
-	tests := []struct {
-		name     string
-		err      *ClientError
-		contains string
-	}{
-		{
-			name:     "With attempts",
-			err:      &ClientError{Type: ErrorTypeNetwork, Message: "failed", Method: "GET", URL: "https://example.com", Attempts: 3},
-			contains: "attempt 3",
-		},
-		{
-			name:     "Zero attempts no suffix",
-			err:      &ClientError{Type: ErrorTypeNetwork, Message: "failed", Method: "GET", URL: "https://example.com"},
-			contains: "failed",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := tt.err.Error()
-			if !validation.ContainsFold(got, tt.contains) {
-				t.Errorf("Error() = %q, want to contain %q", got, tt.contains)
-			}
-		})
-	}
-}
-
 // TestErrorHandling_IntegrationWithClient validates error handling with a real client and server.
 func TestErrorHandling_IntegrationWithClient(t *testing.T) {
 	tests := []struct {
@@ -531,6 +512,7 @@ func TestErrorHandling_IntegrationWithClient(t *testing.T) {
 		expectedError bool
 		expectedType  ErrorType
 		expectedRetry bool
+		wantStatus    int // for expectedError=false rows: the status returned as-is
 	}{
 		{
 			name: "Server returns 500 error",
@@ -541,6 +523,7 @@ func TestErrorHandling_IntegrationWithClient(t *testing.T) {
 			expectedError: false, // 500 errors will be retried, may eventually succeed or fail
 			expectedType:  ErrorTypeHTTP,
 			expectedRetry: true,
+			wantStatus:    http.StatusInternalServerError,
 		},
 		{
 			name: "Server returns 404 error",
@@ -551,6 +534,7 @@ func TestErrorHandling_IntegrationWithClient(t *testing.T) {
 			expectedError: false, // 404 will not retry, returns response directly
 			expectedType:  ErrorTypeHTTP,
 			expectedRetry: false,
+			wantStatus:    http.StatusNotFound,
 		},
 		{
 			name: "Server closes connection immediately",
@@ -628,7 +612,9 @@ func TestErrorHandling_IntegrationWithClient(t *testing.T) {
 					return
 				}
 
-				t.Logf("Response: %d %s", resp.StatusCode(), resp.Status())
+				if resp.StatusCode() != tt.wantStatus {
+					t.Errorf("status = %d, want %d returned as-is", resp.StatusCode(), tt.wantStatus)
+				}
 			}
 		})
 	}
@@ -997,7 +983,10 @@ func TestIsRetryableSyscallError_WSAErrno(t *testing.T) {
 	// elsewhere so the suite stays green under -race on Linux containers.
 	if runtime.GOOS == "windows" {
 		wsaErrnos = append(wsaErrnos,
+			wsaErrnoCase{"WSAECONNABORTED", 10053, true},
 			wsaErrnoCase{"WSAECONNRESET", 10054, true},
+			wsaErrnoCase{"WSAENETRESET", 10052, true},
+			wsaErrnoCase{"WSAENOBUFS", 10055, true},
 			wsaErrnoCase{"WSAETIMEDOUT", 10060, true},
 			wsaErrnoCase{"WSAECONNREFUSED", 10061, true},
 			wsaErrnoCase{"WSAENETUNREACH", 10051, true},
@@ -1011,6 +1000,33 @@ func TestIsRetryableSyscallError_WSAErrno(t *testing.T) {
 				t.Errorf("isRetryableSyscallError(Errno(%d)) = %v, want %v (WSA code %s)", tt.errno, got, tt.retryabl, tt.name)
 			}
 		})
+	}
+}
+
+// TestContainsEOFToken pins the token-boundary semantics of the EOF retry
+// heuristic: standalone "EOF" (as it surfaces in ": EOF" / "unexpected EOF")
+// is retryable, while the same letters inside a hostname are not.
+func TestContainsEOFToken(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want bool
+	}{
+		{"EOF", true},
+		{"read tcp 1.2.3.4:5->6.7.8.9:443: EOF", true},
+		{"unexpected EOF", true},
+		{"unexpected eof", true},
+		{"UNEXPECTED EOF", true},
+		{"EOFx", false}, // trailing alnum: not a token
+		{"xEOF", false}, // leading alnum: not a token
+		{"host exampleeof.com refused", false},
+		{"host eof.example.com refused", true}, // '.' is a boundary
+		{"", false},
+		{"connection reset", false},
+	}
+	for _, tt := range cases {
+		if got := containsEOFToken(tt.msg); got != tt.want {
+			t.Errorf("containsEOFToken(%q) = %v, want %v", tt.msg, got, tt.want)
+		}
 	}
 }
 
@@ -1255,4 +1271,62 @@ func TestClientErrorQuotedURLRedactionUserinfo(t *testing.T) {
 			t.Errorf("ClientError.Error() leaks the password: %q", msg)
 		}
 	}
+}
+
+// TestNewValidationClientError pins the unified pre-dispatch error surface:
+// validation type (never retryable), redacted URL and cause rendering, and
+// errors.Is reachability into the cause chain.
+func TestNewValidationClientError(t *testing.T) {
+	cause := fmt.Errorf("bad option value")
+	err := NewValidationClientError("failed to apply request option", cause, "https://user:secret@example.com/path?token=hunter2", "GET")
+
+	if err.Type != ErrorTypeValidation {
+		t.Errorf("Type = %v, want ErrorTypeValidation", err.Type)
+	}
+	if err.IsRetryable() {
+		t.Error("validation errors must not be retryable")
+	}
+	if !errors.Is(err, cause) {
+		t.Error("errors.Is must reach the cause through Unwrap")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "GET https://***:***@example.com/path") {
+		t.Errorf("Error() should prefix method + redacted URL, got: %s", msg)
+	}
+	if strings.Contains(msg, "user:secret") || strings.Contains(msg, "hunter2") {
+		t.Errorf("Error() leaked credentials or query token: %s", msg)
+	}
+	if !strings.Contains(msg, "failed to apply request option") || !strings.Contains(msg, "bad option value") {
+		t.Errorf("Error() should carry message + cause, got: %s", msg)
+	}
+}
+
+// TestNewRetryExhaustedError_CauseMessageArms pins the causeMsg flattening
+// switch: a pre-flattened causeMsg wins, a Cause chain is rendered next, and
+// a bare message is the default — so the exhaustion wrapper's Error() always
+// carries the last attempt's diagnostic.
+func TestNewRetryExhaustedError_CauseMessageArms(t *testing.T) {
+	t.Run("pre-flattened causeMsg wins", func(t *testing.T) {
+		last := &ClientError{Message: "outer", causeMsg: "inner redacted text"}
+		got := newRetryExhaustedError(last, 2)
+		if got.causeMsg != "inner redacted text" {
+			t.Errorf("causeMsg = %q, want the pre-flattened value", got.causeMsg)
+		}
+	})
+
+	t.Run("Cause chain rendered when causeMsg empty", func(t *testing.T) {
+		last := &ClientError{Message: "outer", Cause: errors.New("dial: refused")}
+		got := newRetryExhaustedError(last, 2)
+		if got.causeMsg != "dial: refused" {
+			t.Errorf("causeMsg = %q, want the cause's text", got.causeMsg)
+		}
+	})
+
+	t.Run("bare message default", func(t *testing.T) {
+		last := &ClientError{Message: "just the message"}
+		got := newRetryExhaustedError(last, 2)
+		if got.causeMsg != "just the message" {
+			t.Errorf("causeMsg = %q, want the message default", got.causeMsg)
+		}
+	})
 }

@@ -73,10 +73,12 @@ func withDialDeadline(ctx context.Context) (context.Context, context.CancelFunc)
 // leg — TCP/TLS dial to the proxy, the CONNECT exchange, or the SOCKS
 // handshake — i.e. before any target traffic existed. The adapter's circuit
 // breaker counts ONLY these against the proxy (see isProxyLegFailure),
-// mirroring the standard path's scope (proxypool.ReportFailure observes
-// first-hop dial outcomes ONLY): a slow or failing TARGET behind a healthy
-// proxy must not open the proxy's circuit. The message is the wrapped error
-// verbatim so error strings (and their tests) are unchanged.
+// following the standard path's principle — a slow or failing TARGET behind
+// a healthy proxy must not open the proxy's circuit — though this path counts
+// more classes than proxypool.ReportFailure's raw first-hop dial scope,
+// because this dialer observes TLS/CONNECT/SOCKS establishment directly.
+// The message is the wrapped error verbatim so error strings (and their
+// tests) are unchanged.
 type proxyLegError struct{ err error }
 
 func (e *proxyLegError) Error() string { return e.err.Error() }

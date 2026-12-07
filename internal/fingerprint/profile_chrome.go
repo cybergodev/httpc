@@ -308,31 +308,21 @@ var chromeOrderPost = []string{
 }
 
 // chromeBaseHeaders constructs the static Chrome 152 request header set for
-// one OS: browser-matched Accept-Encoding/Accept-Language, OS-resolved UA
-// and Client Hints entries, and the empty placeholders (authorization,
-// cookie, origin, referer) that occupy order slots but are dropped while
-// empty at request time.
+// one OS: the shared family skeleton plus the Client Hints rows (absent from
+// firefoxBaseHeaders and safariBaseHeaders), spliced into the same slot the
+// hand-written literal used — between Referer and User-Agent.
 func chromeBaseHeaders(p *browserProfile, os osKey) []headerField {
-	return []headerField{
-		{Name: ":authority", Value: ""},
-		{Name: ":method", Value: ""},
-		// Host is written by the transport, not read from this map; the
-		// empty placeholder exists so the name reaches the order list and
-		// the browser's first-header position is preserved on HTTP/1.1.
-		{Name: "Host", Value: ""},
-		{Name: ":path", Value: ""},
-		{Name: ":scheme", Value: ""},
-		{Name: "Accept-Encoding", Value: "gzip, deflate, br, zstd"},
-		{Name: "Accept-Language", Value: "en-US,en;q=0.9"},
-		{Name: "Authorization", Value: ""},
-		{Name: "Cookie", Value: ""},
-		{Name: "Origin", Value: ""},
-		{Name: "Referer", Value: ""},
-		{Name: "sec-ch-ua", Value: p.secCHUA},
-		{Name: "sec-ch-ua-mobile", Value: os.chUAMobile()},
-		{Name: "sec-ch-ua-platform", Value: p.platform[os]},
-		{Name: "User-Agent", Value: p.ua[os]},
-	}
+	h := desktopBaseHeaders(p, os, "gzip, deflate, br, zstd")
+	// User-Agent is the skeleton's last row; the hints precede it.
+	out := make([]headerField, 0, len(h)+3)
+	out = append(out, h[:len(h)-1]...)
+	out = append(out,
+		headerField{Name: "sec-ch-ua", Value: p.secCHUA},
+		headerField{Name: "sec-ch-ua-mobile", Value: os.chUAMobile()},
+		headerField{Name: "sec-ch-ua-platform", Value: p.platform[os]},
+		headerField{Name: "User-Agent", Value: p.ua[os]},
+	)
+	return out
 }
 
 // chromeIOSBaseHeaders builds the iOS (CriOS) static header set: the Chrome
@@ -385,78 +375,48 @@ var chrome152H2 = h2Config{
 // Chrome Android H/2 settings.
 var chromeH2Mobile = chrome152H2
 
+// newChromeProfile assembles a Chromium-layer profile from the five fields
+// that vary per variant (name, hello builder, UA map, Client Hints brand
+// list, H2 chain); every non-IOS Chrome profile shares the remaining eight
+// layers, so a re-cut of any shared layer lands in exactly one place instead
+// of four hand-synced literals.
+func newChromeProfile(name string, hello func() (utls.ClientHelloSpec, error), ua map[osKey]string, secCHUA string, h2 h2Config) *browserProfile {
+	return &browserProfile{
+		name:              name,
+		hello:             hello,
+		shuffleExtensions: true,
+		ua:                ua,
+		platform:          chromePlatform,
+		secCHUA:           secCHUA,
+		orderGet:          chromeOrderGet,
+		orderPost:         chromeOrderPost,
+		baseHeaders:       chromeBaseHeaders,
+		insertGet:         chromeInsertGet,
+		insertPost:        chromeInsertPost,
+		h2:                h2,
+	}
+}
+
 // chrome152Desktop is the Chrome 152 desktop profile —the retired major,
 // served under the explicit "chrome-152" version pin.
-var chrome152Desktop = &browserProfile{
-	name:              "chrome-152",
-	hello:             helloFromSpec(chrome152Spec),
-	shuffleExtensions: true,
-	ua:                chrome152UA,
-	platform:          chromePlatform,
-	secCHUA:           chrome152SecCHUA,
-	orderGet:          chromeOrderGet,
-	orderPost:         chromeOrderPost,
-	baseHeaders:       chromeBaseHeaders,
-	insertGet:         chromeInsertGet,
-	insertPost:        chromeInsertPost,
-	h2:                chrome152H2,
-}
+var chrome152Desktop = newChromeProfile("chrome-152", helloFromSpec(chrome152Spec), chrome152UA, chrome152SecCHUA, chrome152H2)
 
 // chrome152Mobile is the placeholder Chrome 152 mobile profile (desktop
 // data; each Mobile variable above is its single point of substitution).
-var chrome152Mobile = &browserProfile{
-	name:              "chrome-152-mobile",
-	hello:             helloFromSpec(chromeSpecMobile),
-	shuffleExtensions: true,
-	ua:                chrome152UA,
-	platform:          chromePlatform,
-	secCHUA:           chrome152SecCHUA,
-	orderGet:          chromeOrderGet,
-	orderPost:         chromeOrderPost,
-	baseHeaders:       chromeBaseHeaders,
-	insertGet:         chromeInsertGet,
-	insertPost:        chromeInsertPost,
-	h2:                chromeH2Mobile,
-}
+var chrome152Mobile = newChromeProfile("chrome-152-mobile", helloFromSpec(chromeSpecMobile), chrome152UA, chrome152SecCHUA, chromeH2Mobile)
 
 // chrome155Desktop is the Chrome 155 desktop profile —the current "chrome"
 // / "chrome-latest" label. Chrome 152—56 share the ClientHello and the H2
 // chain, so it rides the same spec data as chrome-152; only the UA map and
 // the brand list are 155's own.
-var chrome155Desktop = &browserProfile{
-	name:              "chrome-155",
-	hello:             helloFromSpec(chrome152Spec),
-	shuffleExtensions: true,
-	ua:                chrome155UA,
-	platform:          chromePlatform,
-	secCHUA:           chrome155SecCHUA,
-	orderGet:          chromeOrderGet,
-	orderPost:         chromeOrderPost,
-	baseHeaders:       chromeBaseHeaders,
-	insertGet:         chromeInsertGet,
-	insertPost:        chromeInsertPost,
-	h2:                chrome152H2,
-}
+var chrome155Desktop = newChromeProfile("chrome-155", helloFromSpec(chrome152Spec), chrome155UA, chrome155SecCHUA, chrome152H2)
 
 // chrome155Android is the placeholder Chrome 155 Android profile: desktop
 // TLS and H2 bytes with mobile UA/Client Hints values. KNOWN to be wrong at
 // the TLS layer —live traffic shows Android Chrome as a 16-extension hello
 // (t13d1516h2_8daaf6152771_02713d6af862), and the exact 16-extension set is
 // not yet identified —pending a real device capture.
-var chrome155Android = &browserProfile{
-	name:              "chrome-155-android",
-	hello:             helloFromSpec(chromeSpecMobile),
-	shuffleExtensions: true,
-	ua:                chrome155UA,
-	platform:          chromePlatform,
-	secCHUA:           chrome155SecCHUA,
-	orderGet:          chromeOrderGet,
-	orderPost:         chromeOrderPost,
-	baseHeaders:       chromeBaseHeaders,
-	insertGet:         chromeInsertGet,
-	insertPost:        chromeInsertPost,
-	h2:                chromeH2Mobile,
-}
+var chrome155Android = newChromeProfile("chrome-155-android", helloFromSpec(chromeSpecMobile), chrome155UA, chrome155SecCHUA, chromeH2Mobile)
 
 // chrome155IOS is the Chrome 155 iOS profile. Chrome on iOS is WebKit
 // underneath (Apple mandate), so the TLS and HTTP/2 layers are Safari's, not

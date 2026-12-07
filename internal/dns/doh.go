@@ -12,11 +12,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cybergodev/httpc/internal/validation"
 )
 
 // Compile-time interface check for io.Closer
@@ -34,6 +37,41 @@ type DoHResolver struct {
 	// inflight coalesces concurrent network lookups for the same host into a
 	// single provider round-trip, preventing a cache-stampede (thundering herd).
 	inflight inflightMap
+
+	// failClosed makes lookupViaProviders return the providers' joined error
+	// instead of running the system-resolver fallback. Set once via
+	// SetFailClosed before the first LookupIPAddr; read atomically.
+	failClosed atomic.Bool
+
+	// warnWriter receives the one-time system-fallback warning; a nil pointer
+	// means os.Stderr. Swappable per resolver (SetFallbackWarnWriter) so tests
+	// capture the warning from a buffer.
+	warnWriter atomic.Pointer[io.Writer]
+
+	// fallbackWarnOnce fires the degradation warning exactly once per resolver
+	// lifetime, no matter how many hosts degrade.
+	fallbackWarnOnce sync.Once
+}
+
+// SetFailClosed switches the resolver to fail-closed semantics: when every
+// DoH provider fails, lookups return the providers' joined errors instead of
+// falling back to the system resolver. Call before the first LookupIPAddr;
+// the flag is read atomically, but flipping it under live traffic changes
+// semantics mid-stream and is not supported.
+func (r *DoHResolver) SetFailClosed(v bool) { r.failClosed.Store(v) }
+
+// FailClosed reports the current fail-closed flag (wiring tests).
+func (r *DoHResolver) FailClosed() bool { return r.failClosed.Load() }
+
+// SetFallbackWarnWriter overrides the writer for the one-time
+// system-resolver-fallback warning. Default os.Stderr; a nil writer restores
+// the default.
+func (r *DoHResolver) SetFallbackWarnWriter(w io.Writer) {
+	if w == nil {
+		r.warnWriter.Store(nil)
+		return
+	}
+	r.warnWriter.Store(&w)
 }
 
 // dohProvider represents a DNS-over-HTTPS service provider with a URL template and priority.
@@ -49,6 +87,12 @@ type dohProvider struct {
 	urlMiddle string // portion between {name} and {type}
 	urlSuffix string // portion after {type}
 	hasTypePH bool   // template contains {type} placeholder
+	// badTemplate marks a template whose {name} placeholder count is not
+	// exactly one. Such a template cannot carry the host (a missing {name}
+	// would append the host to the whole template; a second one would leak
+	// the placeholder into the URL), so lookups fail fast against it and
+	// the provider loop falls through to the next provider.
+	badTemplate bool
 }
 
 // cacheEntry holds cached DNS resolution results
@@ -168,6 +212,10 @@ func NewDoHResolver(providers []*dohProvider, cacheTTL time.Duration) *DoHResolv
 	// Pre-split URL templates for fast URL building
 	for i := range r.providers {
 		p := r.providers[i]
+		// SplitN/strings.Replace handle the FIRST {name} occurrence only, so
+		// a template without exactly one {name} would silently build a wrong
+		// request URL. Flag it here; lookupRecordType rejects it up front.
+		p.badTemplate = strings.Count(p.Template, "{name}") != 1
 		parts := strings.SplitN(p.Template, "{name}", 2)
 		p.urlPrefix = parts[0]
 		if len(parts) > 1 {
@@ -441,13 +489,18 @@ func (r *DoHResolver) lookupViaProviders(ctx context.Context, host string) ([]ne
 			errs = errors.Join(errs, err)
 		}
 	}
+	// Fail-closed: a DoH-enabled client configured with DoHFailClosed refuses
+	// the system resolver — silently resolving through the OS would bypass
+	// the DoH policy. errs can be nil here when the provider loop exited
+	// without issuing any query (expired provider budget), so a sentinel
+	// keeps the wrap honest.
+	if r.failClosed.Load() {
+		if errs == nil {
+			errs = fmt.Errorf("no provider was queried")
+		}
+		return nil, fmt.Errorf("DoH: all providers failed (fail-closed): %w", errs)
+	}
 	return r.fallbackLookup(ctx, host, errs)
-}
-
-// cacheLen returns the current number of entries in the cache (O(1) via atomic counter).
-// Currently exercised only by tests; admission control reads the atomic directly.
-func (r *DoHResolver) cacheLen() int64 {
-	return r.cacheSize.Load()
 }
 
 // lookupWithProvider performs DNS lookup using a specific DoH provider.
@@ -456,6 +509,11 @@ func (r *DoHResolver) lookupWithProvider(ctx context.Context, provider *dohProvi
 	// QueryEscape, not PathEscape: the host lands in a query parameter, and
 	// PathEscape deliberately leaves '&', '=' and '+' unescaped — a hostname
 	// containing them would inject or corrupt the name= parameter.
+	// escapedHost is for URL construction ONLY. The response binding check
+	// (parseResponseBody) compares against the RAW host: the DNS answer's
+	// name field carries the unescaped name, so an IDN/zone host (whose
+	// QueryEscape form is percent-encoded) would never match its own
+	// response and every provider would fail closed.
 	escapedHost := url.QueryEscape(host)
 
 	type lookupResult struct {
@@ -479,7 +537,7 @@ func (r *DoHResolver) lookupWithProvider(ctx context.Context, provider *dohProvi
 				ch <- lookupResult{err: fmt.Errorf("doh %s lookup panic recovered: %v", recordType, rec)}
 			}
 		}()
-		ips, err := r.lookupRecordType(ctx, provider, escapedHost, recordType)
+		ips, err := r.lookupRecordType(ctx, provider, escapedHost, host, recordType)
 		ch <- lookupResult{ips: ips, err: err}
 	}
 
@@ -510,7 +568,18 @@ func (r *DoHResolver) lookupWithProvider(ctx context.Context, provider *dohProvi
 }
 
 // lookupRecordType queries a specific DNS record type (A or AAAA) via DoH.
-func (r *DoHResolver) lookupRecordType(ctx context.Context, provider *dohProvider, escapedHost, recordType string) ([]net.IPAddr, error) {
+// escapedHost builds the request URL; rawHost feeds the response binding
+// check — the DNS answer's name field carries the unescaped name, so
+// comparing against the escaped form would deterministically reject every
+// IDN/zone host (QueryEscape is the identity only for ASCII LDH names).
+func (r *DoHResolver) lookupRecordType(ctx context.Context, provider *dohProvider, escapedHost, rawHost, recordType string) ([]net.IPAddr, error) {
+	// A template that cannot carry the host must fail as a provider error,
+	// not as a request to a silently wrong URL — the provider loop falls
+	// through to the next provider either way.
+	if provider.badTemplate {
+		return nil, fmt.Errorf("provider %s: URL template %q must contain exactly one {name} placeholder", provider.Name, provider.Template)
+	}
+
 	// Build request URL using pre-split template parts (avoids strings.Replace allocations)
 	var requestURL string
 	if provider.urlPrefix != "" || provider.urlMiddle != "" {
@@ -574,7 +643,7 @@ func (r *DoHResolver) lookupRecordType(ctx context.Context, provider *dohProvide
 	if readErr != nil {
 		return nil, readErr
 	}
-	return r.parseResponseBody(body, resp.Header.Get("Content-Type"), escapedHost)
+	return r.parseResponseBody(body, resp.Header.Get("Content-Type"), rawHost)
 }
 
 // readDoHBody reads a DoH response body under the shared size cap; the +1
@@ -659,17 +728,26 @@ func (r *DoHResolver) parseJSONResponse(body []byte, host string) ([]net.IPAddr,
 		return nil, fmt.Errorf("DNS query returned status %d", resp.Status)
 	}
 
-	// BINDING: the first answer must answer the queried name. Without this
-	// check a faulty or malicious endpoint could return another domain's
-	// records and have them cached under this host.
-	if len(resp.Answer) > 0 && !dnsNameEqual(resp.Answer[0].Name, host) {
-		return nil, fmt.Errorf("response answers %q, not the queried host %q", resp.Answer[0].Name, host)
-	}
+	// BINDING: every answer must resolve the queried name or a CNAME chain
+	// target reached from it. Without this check a faulty or malicious
+	// endpoint could append another domain's records and have them cached
+	// under this host. (Only the FIRST answer was bound previously; records
+	// after it were accepted unverified.)
+	bound := newBindingSet(host)
 
 	ips := make([]net.IPAddr, 0, 4)
 	for _, answer := range resp.Answer {
-		// Type 1 = A record (IPv4), Type 28 = AAAA record (IPv6)
-		if answer.Type == 1 || answer.Type == 28 {
+		if !bound[dnsHostNameKey(answer.Name)] {
+			return nil, fmt.Errorf("response answers %q, not the queried host %q", answer.Name, host)
+		}
+		switch answer.Type {
+		case 5: // CNAME: the target's records legitimately follow in this answer
+			// A malformed empty target must not put "" into the bound set,
+			// where a later empty-named record could ride through.
+			if t := dnsHostNameKey(answer.Data); t != "" {
+				bound[t] = true
+			}
+		case 1, 28: // A record (IPv4), AAAA record (IPv6)
 			ip := net.ParseIP(answer.Data)
 			if ip != nil {
 				ips = append(ips, net.IPAddr{
@@ -725,6 +803,11 @@ func (r *DoHResolver) parseWireFormatResponse(body []byte, host string) ([]net.I
 	}
 	ips := make([]net.IPAddr, 0, 4)
 
+	// BINDING: every answer must resolve the queried name or a CNAME chain
+	// target reached from it (same rule as the JSON parser; only the FIRST
+	// record was bound previously, so records after it rode in unverified).
+	bound := newBindingSet(host)
+
 	for i := 0; i < int(anCount); i++ {
 		name, newOffset, err := parseDomain(body, offset, 0)
 		if err != nil {
@@ -736,11 +819,7 @@ func (r *DoHResolver) parseWireFormatResponse(body []byte, host string) ([]net.I
 		}
 		offset = newOffset
 
-		// BINDING: the first answer must answer the queried name (later
-		// answers may legitimately belong to a CNAME chain). Without this
-		// check a faulty or malicious endpoint could return another domain's
-		// records and have them cached under this host.
-		if i == 0 && !dnsNameEqual(name, host) {
+		if !bound[dnsHostNameKey(name)] {
 			return nil, fmt.Errorf("response answers %q, not the queried host %q", name, host)
 		}
 
@@ -755,6 +834,17 @@ func (r *DoHResolver) parseWireFormatResponse(body []byte, host string) ([]net.I
 
 		if offset+rdLength > len(body) {
 			return nil, fmt.Errorf("DNS RDATA overruns response (offset %d, length %d, body %d)", offset, rdLength, len(body))
+		}
+
+		// CNAME (5): the RDATA is a (possibly compressed) domain name whose
+		// records legitimately follow in this answer; parse it into the
+		// bound set. A malformed target only stops LATER alias records from
+		// binding — the A/AAAA extraction below is unaffected, and this
+		// record's own name was already checked against the bound set.
+		if recordType == 5 {
+			if target, _, err := parseDomain(body, offset, 0); err == nil {
+				bound[dnsHostNameKey(target)] = true
+			}
 		}
 
 		// Type 1 = A record (IPv4), Type 28 = AAAA record (IPv6)
@@ -780,10 +870,26 @@ func (r *DoHResolver) parseWireFormatResponse(body []byte, host string) ([]net.I
 	return ips, nil
 }
 
-// dnsNameEqual compares DNS names case-insensitively (RFC 1035 §2.3.3),
-// tolerating the optional trailing root dot.
-func dnsNameEqual(a, b string) bool {
-	return strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, "."))
+// dnsHostNameKey canonicalizes a DNS name for binding-set membership:
+// ASCII-lowercased and stripped of one optional trailing root dot — DNS
+// names are case-insensitive (RFC 1035 §2.3.3) and the trailing dot is
+// spelling, so two renderings of one name must map to the same key.
+func dnsHostNameKey(name string) string {
+	return strings.ToLower(strings.TrimSuffix(name, "."))
+}
+
+// newBindingSet returns the names a DoH response may answer for host: the
+// queried name, its punycode form when the name is non-ASCII (DNS names are
+// ASCII on the wire, so a provider may render the answer's name either as the
+// queried UTF-8 form or as the xn-- punycode — see validation.ASCIIFromIDN),
+// and, as the parsers walk the answer section, every CNAME chain target
+// reached from those.
+func newBindingSet(host string) map[string]bool {
+	bound := map[string]bool{dnsHostNameKey(host): true}
+	if ascii := validation.ASCIIFromIDN(host); ascii != host {
+		bound[dnsHostNameKey(ascii)] = true
+	}
+	return bound
 }
 
 // rcodeName maps common DNS RCODEs (RFC 1035 §4.1.1, RFC 8914) to their
@@ -854,6 +960,14 @@ func parseDomain(msg []byte, offset int, depth int) (string, int, error) {
 			break
 		}
 
+		// RFC 1035 §4.1.4: label lengths 64..191 (0x40-0xBF) are reserved.
+		// Treating them as ordinary labels would silently misread a
+		// malformed or hostile message; legitimate responses never carry
+		// them (real labels are 1..63 bytes).
+		if length >= 64 {
+			return "", originalOffset, fmt.Errorf("reserved label length %d", length)
+		}
+
 		if offset+length > len(msg) {
 			return "", originalOffset, fmt.Errorf("label exceeds message length")
 		}
@@ -890,6 +1004,20 @@ const fallbackLookupTimeout = 10 * time.Second
 
 // fallbackLookup falls back to system DNS resolver
 func (r *DoHResolver) fallbackLookup(ctx context.Context, host string, lastErr error) ([]net.IPAddr, error) {
+	// One-time degradation notice: a DoH-enabled client is about to let the OS
+	// resolver answer. Fired at entry — a failing system resolver must stay
+	// observable too. singleflight already limits this to the per-host leader;
+	// sync.Once collapses it to once per resolver lifetime.
+	r.fallbackWarnOnce.Do(func() {
+		w := r.warnWriter.Load()
+		if w == nil {
+			wc := io.Writer(os.Stderr)
+			w = &wc
+		}
+		_, _ = fmt.Fprintf(*w,
+			"[httpc] WARNING: all DoH providers failed (%v); falling back to the system resolver for %q. "+
+				"Set Connection.DoHFailClosed=true to fail instead of degrading.\n", lastErr, host)
+	})
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -910,17 +1038,16 @@ func (r *DoHResolver) fallbackLookup(ctx context.Context, host string, lastErr e
 // ClearCache clears the DNS cache.
 // Deletes all entries and decrements the size counter once per removed entry.
 //
-// No recount/reconcile pass runs afterwards, deliberately: every counter
-// mutation in this file is PAIRED with exactly one successful map mutation
-// (admission: CAS+1 with a winning LoadOrStore, reverted on exists; every
-// deletion path: -1 only when its LoadAndDelete/CompareAndDelete won the
-// key), so the counter is accurate by construction at all times. A final
-// "recount" Store previously overwrote the accurate value with a count
-// taken while concurrent evictions were still decrementing — resurrecting
-// already-consumed decrements and permanently over-counting the cache (at
-// maxDoHCacheSize every admission then took the evict path, churning fresh
-// entries). Two deleters can never double-decrement: LoadAndDelete and
-// CompareAndDelete are mutually exclusive per key.
+// The counter is accurate by construction —
+// every counter mutation is paired with exactly one successful map mutation:
+// admission reserves a slot via CAS and reverts it when its LoadOrStore
+// finds the key already stored;
+// deletion decrements only when its LoadAndDelete wins the key,
+// so two deleters can never double-decrement.
+//
+// No recount pass runs, and none may be added:
+// a recount would resurrect already-consumed decrements under concurrent eviction,
+// permanently over-counting and churning maxDoHCacheSize evictions.
 func (r *DoHResolver) ClearCache() {
 	r.cache.Range(func(key, value any) bool {
 		if _, ok := r.cache.LoadAndDelete(key); ok {

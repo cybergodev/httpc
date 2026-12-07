@@ -39,14 +39,6 @@ func TestRegistrableDomain(t *testing.T) {
 // initiator URL and the next target: origin equality (with scheme-default
 // port normalization), registrable-domain sharing, and everything else.
 func TestFetchSite(t *testing.T) {
-	mustURL := func(t *testing.T, raw string) *url.URL {
-		t.Helper()
-		u, err := url.Parse(raw)
-		if err != nil {
-			t.Fatalf("parse %q: %v", raw, err)
-		}
-		return u
-	}
 
 	cases := []struct {
 		prev, cur string
@@ -73,7 +65,7 @@ func TestFetchSite(t *testing.T) {
 		{"HTTPS://example.com/a", "https://example.com/b", fetchSiteSameOrigin},
 	}
 	for _, tc := range cases {
-		got := fetchSite(mustURL(t, tc.prev), mustURL(t, tc.cur))
+		got := fetchSite(mustParseURL(t, tc.prev), mustParseURL(t, tc.cur))
 		if got != tc.want {
 			t.Errorf("fetchSite(%q → %q) = %q, want %q", tc.prev, tc.cur, got, tc.want)
 		}
@@ -81,10 +73,10 @@ func TestFetchSite(t *testing.T) {
 
 	// An empty host on either side classifies cross-site (unreachable through
 	// the engine's URL validation; pinned as defense in depth).
-	if got := fetchSite(&url.URL{}, mustURL(t, "https://example.com/")); got != fetchSiteCrossSite {
+	if got := fetchSite(&url.URL{}, mustParseURL(t, "https://example.com/")); got != fetchSiteCrossSite {
 		t.Errorf("fetchSite(empty host → example.com) = %q, want %q", got, fetchSiteCrossSite)
 	}
-	if got := fetchSite(mustURL(t, "https://example.com/"), &url.URL{}); got != fetchSiteCrossSite {
+	if got := fetchSite(mustParseURL(t, "https://example.com/"), &url.URL{}); got != fetchSiteCrossSite {
 		t.Errorf("fetchSite(example.com → empty host) = %q, want %q", got, fetchSiteCrossSite)
 	}
 }
@@ -337,5 +329,249 @@ func TestRedirectFetchChainHeaderShape(t *testing.T) {
 	}
 	if vs := h.Values("sec-fetch-user"); len(vs) != 0 {
 		t.Errorf("sec-fetch-user sent on a hop: %v", vs)
+	}
+}
+
+// ============================================================================
+// Origin/Referer cross-origin rewrite (Security.DisableRedirectOriginRefererRewrite)
+// ============================================================================
+
+// TestParseReferrerPolicy pins the Fetch parsing algorithm: comma list, first
+// recognized token wins, unknown tokens skipped, absent/all-unknown = default.
+func TestParseReferrerPolicy(t *testing.T) {
+	cases := []struct {
+		value string
+		want  referrerPolicy
+	}{
+		{"no-referrer", policyNoReferrer},
+		{"  Strict-Origin-When-Cross-Origin ", policyStrictOriginWhenCrossOrigin},
+		{"no-referrer, strict-origin-when-cross-origin", policyNoReferrer},        // first recognized wins
+		{"unknown-policy, no-referrer", policyNoReferrer},                         // unknown tokens skipped
+		{"unknown-policy-1, unknown-policy-2", policyStrictOriginWhenCrossOrigin}, // all unknown → default
+		{"", policyStrictOriginWhenCrossOrigin},                                   // absent → default
+		{"unsafe-url", policyUnsafeURL},
+		{"same-origin", policySameOrigin},
+		{"no-referrer-when-downgrade", policyNoReferrerWhenDowngrade},
+		{"origin-when-cross-origin", policyOriginWhenCrossOrigin},
+		{"origin", policyOrigin},
+		{"strict-origin", policyStrictOrigin},
+	}
+	for _, tc := range cases {
+		if got := parseReferrerPolicy(tc.value); got != tc.want {
+			t.Errorf("parseReferrerPolicy(%q) = %v, want %v", tc.value, got, tc.want)
+		}
+	}
+}
+
+// TestRedirectFactsFor_CrossOriginFields pins the Origin/Referer fact
+// extraction: prevURL/crossOrigin/policy come from the linked previous hop;
+// the first hop keeps all three zero-valued.
+func TestRedirectFactsFor_CrossOriginFields(t *testing.T) {
+	t.Run("first hop zero facts", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+		f := redirectFactsFor(req)
+		if f.crossOrigin || f.prevURL != nil || f.policy != policyStrictOriginWhenCrossOrigin {
+			t.Errorf("first-hop facts = %+v, want zero origin/referer facts", f)
+		}
+	})
+
+	t.Run("cross-origin hop with declared policy", func(t *testing.T) {
+		hop1 := httptest.NewRequest(http.MethodPost, "https://api.example.com/login", nil)
+		hop2 := hopRequest(t, http.MethodPost, "https://other.example.net/step2", hop1)
+		hop2.Response.Header = http.Header{"Referrer-Policy": {"no-referrer"}}
+
+		f := redirectFactsFor(hop2)
+		if !f.crossOrigin {
+			t.Error("example.com → other.example.net must classify cross-origin")
+		}
+		if f.prevURL == nil || f.prevURL.Host != "api.example.com" {
+			t.Errorf("prevURL = %v, want the previous hop's URL", f.prevURL)
+		}
+		if f.policy != policyNoReferrer {
+			t.Errorf("policy = %v, want no-referrer from the previous response", f.policy)
+		}
+	})
+
+	t.Run("same-origin hop is not cross-origin", func(t *testing.T) {
+		hop1 := httptest.NewRequest(http.MethodPost, "https://example.com:443/login", nil)
+		hop2 := hopRequest(t, http.MethodPost, "https://example.com/step2", hop1)
+		if f := redirectFactsFor(hop2); f.crossOrigin {
+			t.Error("same scheme/host/port hop must not classify cross-origin")
+		}
+	})
+
+	t.Run("policy carried forward from an earlier response", func(t *testing.T) {
+		hop1 := httptest.NewRequest(http.MethodPost, "https://a.com/step1", nil)
+		hop2 := hopRequest(t, http.MethodPost, "https://b.org/step2", hop1)
+		hop2.Response.Header = http.Header{"Referrer-Policy": {"unsafe-url"}}
+		hop3 := hopRequest(t, http.MethodPost, "https://c.net/step3", hop2)
+		// hop3's own (previous) response — hop2's — declared no policy:
+		// the browser carries hop1's declaration forward through hop2.
+		hop3.Response.Request.Response.Header = http.Header{"Referrer-Policy": {"unsafe-url"}}
+
+		if f := redirectFactsFor(hop3); f.policy != policyUnsafeURL {
+			t.Errorf("policy = %v, want unsafe-url carried from the earlier response", f.policy)
+		}
+	})
+}
+
+// TestApplyOriginRefererOverrides table-drives the cross-origin rewrite:
+// same-origin hops and first hops keep their bytes; on a cross-origin hop
+// Origin becomes "null" only when present, and Referer follows the declared
+// policy.
+func TestApplyOriginRefererOverrides(t *testing.T) {
+	prev := mustParseURL(t, "https://api.example.com:8443/login?next=/dashboard")
+	facts := func(policy referrerPolicy) redirectFacts {
+		return redirectFacts{
+			hop:         true,
+			site:        fetchSiteCrossSite,
+			crossOrigin: true,
+			prevURL:     prev,
+			policy:      policy,
+		}
+	}
+
+	tests := []struct {
+		name        string
+		facts       redirectFacts
+		enabled     bool
+		origin      string
+		referer     string
+		wantOrigin  string
+		wantReferer string
+	}{
+		{
+			name:        "cross-origin Origin becomes null",
+			facts:       facts(policyStrictOriginWhenCrossOrigin),
+			enabled:     true,
+			origin:      "https://api.example.com:8443",
+			wantOrigin:  "null",
+			wantReferer: "",
+		},
+		{
+			name:       "request without Origin never gains one",
+			facts:      facts(policyStrictOriginWhenCrossOrigin),
+			enabled:    true,
+			wantOrigin: "",
+		},
+		{
+			name:        "default policy rewrites Referer to origin form",
+			facts:       facts(policyStrictOriginWhenCrossOrigin),
+			enabled:     true,
+			referer:     "https://api.example.com:8443/login?next=/dashboard",
+			wantReferer: "https://api.example.com:8443",
+		},
+		{
+			name:        "origin-family policies rewrite to origin form",
+			facts:       facts(policyOrigin),
+			enabled:     true,
+			referer:     "https://api.example.com:8443/login",
+			wantReferer: "https://api.example.com:8443",
+		},
+		{
+			name:    "no-referrer deletes Referer",
+			facts:   facts(policyNoReferrer),
+			enabled: true,
+			referer: "https://api.example.com:8443/login",
+		},
+		{
+			name:    "same-origin policy deletes Referer on a cross-origin hop",
+			facts:   facts(policySameOrigin),
+			enabled: true,
+			referer: "https://api.example.com:8443/login",
+		},
+		{
+			name:        "unsafe-url keeps the full URL",
+			facts:       facts(policyUnsafeURL),
+			enabled:     true,
+			referer:     "https://api.example.com:8443/login",
+			wantReferer: "https://api.example.com:8443/login",
+		},
+		{
+			name:        "no-referrer-when-downgrade keeps the full URL",
+			facts:       facts(policyNoReferrerWhenDowngrade),
+			enabled:     true,
+			referer:     "https://api.example.com:8443/login",
+			wantReferer: "https://api.example.com:8443/login",
+		},
+		{
+			name:        "disabled flag restores plain inheritance",
+			facts:       facts(policyStrictOriginWhenCrossOrigin),
+			enabled:     false,
+			origin:      "https://api.example.com:8443",
+			referer:     "https://api.example.com:8443/login",
+			wantOrigin:  "https://api.example.com:8443",
+			wantReferer: "https://api.example.com:8443/login",
+		},
+		{
+			name:        "same-origin hop keeps bytes even when enabled",
+			facts:       redirectFacts{hop: true, site: fetchSiteSameOrigin, prevURL: prev, policy: policyNoReferrer},
+			enabled:     true,
+			origin:      "https://api.example.com:8443",
+			referer:     "https://api.example.com:8443/login",
+			wantOrigin:  "https://api.example.com:8443",
+			wantReferer: "https://api.example.com:8443/login",
+		},
+		{
+			name:       "first hop keeps bytes even when enabled",
+			facts:      redirectFacts{},
+			enabled:    true,
+			origin:     "https://example.com",
+			wantOrigin: "https://example.com",
+		},
+		{
+			name:    "missing Referer stays missing",
+			facts:   facts(policyStrictOriginWhenCrossOrigin),
+			enabled: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := ehttp.Header{}
+			if tt.origin != "" {
+				h.Set("Origin", tt.origin)
+			}
+			if tt.referer != "" {
+				h.Set("Referer", tt.referer)
+			}
+			applyOriginRefererOverrides(&h, tt.facts, tt.enabled)
+
+			if got := h.Get("Origin"); got != tt.wantOrigin {
+				t.Errorf("Origin = %q, want %q", got, tt.wantOrigin)
+			}
+			if got := h.Get("Referer"); got != tt.wantReferer {
+				t.Errorf("Referer = %q, want %q", got, tt.wantReferer)
+			}
+		})
+	}
+}
+
+// TestApplyOriginRefererOverrides_OrderKeysSurvive pins that a deleted
+// Referer keeps its slot in HeaderOrderKey, matching the sec-fetch-user
+// precedent — the fork transports skip listed-but-absent headers.
+func TestApplyOriginRefererOverrides_OrderKeysSurvive(t *testing.T) {
+	h := ehttp.Header{}
+	h.Set("Origin", "https://a.com")
+	h.Set("Referer", "https://a.com/page")
+	h[ehttp.HeaderOrderKey] = []string{"Host", "Origin", "Referer", "User-Agent"}
+
+	applyOriginRefererOverrides(&h, redirectFacts{
+		hop: true, site: fetchSiteCrossSite, crossOrigin: true,
+		prevURL: mustParseURL(t, "https://a.com/page"),
+		policy:  policyNoReferrer,
+	}, true)
+
+	if vs := h.Values("Referer"); len(vs) != 0 {
+		t.Errorf("Referer should be deleted, got %v", vs)
+	}
+	inOrder := false
+	for _, name := range h[ehttp.HeaderOrderKey] {
+		if name == "Referer" {
+			inOrder = true
+		}
+	}
+	if !inOrder {
+		t.Error("Referer lost from HeaderOrderKey (order slot must be kept)")
 	}
 }

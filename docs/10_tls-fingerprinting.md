@@ -85,7 +85,12 @@ one browser build and age as browsers ship; a weekly CI job watches for drift
   the way a browser does: `sec-fetch-site` is recomputed against the previous hop's URL
   (`same-origin` / `same-site` / `cross-site`), `sec-fetch-user` is dropped (first hop
   only), and a 301/302/303 that downgrades a fetch-style request to GET keeps fetch-style
-  headers instead of switching to navigation headers.
+  headers instead of switching to navigation headers. A hop that crosses an
+  origin also rewrites `Origin` to `null` (when the chain's first request carried one)
+  and recomputes `Referer` under the nearest declared `Referrer-Policy` (default
+  strict-origin-when-cross-origin → origin form; no-referrer/same-origin delete it;
+  unsafe-url keeps the full URL) — the byte-inheritance behavior of earlier releases
+  is available via `Security.DisableRedirectOriginRefererRewrite = true`.
 - **Certificate pinning works**: `CertificatePinner` runs on every fingerprinted handshake
   (see the README "Certificate Pinning" section). `Security.TLSConfig` remains mutually
   exclusive with fingerprinting (a custom `tls.Config` cannot shape a spoofed ClientHello).

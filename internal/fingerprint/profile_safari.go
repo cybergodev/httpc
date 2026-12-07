@@ -32,20 +32,7 @@ var safariUA = map[osKey]string{
 // Client Hints family at all, and Safari's shorter Accept-Encoding (no
 // brotli/zstd advertisement).
 func safariBaseHeaders(p *browserProfile, os osKey) []headerField {
-	return []headerField{
-		{Name: ":authority", Value: ""},
-		{Name: ":method", Value: ""},
-		{Name: "Host", Value: ""},
-		{Name: ":path", Value: ""},
-		{Name: ":scheme", Value: ""},
-		{Name: "Accept-Encoding", Value: "gzip, deflate"},
-		{Name: "Accept-Language", Value: "en-US,en;q=0.9"},
-		{Name: "Authorization", Value: ""},
-		{Name: "Cookie", Value: ""},
-		{Name: "Origin", Value: ""},
-		{Name: "Referer", Value: ""},
-		{Name: "User-Agent", Value: p.ua[os]},
-	}
+	return desktopBaseHeaders(p, os, "gzip, deflate")
 }
 
 // safariInsertGet adds the navigation (GET) header values (Safari 26

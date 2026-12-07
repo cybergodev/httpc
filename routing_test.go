@@ -529,6 +529,70 @@ func TestRoutingKeyStringRedactsProxyCredentials(t *testing.T) {
 	}
 }
 
+// TestRoutedClientsCacheBoundedByMaxRoutedClients pins the FIFO eviction contract:
+// the package-level routed-client cache never exceeds Config.MaxRoutedClients,
+// the OLDEST entries go first, and re-requesting an evicted key recreates it.
+// Without the bound, per-user proxy routing pinned one live client (transport +
+// connection pool) per distinct proxy URL for the process lifetime.
+func TestRoutedClientsCacheBoundedByMaxRoutedClients(t *testing.T) {
+	// Reset the global cache for a clean count, and restore the global cap.
+	if err := CloseRoutedClients(); err != nil {
+		t.Fatalf("CloseRoutedClients: %v", err)
+	}
+	defer func() { _ = CloseRoutedClients() }() // best-effort cleanup
+	t.Cleanup(func() { routedClientsCap.Store(DefaultMaxRoutedClients) })
+
+	// Adopt a tiny cap through the supported surface: New with the config field.
+	client, err := New(func() Config {
+		cfg := DefaultConfig()
+		cfg.MaxRoutedClients = 2
+		return cfg
+	}())
+	if err != nil {
+		t.Fatalf("New with MaxRoutedClients=2: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	keys := []routingKey{
+		{proxy: "http://cap-proxy-1:8080"},
+		{proxy: "http://cap-proxy-2:8080"},
+		{proxy: "http://cap-proxy-3:8080"},
+	}
+	for i, k := range keys {
+		if _, err := getOrCreateRoutedClient(k); err != nil {
+			t.Fatalf("create routed client %d: %v", i, err)
+		}
+	}
+
+	count := 0
+	routedClients.Range(func(_, _ any) bool { count++; return true })
+	if count != 2 {
+		t.Errorf("cache size = %d, want 2 (cap enforced)", count)
+	}
+	if _, ok := routedClients.Load(keys[0]); ok {
+		t.Error("oldest entry survived eviction")
+	}
+	for _, k := range keys[len(keys)-2:] {
+		if _, ok := routedClients.Load(k); !ok {
+			t.Errorf("recent entry %v evicted out of order", k)
+		}
+	}
+
+	// Re-requesting an evicted key recreates it and evicts the next-oldest.
+	if _, err := getOrCreateRoutedClient(keys[0]); err != nil {
+		t.Fatalf("recreate evicted key: %v", err)
+	}
+	if _, ok := routedClients.Load(keys[0]); !ok {
+		t.Error("evicted key not recreated")
+	}
+	if _, ok := routedClients.Load(keys[1]); ok {
+		t.Error("next-oldest entry should have been evicted by the recreation")
+	}
+	if len(routedClientsOrder) != 2 {
+		t.Errorf("FIFO order slice length = %d, want 2 (order stays in sync with the cache)", len(routedClientsOrder))
+	}
+}
+
 // TestRoutedClientsRaceNeverReturnsSelfClosedClient stresses the routed-client
 // cache creation path against an external closer. Invariant: a client returned
 // by getOrCreateRoutedClient may only be dead at the caller if the test's own

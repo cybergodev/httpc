@@ -42,10 +42,10 @@ var sensitiveQueryParamNames = map[string]bool{
 	"secret-key": true,
 }
 
-// ASCIILower converts ASCII uppercase letters to lowercase in-place using a
-// stack-allocated buffer, avoiding the heap allocation strings.ToLower incurs
-// for typical short parameter names. Exported so the security package's domain
-// whitelist can reuse it instead of carrying its own identical copy.
+// ASCIILower converts ASCII uppercase letters to lowercase in-place using a stack-allocated buffer,
+// avoiding the heap allocation strings.ToLower incurs for typical short parameter names.
+// Exported so the security package's domain whitelist can reuse it,
+// instead of carrying its own identical copy.
 func ASCIILower(s string) string {
 	// Fast path: check if any uppercase exists
 	hasUpper := false
@@ -176,22 +176,17 @@ func redactSensitiveParams(rawQuery string) string {
 }
 
 // SanitizeURL removes credentials and redacts sensitive query parameters from a URL
-// for safe logging. URLs with credentials are transformed from user:pass@host to
-// ***:***@host. Sensitive query parameters (token, api_key, password, etc.) have
+// for safe logging. URLs with credentials are transformed from user:pass@host to ***:***@host.
+// Sensitive query parameters (token, api_key, password, etc.) have
 // their values replaced with [REDACTED].
 //
-// SECURITY: this function must FAIL CLOSED. It exists to keep credentials out
-// of logs and error messages, so an input that url.Parse rejects — or parses
-// into an opaque form that hides userinfo — is best-effort redacted by
-// redactUnparseableURL instead of being returned verbatim (returning the raw
-// string would leak user:pass@... precisely on the malformed inputs most
-// likely to come from untrusted sources).
+// SECURITY: this function must FAIL CLOSED. It exists to keep credentials out of logs and error messages,
+// so an input that url.Parse rejects — or parses into an opaque form that hides userinfo —
+// is best-effort redacted by redactUnparseableURL instead of being returned verbatim
+// (returning the raw string would leak user:pass@...,
+// precisely on the malformed inputs most likely to come from untrusted sources).
 //
-// This function is used to prevent credential leakage in:
-//   - Log messages
-//   - Error messages
-//   - Audit events
-//   - Debug output
+// Use SanitizeURL for log messages, error messages, audit events, and debug output.
 //
 // Example:
 //
@@ -293,6 +288,12 @@ func SanitizeURL(urlStr string) string {
 // ("http://u:p@h/p%zz@th?token=x" kept both "u:p" and "token=x") and
 // defeating the fail-closed contract this function exists to enforce.
 func redactUnparseableURL(s string) string {
+	// Strip the fragment first: the parseable path clears Fragment unconditionally
+	// (OAuth implicit-grant credentials live there), so an unparseable URL must
+	// not become the path that lets "#access_token=..." survive into logs.
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		s = s[:idx]
+	}
 	// The pre-path region starts after the scheme separator: "scheme://" for
 	// hierarchical URLs ("//" itself contains the '/' that would otherwise
 	// end the region at once), "//" for protocol-relative URLs, and
@@ -352,18 +353,18 @@ func redactUnparseableURL(s string) string {
 	return redacted
 }
 
-// RedactURLInMessage replaces every occurrence of rawURL in msg with its
-// sanitized form, matching BOTH the raw spelling and the strconv.Quote-escaped
-// one. The quote form matters because net/url renders *url.Error (and parse
-// errors) with %q — a URL containing a character %q escapes (", \, control
-// characters) reaches the message in ESCAPED form, so a plain substring match
-// misses it and the credential or sensitive query value the redaction exists
-// to scrub leaks through verbatim (escaped, but readable). Reports whether
-// anything was redacted; msg is returned unchanged when the URL has nothing
-// to sanitize or does not appear in either form.
+// RedactURLInMessage replaces every occurrence of rawURL in msg with its sanitized form,
+// matching BOTH the raw spelling and the strconv.Quote-escaped one.
+// The quote form matters because net/url renders *url.Error (and parse errors) with %q —
+// a URL containing a character %q escapes (", \, control characters)
+// reaches the message in ESCAPED form, so a plain substring match misses it,
+// and the credential or sensitive query value the redaction exists to scrub
+// leaks through verbatim (escaped, but readable).
+// Reports whether anything was redacted;
+// msg is returned unchanged when the URL has nothing to sanitize or does not appear in either form.
 //
-// Single implementation shared by validation.redactErrorURL and the engine's
-// redactURLInError so the two cannot drift apart again.
+// Single implementation shared by validation.redactErrorURL and the engine's redactURLInError
+// so the two cannot drift.
 func RedactURLInMessage(msg, rawURL string) (string, bool) {
 	sanitized := SanitizeURL(rawURL)
 	if sanitized == rawURL {
@@ -392,14 +393,12 @@ var sanitizeBuilderPool = sync.Pool{
 	},
 }
 
-// HasSensitiveQueryParams checks if any key-value pair in the query string
-// has a sensitive parameter name. Uses byte-level ASCII lowercase to avoid
-// allocations from strings.ToLower.
-// HasSensitiveQueryParams reports whether any parameter key in the raw query
-// string looks sensitive. Parsing is segment-based (&-split, then strip the
-// value after '=') so it matches redactSensitiveParams exactly: a bare key
-// without '=' is still treated as a key. ';' splits segments alongside '&'
-// (see redactSensitiveParams for why legacy separators must count).
+// HasSensitiveQueryParams checks if any key-value pair in the query string has a sensitive parameter name.
+// Uses byte-level ASCII lowercase to avoid allocations from strings.ToLower.
+// HasSensitiveQueryParams reports whether any parameter key in the raw query string looks sensitive.
+// Parsing is segment-based (&-split, then strip the value after '=')
+// so it matches redactSensitiveParams exactly: a bare key without '=' is still treated as a key.
+// ';' splits segments alongside '&' (see redactSensitiveParams for why legacy separators must count).
 func HasSensitiveQueryParams(query string) bool {
 	for len(query) > 0 {
 		segment := query

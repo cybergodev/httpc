@@ -104,6 +104,14 @@ func TestDomainWhitelist_IsAllowed(t *testing.T) {
 		{"example.net", false},      // *.example.net does NOT match apex example.net
 		{"sub.example.net", true},   // *.example.net matches sub.example.net
 
+		// Empty-label spellings are not subdomains: "*.tld" must not widen to
+		// the apex via a leading, doubled, or interior empty label
+		{".test.org", false},
+		{"..test.org", false},
+		{"a..test.org", false},
+		{".example.net", false},
+		{"sub..example.net", false},
+
 		// Non-matches
 		{"other.com", false},
 		{"notexample.com", false},

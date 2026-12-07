@@ -421,8 +421,6 @@ func shouldUseProxyList(host, port string, list []bypassEntry) bool {
 }
 
 // shouldUseProxy is the parse-and-match convenience form of
-// shouldUseProxyList (tests, one-off checks). Per-request callers parse once
-// at detection time instead.
-func shouldUseProxy(host, port, noProxy string) bool {
-	return shouldUseProxyList(host, port, parseBypassList(noProxy))
-}
+// shouldUseProxyList. Lives in proxy_test.go: its only callers are the
+// parity/boundary tests; per-request callers parse once at detection time
+// instead — see detectFromEnvironment / detectWindows.

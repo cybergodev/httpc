@@ -651,3 +651,148 @@ func BenchmarkFingerprintClient_SimpleGET(b *testing.B) {
 		}
 	}
 }
+
+// ============================================================================
+// REDIRECT ORIGIN/REFERER COHERENCE (Security.DisableRedirectOriginRefererRewrite)
+// ============================================================================
+
+// TestFingerprintRedirectOriginRefererCoherence pins the cross-origin
+// Origin/Referer rewrite end to end through the engine-driven redirect chain:
+// hop 1 keeps the caller's declared values, while the redirected hop across
+// an origin rewrites Origin to "null" and recomputes Referer under the
+// declared Referrer-Policy. The disable flag restores the plain byte
+// inheritance of previous releases. The loopback shape (localhost vs
+// 127.0.0.1, distinct ports) is a cross-origin hop; no external network.
+func TestFingerprintRedirectOriginRefererCoherence(t *testing.T) {
+	type originReferer struct {
+		origin, referer string
+		got             bool
+	}
+
+	// redirectChainHeaders drives a two-hop 302 chain and captures Origin and
+	// Referer on both hops. startHeaders land on the chain's first request,
+	// built against srv1's URL; policy, when non-empty, is the first hop
+	// response's Referrer-Policy; modify tunes the client config (nil = defaults).
+	redirectChainHeaders := func(t *testing.T, startHeaders func(srv1URL string) []httpc.RequestOption, policy string, modify func(*httpc.Config)) (srv1URL string, first, second originReferer) {
+		t.Helper()
+
+		srv2 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			second = originReferer{origin: r.Header.Get("Origin"), referer: r.Header.Get("Referer"), got: true}
+			_, _ = w.Write([]byte("hop2-ok"))
+		}))
+		defer srv2.Close()
+
+		srv1 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			first = originReferer{origin: r.Header.Get("Origin"), referer: r.Header.Get("Referer"), got: true}
+			if policy != "" {
+				w.Header().Set("Referrer-Policy", policy)
+			}
+			// Cross-origin hop: rewrite the loopback host so the origin no longer matches.
+			http.Redirect(w, r, strings.Replace(srv2.URL, "127.0.0.1", "localhost", 1)+"/hop2", http.StatusFound)
+		}))
+		defer srv1.Close()
+
+		cfg := httpc.DefaultConfig()
+		cfg.Security.TLSFingerprint = "chrome"
+		cfg.Security.InsecureSkipVerify = true // httptest self-signed cert
+		cfg.Security.AllowPrivateIPs = true    // loopback target
+		cfg.Timeouts.Request = 30 * time.Second
+		cfg.Retry.MaxRetries = 0
+		if modify != nil {
+			modify(&cfg)
+		}
+		client, err := httpc.New(cfg)
+		if err != nil {
+			t.Fatalf("httpc.New: %v", err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+
+		var opts []httpc.RequestOption
+		if startHeaders != nil {
+			opts = startHeaders(srv1.URL)
+		}
+		if _, err := client.Get(srv1.URL+"/start", opts...); err != nil {
+			t.Fatalf("GET through the redirect chain failed: %v", err)
+		}
+		return srv1.URL, first, second
+	}
+
+	t.Run("cross-origin Origin becomes null", func(t *testing.T) {
+		srv1URL, first, second := redirectChainHeaders(t,
+			func(srv1URL string) []httpc.RequestOption {
+				return []httpc.RequestOption{httpc.WithHeader("Origin", srv1URL)}
+			}, "", nil)
+		if !first.got || !second.got {
+			t.Fatalf("hops reached: first=%v second=%v", first.got, second.got)
+		}
+		if first.origin != srv1URL {
+			t.Errorf("hop 1 Origin = %q, want the caller's declaration %q", first.origin, srv1URL)
+		}
+		if second.origin != "null" {
+			t.Errorf("hop 2 Origin = %q, want %q after the cross-origin hop", second.origin, "null")
+		}
+	})
+
+	t.Run("cross-origin Referer origin-form", func(t *testing.T) {
+		srv1URL, first, second := redirectChainHeaders(t,
+			func(srv1URL string) []httpc.RequestOption {
+				return []httpc.RequestOption{httpc.WithHeader("Referer", srv1URL+"/page")}
+			}, "", nil)
+		if !first.got || !second.got {
+			t.Fatalf("hops reached: first=%v second=%v", first.got, second.got)
+		}
+		if first.referer != srv1URL+"/page" {
+			t.Errorf("hop 1 Referer = %q, want the full declared URL", first.referer)
+		}
+		if second.referer != srv1URL {
+			t.Errorf("hop 2 Referer = %q, want the origin form %q under the default policy", second.referer, srv1URL)
+		}
+	})
+
+	t.Run("Referrer-Policy no-referrer deletes Referer", func(t *testing.T) {
+		srv1URL, _, second := redirectChainHeaders(t,
+			func(srv1URL string) []httpc.RequestOption {
+				return []httpc.RequestOption{httpc.WithHeader("Referer", srv1URL+"/page")}
+			}, "no-referrer", nil)
+		if !second.got {
+			t.Fatal("hop 2 never reached")
+		}
+		if second.referer != "" {
+			t.Errorf("hop 2 Referer = %q, want it deleted under no-referrer (declared on %q)", second.referer, srv1URL)
+		}
+	})
+
+	t.Run("unsafe-url keeps the full Referer", func(t *testing.T) {
+		srv1URL, _, second := redirectChainHeaders(t,
+			func(srv1URL string) []httpc.RequestOption {
+				return []httpc.RequestOption{httpc.WithHeader("Referer", srv1URL+"/page")}
+			}, "unsafe-url", nil)
+		if !second.got {
+			t.Fatal("hop 2 never reached")
+		}
+		if second.referer != srv1URL+"/page" {
+			t.Errorf("hop 2 Referer = %q, want the full URL kept under unsafe-url", second.referer)
+		}
+	})
+
+	t.Run("disable flag restores legacy bytes", func(t *testing.T) {
+		srv1URL, first, second := redirectChainHeaders(t,
+			func(srv1URL string) []httpc.RequestOption {
+				return []httpc.RequestOption{
+					httpc.WithHeader("Origin", srv1URL),
+					httpc.WithHeader("Referer", srv1URL+"/page"),
+				}
+			}, "", func(cfg *httpc.Config) {
+				cfg.Security.DisableRedirectOriginRefererRewrite = true
+			})
+		if !first.got || !second.got {
+			t.Fatalf("hops reached: first=%v second=%v", first.got, second.got)
+		}
+		if second.origin != srv1URL {
+			t.Errorf("hop 2 Origin = %q, want the original value inherited verbatim", second.origin)
+		}
+		if second.referer != srv1URL+"/page" {
+			t.Errorf("hop 2 Referer = %q, want the full URL inherited verbatim", second.referer)
+		}
+	})
+}

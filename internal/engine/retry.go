@@ -62,9 +62,9 @@ func (r *retryEngine) GetDelay(attempt int) time.Duration {
 // GetDelayWithResponse returns the delay for the given attempt, considering response headers.
 // It first checks for Retry-After header, then falls back to exponential backoff.
 //
-// Priority note: Retry-After (capped at 60s by parseRetryAfterHeader) takes
-// precedence over MaxRetryDelay — an explicit server instruction outranks the
-// local cap. Only the exponential fallback is clamped by MaxRetryDelay.
+// Priority note: Retry-After (capped at 60s by parseRetryAfterHeader) takes precedence over MaxRetryDelay —
+// an explicit server instruction outranks the local cap.
+// Only the exponential fallback is clamped by MaxRetryDelay.
 func (r *retryEngine) GetDelayWithResponse(attempt int, resp *Response) time.Duration {
 	// Check Retry-After header first
 	if resp != nil {
@@ -102,11 +102,13 @@ func parseRetryAfterHeader(headers http.Header) time.Duration {
 
 	// Try parsing as seconds (delta-seconds format)
 	if seconds, err := strconv.Atoi(retryAfter); err == nil && seconds > 0 {
-		delay := time.Duration(seconds) * time.Second
-		if delay > maxRetryAfterDelay {
-			delay = maxRetryAfterDelay
+		// Clamp in the seconds domain BEFORE the Duration multiply: a value
+		// like 9999999999 fits int64 but overflows time.Duration (int64
+		// nanoseconds) into a negative number that would bypass the cap.
+		if seconds > int(maxRetryAfterDelay/time.Second) {
+			return maxRetryAfterDelay
 		}
-		return delay
+		return time.Duration(seconds) * time.Second
 	}
 
 	// Try parsing as HTTP date (RFC1123 format)

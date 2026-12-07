@@ -8,7 +8,10 @@ import (
 	"github.com/cybergodev/httpc/internal/validation"
 )
 
-// hot URLs are typically re-inserted soon after eviction anyway.
+// urlCache is a bounded raw-URL→parsed-URL cache with plain FIFO eviction and
+// no LRU accounting: tracking recency would cost a touch per hit on this hot
+// path, and the eviction order barely matters because hot URLs are typically
+// re-inserted soon after eviction anyway.
 //
 // SECURITY: the cache key is the RAW URL string. URLs containing credentials
 // or sensitive query parameter values are detected before insertion and never
@@ -57,8 +60,8 @@ func hasSensitiveContent(rawURL string) bool {
 }
 
 // Get retrieves a parsed URL from cache or parses and caches it.
-// SECURITY: URLs containing credentials or sensitive query parameters are
-// parsed fresh on every call and never cached or shared between lookups.
+// SECURITY: URLs containing credentials or sensitive query parameters are parsed fresh on every call,
+// and never cached or shared between lookups.
 // Returns a cloned URL to ensure cached entries remain immutable.
 func (c *urlCache) Get(rawURL string) (*url.URL, error) {
 	return c.getInternal(rawURL, true)
@@ -66,9 +69,9 @@ func (c *urlCache) Get(rawURL string) (*url.URL, error) {
 
 // GetReadOnly retrieves a parsed URL from cache without cloning.
 // The caller MUST NOT modify the returned URL — it is shared across goroutines.
-// Returns a reference to the cached entry on cache hit; on cache miss, the
-// newly parsed URL is stored and the same reference is returned (no clone needed
-// since the caller is the first and only holder at that point).
+// Returns a reference to the cached entry on cache hit;
+// on cache miss, the newly parsed URL is stored and the same reference is returned
+// (no clone needed since the caller is the first and only holder at that point).
 func (c *urlCache) GetReadOnly(rawURL string) (*url.URL, error) {
 	return c.getInternal(rawURL, false)
 }

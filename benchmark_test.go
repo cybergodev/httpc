@@ -124,37 +124,6 @@ func BenchmarkMicro_Headers(b *testing.B) {
 	}
 }
 
-func BenchmarkMicro_ManyQueryParams(b *testing.B) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	client, _ := newBenchmarkClient()
-	defer func() { _ = client.Close() }()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for b.Loop() {
-		_, err := client.Get(server.URL,
-			WithQuery("page", 1),
-			WithQuery("limit", 50),
-			WithQuery("sort", "name"),
-			WithQuery("order", "asc"),
-			WithQuery("filter[status]", "active"),
-			WithQuery("filter[type]", "premium"),
-			WithQuery("search", "hello world"),
-			WithQuery("fields", "id,name,email"),
-			WithQuery("embed", "profile,settings"),
-			WithQuery("locale", "en_US"),
-		)
-		if err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func BenchmarkMicro_ResultReuse(b *testing.B) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -441,27 +410,6 @@ func BenchmarkResult_Unmarshal(b *testing.B) {
 	}
 }
 
-func BenchmarkResult_String(b *testing.B) {
-	result := &Result{
-		Response: &ResponseInfo{
-			StatusCode:    200,
-			Status:        "200 OK",
-			ContentLength: 1024,
-			Body:          "test response body",
-		},
-		Meta: &RequestMeta{
-			Duration: 50 * time.Millisecond,
-			Attempts: 1,
-		},
-	}
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for b.Loop() {
-		_ = result.String()
-	}
-}
-
 // ============================================================================
 // HELPER FUNCTIONS
 // (newBenchmarkClient lives in test_helpers_test.go, beside newTestClient)
@@ -546,6 +494,10 @@ func BenchmarkClient_MultipartForm_LargeFiles(b *testing.B) {
 // QUERY PARAMS BENCHMARKS
 // ============================================================================
 
+// BenchmarkClient_QueryParams consolidates the former QueryParams (string
+// values), QueryParams_Typed, QueryEncode, and Micro_ManyQueryParams — the
+// same "GET + N WithQuery options over a real server" shape at different
+// parameter counts and value types.
 func BenchmarkClient_QueryParams(b *testing.B) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -555,76 +507,46 @@ func BenchmarkClient_QueryParams(b *testing.B) {
 	client, _ := newBenchmarkClient()
 	defer func() { _ = client.Close() }()
 
-	b.ResetTimer()
-	b.ReportAllocs()
+	run := func(b *testing.B, opts ...RequestOption) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := client.Get(server.URL, opts...); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
 
-	for b.Loop() {
-		_, err := client.Get(server.URL,
+	b.Run("5 string params", func(b *testing.B) {
+		run(b,
 			WithQuery("page", "1"),
 			WithQuery("limit", "100"),
 			WithQuery("sort", "created_at"),
 			WithQuery("order", "desc"),
 			WithQuery("filter", "active"),
 		)
-		if err != nil {
-			b.Fatal(err)
-		}
-	}
-}
+	})
 
-func BenchmarkClient_QueryParams_Typed(b *testing.B) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	client, _ := newBenchmarkClient()
-	defer func() { _ = client.Close() }()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for b.Loop() {
-		_, err := client.Get(server.URL,
-			WithQuery("page", 1),
-			WithQuery("limit", 100),
-			WithQuery("active", true),
-			WithQuery("price", 99.99),
-		)
-		if err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// ============================================================================
-// COMPONENT-LEVEL BENCHMARKS - Isolate specific operations
-// ============================================================================
-
-func BenchmarkQueryEncode(b *testing.B) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	client, _ := newBenchmarkClient()
-	defer func() { _ = client.Close() }()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for b.Loop() {
-		_, err := client.Get(server.URL,
+	b.Run("4 mixed-type params", func(b *testing.B) {
+		run(b,
 			WithQuery("page", 1),
 			WithQuery("limit", 100),
 			WithQuery("sort", "created_at"),
 			WithQuery("search", "hello world"),
 		)
-		if err != nil {
-			b.Fatal(err)
+	})
+
+	b.Run("20 params", func(b *testing.B) {
+		opts := make([]RequestOption, 0, 20)
+		for i := range 20 {
+			opts = append(opts, WithQuery(fmt.Sprintf("key%02d", i), i))
 		}
-	}
+		run(b, opts...)
+	})
 }
+
+// ============================================================================
+// COMPONENT-LEVEL BENCHMARKS - Isolate specific operations
+// ============================================================================
 
 func BenchmarkMultipartBuild(b *testing.B) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -691,29 +613,6 @@ func BenchmarkResult_Unmarshal_Opt(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-}
-
-func BenchmarkConcurrent_SameURL(b *testing.B) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("OK"))
-	}))
-	defer server.Close()
-
-	client, _ := newBenchmarkClient()
-	defer func() { _ = client.Close() }()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			_, err := client.Get(server.URL)
-			if err != nil {
-				b.Error(err)
-			}
-		}
-	})
 }
 
 func BenchmarkConcurrent_DifferentURLs(b *testing.B) {

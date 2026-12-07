@@ -80,17 +80,16 @@ func normalizeDomainForCompare(domain string) string {
 // NewDomainWhitelist creates a new DomainWhitelist from a list of domains.
 // Domains can be:
 //   - Exact matches: "example.com", "api.example.com"
-//   - Wildcard patterns: "*.example.com" matches any strict subdomain of
-//     example.com (e.g. api.example.com), but NOT the bare apex example.com.
+//   - Wildcard patterns: "*.example.com" matches any strict subdomain of example.com
+//     (e.g. api.example.com), but NOT the bare apex example.com.
 //     To allow both the apex and its subdomains, list both explicitly:
 //     "example.com", "*.example.com".
 //
-// INVARIANT (deliberate, fail-closed): calling with NO domains returns a
-// whitelist that DENIES every host — an empty whitelist means "nothing is
-// allowed", not "everything is allowed". This differs from a nil
-// *DomainWhitelist receiver, whose IsAllowed returns true for all hosts
-// ("no whitelist configured = no restriction"). The engine only installs a
-// whitelist when the config lists at least one domain (config_convert.go),
+// INVARIANT (deliberate, fail-closed): calling with NO domains returns a whitelist that DENIES every host —
+// an empty whitelist means "nothing is allowed", not "everything is allowed".
+// This differs from a nil *DomainWhitelist receiver, whose IsAllowed returns true for all hosts
+// ("no whitelist configured = no restriction").
+// The engine only installs a whitelist when the config lists at least one domain (config_convert.go),
 // preserving both semantics.
 //
 // Example:
@@ -174,11 +173,15 @@ func (w *DomainWhitelist) IsAllowed(hostname string) bool {
 // The wildcard matches strict subdomains only: "*.example.com" matches
 // "api.example.com" but not the bare apex "example.com". The leading "." in
 // pattern guarantees the suffix aligns to a label boundary, so "notexample.com"
-// cannot match ".example.com". Bare whitelist domains are exact entries (see
+// cannot match ".example.com", and the label joined onto that boundary must be
+// non-empty, so ".example.com" / "a..example.com" (empty-label spellings of
+// the apex) cannot match either. Bare whitelist domains are exact entries (see
 // NewDomainWhitelist) — stricter than the NO_PROXY / system-proxy bypass
 // matchers in internal/proxy, whose bare entry matches the apex and its
 // subdomains. Deliberate: a redirect whitelist must not silently widen.
 func (w *DomainWhitelist) matchWildcard(hostname, pattern string) bool {
 	// Subdomain match: hostname ends with .pattern (e.g. "api.example.com" / ".example.com")
-	return strings.HasSuffix(hostname, pattern)
+	return strings.HasSuffix(hostname, pattern) &&
+		len(hostname) > len(pattern) &&
+		hostname[len(hostname)-len(pattern)-1] != '.'
 }

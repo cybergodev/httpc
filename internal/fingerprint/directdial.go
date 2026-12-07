@@ -25,7 +25,6 @@ package fingerprint
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -93,16 +92,17 @@ func (d *validatingDialer) Dial(network, addr string) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, addr)
 }
 
-// DialContext validates addr and dials a validated IP literal. The context
-// is the fork request's context, so a per-request AllowPrivateIPs override
+// DialContext validates addr and dials a validated IP literal.
+// The context is the fork request's context, so a per-request AllowPrivateIPs override
 // (WithAllowPrivateIPs) reaches here exactly as it reaches the pre-flight —
 // with one structural exception: tls-client dials HTTP/2 REPLACEMENT
-// connections (second and later connections to one address) through its
-// legacy context-less DialTLS hook with context.Background(), where the
-// override is invisible and validation fails CLOSED (an override-permitted
-// private target errors instead of dialing). Fixing that needs an
-// upstream context-carrying hook; the compensating deadline below at least
-// bounds those dials (see contextlessDialTimeout in proxydial.go).
+// connections (second and later connections to one address)
+// through its legacy context-less DialTLS hook with context.Background(),
+// where the override is invisible and validation fails CLOSED
+// (an override-permitted private target errors instead of dialing).
+// Fixing that needs an upstream context-carrying hook;
+// the compensating deadline below at least bounds those dials
+// (see contextlessDialTimeout in proxydial.go).
 func (d *validatingDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	// Context-less H2 replacement dials carry no deadline; without a bound
 	// the TCP dial (and the uTLS handshake above it) hangs forever on an
@@ -143,19 +143,15 @@ func (d *validatingDialer) resolveAndValidate(ctx context.Context, addr string) 
 	return candidates, nil
 }
 
-// dialCandidates tries each validated address in turn (IPv6→IPv4 failover,
-// mirroring the standard pool's dialCandidates). Every candidate passed
-// validation seconds earlier in this same call, so any of them is
-// rebinding-safe by construction.
+// dialCandidates tries each validated address in turn via the shared
+// connection.DialValidatedCandidates loop (IPv6→IPv4 failover, one
+// implementation with the standard pool). Every candidate passed validation
+// seconds earlier in this same call, so any of them is rebinding-safe by
+// construction.
 func (d *validatingDialer) dialCandidates(ctx context.Context, network string, candidates []string) (net.Conn, error) {
-	var conn net.Conn
-	// Seeded so an empty candidate list cannot render as %!w(<nil>).
-	lastErr := errors.New("fingerprint: no validated addresses to dial")
-	for _, addr := range candidates {
-		conn, lastErr = d.tcp.DialContext(ctx, network, addr)
-		if conn != nil {
-			return conn, nil
-		}
+	conn, err := connection.DialValidatedCandidates(ctx, d.tcp, network, candidates)
+	if err != nil {
+		return nil, fmt.Errorf("fingerprint: %w", err)
 	}
-	return nil, fmt.Errorf("fingerprint: connection failed after trying %d validated address(es): %w", len(candidates), lastErr)
+	return conn, nil
 }

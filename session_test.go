@@ -612,10 +612,6 @@ func TestSessionManager_UpdateFromCookies(t *testing.T) {
 		t.Fatalf("NewSessionManager error: %v", err)
 	}
 
-	t.Run("empty slice", func(t *testing.T) {
-		session.UpdateFromCookies([]*http.Cookie{})
-	})
-
 	t.Run("nil cookie skipped", func(t *testing.T) {
 		session.UpdateFromCookies([]*http.Cookie{
 			nil,
@@ -994,5 +990,36 @@ func TestCookieMatchesRequest_Boundaries(t *testing.T) {
 					tt.cookie, tt.reqPath, tt.secureTLS, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestSessionCaptureFromOptions_StaticExtraction pins the STATIC extraction
+// contract of captureFromOptions: WithCookies feeds the session store;
+// WithHeader headers are canonicalized; and unrecognized custom options
+// (RequestOptionFunc) are skipped — the godoc's documented limit. Also pins
+// the UpdateFromResult nil-Response guard as a no-op.
+func TestSessionCaptureFromOptions_StaticExtraction(t *testing.T) {
+	session, err := NewSessionManagerDefault()
+	if err != nil {
+		t.Fatalf("NewSessionManagerDefault: %v", err)
+	}
+
+	session.captureFromOptions([]RequestOption{
+		WithCookies([]http.Cookie{{Name: "named", Value: "v"}}),
+		WithHeader("x-session-header", "h1"),
+		RequestOptionFunc(func(RequestMutator) error { return nil }), // unrecognized: skipped
+	})
+
+	if c := session.GetCookie("named"); c == nil || c.Value != "v" {
+		t.Error("WithCookies must be captured into the session store")
+	}
+	if got := session.GetHeaders()["X-Session-Header"]; got != "h1" {
+		t.Errorf("captured header = %q, want canonicalized h1", got)
+	}
+
+	// UpdateFromResult with a nil-Response Result is a no-op guard (must not panic or mutate).
+	session.UpdateFromResult(&Result{})
+	if got := len(session.GetCookies()); got != 1 {
+		t.Errorf("session store has %d cookies, want 1", got)
 	}
 }

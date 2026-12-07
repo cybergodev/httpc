@@ -518,7 +518,7 @@ func TestBackendFor_UnsupportedProxyScheme(t *testing.T) {
 	}
 	var cached int
 	if m := a.perProxy.Load(); m != nil {
-		cached = len(*m)
+		cached = len(m.m)
 	}
 	if cached != 0 {
 		t.Errorf("failed backend must not be cached, got %d entries", cached)
@@ -893,5 +893,55 @@ func BenchmarkPreflightSSRF_Hostname(b *testing.B) {
 		if err := a.preflightSSRF(req); err != nil {
 			b.Fatalf("preflightSSRF: %v", err)
 		}
+	}
+}
+
+// TestAdapter_PerProxyBackendsWithFIFOEviction pins the bounded per-proxy
+// backend snapshot: inserting past maxPerProxyBackends distinct proxy URLs
+// evicts the oldest entries FIFO (their idle connections closed), the newest
+// stay cached, and the adapter keeps building new backends — a caller minting
+// unique proxy URL spellings cannot grow the set without bound.
+func TestAdapter_PerProxyBackendsWithFIFOEviction(t *testing.T) {
+	a := NewAdapter(Config{PresetName: "chrome-latest"})
+	if a.baseErr != nil {
+		t.Fatalf("base backend build: %v", a.baseErr)
+	}
+	defer func() { _ = a.Close() }()
+
+	const extra = 5
+	oldest := &url.URL{Scheme: "http", Host: "127.0.0.1:40001"}
+	if _, err := a.backendFor(oldest); err != nil {
+		t.Fatalf("backendFor(oldest): %v", err)
+	}
+	for i := 0; i < maxPerProxyBackends+extra-1; i++ {
+		proxy := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", 40002+i)}
+		if _, err := a.backendFor(proxy); err != nil {
+			t.Fatalf("backendFor(%v): %v", proxy, err)
+		}
+	}
+
+	s := a.perProxy.Load()
+	if s == nil {
+		t.Fatal("per-proxy snapshot is empty after inserts")
+	}
+	if got := len(s.m); got != maxPerProxyBackends {
+		t.Errorf("snapshot size = %d, want the cap %d", got, maxPerProxyBackends)
+	}
+	if _, ok := s.m[oldest.String()]; ok {
+		t.Error("oldest backend must be evicted FIFO once the cap is crossed")
+	}
+	if len(s.order) != maxPerProxyBackends {
+		t.Errorf("order length = %d, want %d (must stay in lockstep with the map)", len(s.order), maxPerProxyBackends)
+	}
+
+	// The adapter stays functional: a fresh proxy still builds a backend,
+	// replacing a further evicted entry.
+	fresh := &url.URL{Scheme: "http", Host: "127.0.0.1:49999"}
+	if b, err := a.backendFor(fresh); err != nil || b == nil {
+		t.Fatalf("backendFor(fresh) after evictions: %v, %v", b, err)
+	}
+	s = a.perProxy.Load()
+	if got := len(s.m); got != maxPerProxyBackends {
+		t.Errorf("snapshot size after another insert = %d, want the cap %d", got, maxPerProxyBackends)
 	}
 }

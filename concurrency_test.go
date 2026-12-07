@@ -368,9 +368,18 @@ func TestConcurrentContextCancellation(t *testing.T) {
 
 	wg.Wait()
 
-	t.Logf("Context cancellation test: %d cancelled, %d succeeded, %d other errors, %d server requests",
-		atomic.LoadInt64(&cancelledCount), atomic.LoadInt64(&successCount),
-		atomic.LoadInt64(&errorCount), atomic.LoadInt64(&requestCount))
+	// The server sleeps 2s against a 100ms client deadline, so every request
+	// must surface the deadline — a silent all-success run would mean the
+	// cancellation plumbing is dead.
+	if got := atomic.LoadInt64(&cancelledCount); got < 1 {
+		t.Errorf("cancelled requests = %d, want at least 1 (deadline must cancel against a 2s server)", got)
+	}
+	if got := atomic.LoadInt64(&errorCount); got != 0 {
+		t.Errorf("non-deadline errors = %d, want 0", got)
+	}
+	if got := atomic.LoadInt64(&cancelledCount) + atomic.LoadInt64(&successCount); got != numGoroutines {
+		t.Errorf("cancelled+success = %d, want %d (every goroutine must land in a known bucket)", got, numGoroutines)
+	}
 }
 
 // TestRaceConditionMetricsUpdate tests for race conditions in metrics updates.
@@ -400,20 +409,28 @@ func TestRaceConditionMetricsUpdate(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(numGoroutines)
 
+	var reqErrors int64
 	for i := 0; i < numGoroutines; i++ {
 		go func(id int) {
 			defer wg.Done()
 			for j := 0; j < requestsPerGoroutine; j++ {
 				// Make requests with varying URLs to exercise metrics code
 				url := fmt.Sprintf("%s/path/%d/%d", server.URL, id, j)
-				_, _ = client.Get(url)
+				if _, err := client.Get(url); err != nil {
+					atomic.AddInt64(&reqErrors, 1)
+				}
 			}
 		}(i)
 	}
 
 	wg.Wait()
 
-	t.Logf("Race condition test completed: %d server requests", atomic.LoadInt64(&requestCount))
+	if got := atomic.LoadInt64(&reqErrors); got != 0 {
+		t.Errorf("%d metric-update requests failed", got)
+	}
+	if got := atomic.LoadInt64(&requestCount); got != numGoroutines*requestsPerGoroutine {
+		t.Errorf("server saw %d requests, want %d", got, numGoroutines*requestsPerGoroutine)
+	}
 }
 
 // TestConcurrentClientClose tests closing client while requests are in flight.
@@ -437,7 +454,13 @@ func TestConcurrentClientClose(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 
-			client, err := httpc.New(httpc.DefaultConfig())
+			// DefaultConfig blocks loopback (SSRF) — without AllowPrivateIPs
+			// every request dies at validation and the close never races an
+			// in-flight request.
+			cfg := httpc.DefaultConfig()
+			cfg.Security.AllowPrivateIPs = true
+			cfg.Timeouts.Request = 5 * time.Second
+			client, err := httpc.New(cfg)
 			if err != nil {
 				atomic.AddInt64(&closeErrors, 1)
 				return
@@ -466,9 +489,15 @@ func TestConcurrentClientClose(t *testing.T) {
 
 	wg.Wait()
 
-	// Some request errors are expected when closing during request
-	t.Logf("Client close test: %d close errors, %d request errors, %d server requests",
-		atomic.LoadInt64(&closeErrors), atomic.LoadInt64(&requestErrors), atomic.LoadInt64(&requestCount))
+	// Close must always succeed, in-flight or not; request errors are legal
+	// when the close lands mid-request, so only Close's own failures fail
+	// the test.
+	if got := atomic.LoadInt64(&closeErrors); got != 0 {
+		t.Errorf("%d Close calls failed (Close must be safe during in-flight requests)", got)
+	}
+	if got := atomic.LoadInt64(&requestCount); got < 1 {
+		t.Errorf("server saw %d requests, want at least 1", got)
+	}
 }
 
 // TestConcurrentResultPool tests concurrent Result pooling operations.
@@ -616,6 +645,8 @@ func TestConcurrentRedirectHandling(t *testing.T) {
 	const numGoroutines = 10
 	const requestsPerGoroutine = 5
 
+	var reqErrors int64
+	var badFollows int64
 	var wg sync.WaitGroup
 	wg.Add(numGoroutines)
 
@@ -623,15 +654,30 @@ func TestConcurrentRedirectHandling(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < requestsPerGoroutine; j++ {
-				_, _ = client.Get(server.URL + "/redirect")
+				result, err := client.Get(server.URL + "/redirect")
+				if err != nil {
+					atomic.AddInt64(&reqErrors, 1)
+					continue
+				}
+				// 302 must be followed: the body comes from /final, not the redirect hop.
+				if result.StatusCode() != http.StatusOK || result.Body() != "OK" {
+					atomic.AddInt64(&badFollows, 1)
+				}
 			}
 		}()
 	}
 
 	wg.Wait()
 
-	t.Logf("Redirect handling test: %d server requests, %d redirects",
-		atomic.LoadInt64(&requestCount), atomic.LoadInt64(&redirectCount))
+	if got := atomic.LoadInt64(&reqErrors); got != 0 {
+		t.Errorf("%d redirect requests failed", got)
+	}
+	if got := atomic.LoadInt64(&badFollows); got != 0 {
+		t.Errorf("%d requests did not follow the 302 to the final body", got)
+	}
+	if got := atomic.LoadInt64(&redirectCount); got != numGoroutines*requestsPerGoroutine {
+		t.Errorf("server saw %d redirect hits, want %d", got, numGoroutines*requestsPerGoroutine)
+	}
 }
 
 // Helper function for deterministic pseudo-random

@@ -1,10 +1,10 @@
 // Package proxypool provides a rotating proxy pool with passive health checking
 // and circuit breaking for the httpc library.
 //
-// A Pool holds a list of proxy URLs and selects one per request according to a
-// strategy (round-robin or random). Connection-level failures are tracked
-// passively: after a configurable number of consecutive failures a proxy's
-// circuit opens and it is temporarily skipped, then automatically retried
+// A Pool holds a list of proxy URLs and selects one per request according to a strategy
+// (round-robin or random). Connection-level failures are tracked passively:
+// after a configurable number of consecutive failures, a proxy's circuit opens
+// and it is temporarily skipped, then automatically retried
 // (half-open probe) after a cooldown.
 //
 // HTTP status codes (e.g. 403) are NOT treated as proxy failures here — they
@@ -51,17 +51,16 @@ var ErrNoProxies = errors.New("proxy pool is empty")
 type Config struct {
 	// Proxies is the list of proxy URLs (http, https, socks5, socks5h).
 	// Entries are collapsed to the first occurrence of the same identity —
-	// host:port PLUS credentials: entries differing only in user:pass are
-	// kept as distinct pool entries (per-user egress credentials through one
-	// gateway are a real pattern).
+	// host:port PLUS credentials: entries differing only in user:pass are kept as distinct pool entries
+	// (per-user egress credentials through one gateway are a real pattern).
 	Proxies []string
 
-	// Strategy selects how proxies are chosen. The zero value defaults to
-	// StrategyRoundRobin.
+	// Strategy selects how proxies are chosen.
+	// The zero value defaults to StrategyRoundRobin.
 	Strategy Strategy
 
-	// FailureThreshold is the number of consecutive connection failures to a
-	// proxy before its circuit opens. Zero defaults to 3.
+	// FailureThreshold is the number of consecutive connection failures to a proxy before its circuit opens.
+	// Zero defaults to 3.
 	FailureThreshold int
 
 	// Cooldown is how long a circuit stays open before the proxy is eligible
@@ -84,9 +83,8 @@ type entry struct {
 
 // Pool is a concurrency-safe, rotating proxy pool with passive circuit breaking.
 // It is safe for concurrent use by multiple goroutines. Create one with New:
-// the zero value is NOT usable — Select/SelectIndex/NextIndex would divide by
-// zero or dereference a nil fallback (New rejects empty input, so every
-// constructed Pool has at least one entry).
+// the zero value is NOT usable — Select/SelectIndex/NextIndex would divide by zero or dereference a nil fallback
+// (New rejects empty input, so every constructed Pool has at least one entry).
 type Pool struct {
 	// entries and byHost are immutable after New (no membership API):
 	// Select reads them lock-free. A future Add/Remove/Close must swap a
@@ -112,10 +110,12 @@ type Pool struct {
 	strategy         Strategy
 }
 
-// New creates a proxy pool from the given configuration. All proxy URLs are
-// validated with the same validator the public Config layer uses, so scheme
-// and host rules cannot drift. Entries are collapsed to the first occurrence
-// of the same identity (host:port + credentials) — see Config.Proxies.
+// New creates a proxy pool from the given configuration.
+// All proxy URLs are validated with the same validator the public Config layer uses,
+// so scheme and host rules cannot drift.
+// Entries are collapsed to the first occurrence of the same identity (host:port + credentials) —
+// see Config.Proxies.
+// Returns ErrNoProxies when no proxies are configured, or a validation error for an invalid proxy URL.
 func New(cfg Config) (*Pool, error) {
 	if len(cfg.Proxies) == 0 {
 		return nil, ErrNoProxies
@@ -155,9 +155,10 @@ func New(cfg Config) (*Pool, error) {
 		// round-robin distribution. The circuit-breaker key stays
 		// host:port-only (byHost): ReportFailure/ReportSuccess apply to EVERY
 		// variant of a gateway, since the dial outcome is the gateway's, not
-		// the credential's. Known limit: the failure COUNT is per entry, so a
-		// threshold-straddling mix across variants opens each a bit later
-		// than a same-variant streak would.
+		// the credential's — and the failure COUNT is gateway-level too: a
+		// failure on any variant advances every variant's counter, so the
+		// circuit opens on the gateway-wide streak regardless of which
+		// variant the failing traffic landed on.
 		ident := host
 		if u.User != nil {
 			// Escape before joining: Userinfo.String() returns the raw decoded
@@ -261,20 +262,18 @@ func (p *Pool) selectRandom(now time.Time) *url.URL {
 	return p.selectFrom(rand.IntN(n), n, now)
 }
 
-// NextIndex atomically advances the round-robin cursor once and returns the
-// resulting entry index (modulo pool size). Unlike Select, it does not check
-// circuit-open proxies or return a URL — it simply reserves a starting
-// position. Used by the retry layer to reserve a unique base proxy per
-// request, ensuring inter-request rotation; each retry attempt then uses
-// base + attempt as the SelectIndex argument for intra-request rotation.
+// NextIndex atomically advances the round-robin cursor once and returns the resulting entry index
+// (modulo pool size). Unlike Select, it does not check circuit-open proxies or return a URL —
+// it simply reserves a starting position.
+// Used by the retry layer to reserve a unique base proxy per request, ensuring inter-request rotation;
+// each retry attempt then uses base + attempt as the SelectIndex argument for intra-request rotation.
 //
-// Under StrategyRandom the base is drawn uniformly at random instead of
-// advancing the cursor: without this, any rotation wiring (ProxyRotatePerRequest
-// or ProxyRotateOnStatus, both of which pin every attempt to SelectIndex)
-// would silently turn the random strategy into sequential round-robin. The
-// random draw is per REQUEST (per base), so the base+attempt walk stays
-// deterministic within one attempt — redirect hops re-selecting the same
-// index keep landing on the same proxy.
+// Under StrategyRandom the base is drawn uniformly at random instead of advancing the cursor:
+// without this, any rotation wiring (ProxyRotatePerRequest or ProxyRotateOnStatus,
+// both of which pin every attempt to SelectIndex)
+// would silently turn the random strategy into sequential round-robin.
+// The random draw is per REQUEST (per base), so the base+attempt walk stays deterministic within one attempt —
+// redirect hops re-selecting the same index keep landing on the same proxy.
 func (p *Pool) NextIndex() int {
 	n := len(p.entries)
 	if p.strategy == StrategyRandom {
@@ -286,14 +285,15 @@ func (p *Pool) NextIndex() int {
 }
 
 // SelectIndex returns a proxy URL deterministically indexed by attempt,
-// skipping any proxy whose circuit is currently open. Unlike Select it does
-// NOT advance the round-robin counter, so the same attempt always lands on the
-// same proxy regardless of how many times the transport calls Proxy within a
-// single logical request (e.g. redirect-following).
+// skipping any proxy whose circuit is currently open.
+// Unlike Select, it does NOT advance the round-robin counter,
+// so the same attempt always lands on the same proxy
+// regardless of how many times the transport calls Proxy
+// within a single logical request (e.g. redirect-following).
 //
-// This is used by the retry layer to guarantee that retry attempt N selects a
-// DIFFERENT proxy than attempt N-1, even when redirect chains consume extra
-// Select calls and would otherwise desynchronize the round-robin cursor.
+// This is used by the retry layer to guarantee that retry attempt N selects a DIFFERENT proxy than attempt N-1,
+// even when redirect chains consume extra Select calls,
+// which would otherwise desynchronize the round-robin cursor.
 func (p *Pool) SelectIndex(attempt int) *url.URL {
 	now := time.Now()
 
@@ -306,22 +306,22 @@ func (p *Pool) SelectIndex(attempt int) *url.URL {
 	return p.selectFrom(start, n, now)
 }
 
-// ReportFailure records a connection-level failure for the proxy at the given
-// canonical host:port (as net/http dials it — see CanonicalProxyAddr). After
-// FailureThreshold consecutive failures the proxy's circuit opens and it is
-// temporarily skipped by Select for Cooldown.
+// ReportFailure records a connection-level failure for the proxy at the given canonical host:port
+// (as net/http dials it — see CanonicalProxyAddr).
+// After FailureThreshold consecutive failures the proxy's circuit opens,
+// and it is temporarily skipped by Select for Cooldown.
 //
-// SCOPE: this is called from the connection pool's DialContext callback, so it
-// observes first-hop TCP dial outcomes ONLY. Failures that occur after the
-// dial returns — TLS handshake errors to an https:// proxy, CONNECT refusals
-// (407/502), socks5 greeting failures — are structurally invisible here and
-// do NOT circuit-break the proxy; a successful TCP dial reports success even
-// if the proxy then rejects every CONNECT. Use Connection.ProxyRotateOnStatus
-// for status-based rotation instead.
+// SCOPE: this is called from the connection pool's DialContext callback,
+// so it observes first-hop TCP dial outcomes ONLY.
+// Failures that occur after the dial returns —
+// TLS handshake errors to an https:// proxy, CONNECT refusals (407/502), socks5 greeting failures —
+// are structurally invisible here and do NOT circuit-break the proxy;
+// a successful TCP dial reports success even if the proxy then rejects every CONNECT.
+// Use Connection.ProxyRotateOnStatus for status-based rotation instead.
 //
-// Only connection-level failures should be reported here. HTTP status codes
-// (e.g. 403) are target-specific and must NOT circuit-break a proxy; they are
-// handled by retrying with a fresh Select (see Connection.ProxyRotateOnStatus).
+// Only connection-level failures should be reported here.
+// HTTP status codes (e.g. 403) are target-specific and must NOT circuit-break a proxy;
+// they are handled by retrying with a fresh Select (see Connection.ProxyRotateOnStatus).
 func (p *Pool) ReportFailure(host string) {
 	p.reportMu.Lock()
 	defer p.reportMu.Unlock()
@@ -353,11 +353,11 @@ func (p *Pool) ReportSuccess(host string) {
 	}
 }
 
-// Hosts returns the canonical host:port dial address of every proxy in the
-// pool, including those whose circuit is currently open. Used to seed SSRF
-// exemptions so that proxy connections are never blocked by private-IP
-// validation. The addresses match what net/http dials (default port appended
-// for portless entries), which is what the dial callback compares against.
+// Hosts returns the canonical host:port dial address of every proxy in the pool,
+// including those whose circuit is currently open.
+// Used to seed SSRF exemptions so that proxy connections are never blocked by private-IP validation.
+// The addresses match what net/http dials (default port appended for portless entries),
+// which is what the dial callback compares against.
 func (p *Pool) Hosts() []string {
 	hosts := make([]string, len(p.entries))
 	for i, e := range p.entries {

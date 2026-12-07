@@ -1,6 +1,7 @@
 package security
 
 import (
+	"fmt"
 	"net"
 	"net/url"
 	"strings"
@@ -904,4 +905,39 @@ func TestValidator_ValidateURL_CacheBehavior(t *testing.T) {
 			t.Error("credentialed URL must not be cached")
 		}
 	})
+}
+
+// TestValidator_ValidateURL_CacheEviction drives the 25%-batch FIFO eviction
+// arm of the validated-URL cache (validator.go): pushing past urlCacheSize
+// evicts the oldest quarter, keeps the cache bounded, and lets an evicted URL
+// revalidate cleanly.
+func TestValidator_ValidateURL_CacheEviction(t *testing.T) {
+	v := NewValidatorWithConfig(nil)
+
+	// Push well past the bound with distinct cacheable public URLs.
+	const total = urlCacheSize + urlCacheSize/4 + 64
+	for i := range total {
+		u := fmt.Sprintf("https://evict-%d.example.com/", i)
+		if err := v.validateURL(u, nil); err != nil {
+			t.Fatalf("ValidateURL(%q): %v", u, err)
+		}
+	}
+
+	v.urlMu.Lock()
+	cached := len(v.urlKeys)
+	_, oldestStillCached := v.validatedURLs.Load("https://evict-0.example.com/")
+	v.urlMu.Unlock()
+	oldestEvicted := !oldestStillCached
+
+	if cached > urlCacheSize {
+		t.Errorf("cache grew to %d entries, bound is %d", cached, urlCacheSize)
+	}
+	if !oldestEvicted {
+		t.Error("the oldest entry survived a full eviction pass")
+	}
+
+	// An evicted URL must revalidate without error (cache bypass path).
+	if err := v.validateURL("https://evict-0.example.com/", nil); err != nil {
+		t.Errorf("revalidation of an evicted URL failed: %v", err)
+	}
 }

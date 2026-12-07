@@ -115,6 +115,49 @@ func TestResolveCache_BlockedVerdictCached(t *testing.T) {
 	}
 }
 
+// TestResolveCache_ExemptPolicyKeying pins the exemption-set keying: a cache
+// shared across differing exemption policies must not hand out the other
+// policy's verdict, while equal-VALUED CIDR slices share one entry.
+func TestResolveCache_ExemptPolicyKeying(t *testing.T) {
+	c := NewResolveCache(time.Minute, 16)
+	calls := 0
+	privateLookup := func(context.Context, string) ([]net.IPAddr, error) {
+		calls++
+		return []net.IPAddr{{IP: net.ParseIP("10.0.0.5")}}, nil
+	}
+	_, exempt10, _ := net.ParseCIDR("10.0.0.0/8")
+
+	// No exemptions: the private stub IP is blocked (empty allowed set).
+	allowed, err := c.Filtered(context.Background(), "host.example.com", nil, false, 0, privateLookup)
+	if err != nil {
+		t.Fatalf("no-exempt lookup: %v", err)
+	}
+	if len(allowed) != 0 {
+		t.Fatalf("no-exempt allowed = %v, want empty (blocked)", allowed)
+	}
+
+	// Exempting 10/8 must not reuse the no-exemption verdict.
+	allowed, err = c.Filtered(context.Background(), "host.example.com", []*net.IPNet{exempt10}, false, 0, privateLookup)
+	if err != nil {
+		t.Fatalf("exempt lookup: %v", err)
+	}
+	if len(allowed) != 1 || !allowed[0].Equal(net.ParseIP("10.0.0.5")) {
+		t.Fatalf("exempt allowed = %v, want the stub's private IP", allowed)
+	}
+	if calls != 2 {
+		t.Errorf("lookups = %d, want 2 (policies must not share an entry)", calls)
+	}
+
+	// A distinct slice holding the same CIDR value shares the exempt policy's entry.
+	_, other10, _ := net.ParseCIDR("10.0.0.0/8")
+	if _, err := c.Filtered(context.Background(), "host.example.com", []*net.IPNet{other10}, false, 0, privateLookup); err != nil {
+		t.Fatalf("equal-value exempt lookup: %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("lookups after equal-value policy = %d, want 2 (value-keyed sharing)", calls)
+	}
+}
+
 // TestResolveCache_CapacityRefusesNew pins the bound: at capacity after
 // expired-entry cleanup, new hosts are served uncached (fail-open) instead of
 // evicting live verdicts.

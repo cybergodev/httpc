@@ -2,6 +2,8 @@ package connection
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -274,4 +276,39 @@ func mustParseURLLocal(raw string) *url.URL {
 		panic(err)
 	}
 	return u
+}
+
+// TestPerProxyRoundTripper_SelectProxyErrorPinsThrough pins the selector
+// error path (proxydispatch.go): a PoolManager whose proxy selection fails
+// must surface the error from RoundTrip verbatim — not fall through to the
+// base transport, which would silently bypass the proxy policy.
+func TestPerProxyRoundTripper_SelectProxyErrorPinsThrough(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("origin must not be reached when proxy selection fails")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	pm, err := NewPoolManager(&Config{
+		ProxyPool:            []string{"http://proxy-unreachable.example:8080", "http://proxy-unreachable-2.example:8080"},
+		AllowPrivateIPs:      true,
+		DialTimeout:          time.Second,
+		EnableProxyPoolHTTP2: true, // multi-proxy pool + HTTP/2: dispatcher active
+		EnableHTTP2:          true,
+	})
+	if err != nil {
+		t.Fatalf("NewPoolManager: %v", err)
+	}
+	defer func() { _ = pm.Close() }()
+
+	sentinel := fmt.Errorf("selector forced failure")
+	pm.proxyFunc = func(*http.Request) (*url.URL, error) { return nil, sentinel }
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if _, err := pm.GetRoundTripper().RoundTrip(req); !errors.Is(err, sentinel) {
+		t.Fatalf("RoundTrip err = %v, want the selector error propagated verbatim (%v)", err, sentinel)
+	}
 }

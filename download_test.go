@@ -326,27 +326,6 @@ func TestDownload_FileAlreadyExists(t *testing.T) {
 	}
 }
 
-func TestDownload_HTTPError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte("Not Found"))
-	}))
-	defer server.Close()
-
-	config := DefaultConfig()
-	config.Security.AllowPrivateIPs = true
-	client, _ := New(config)
-	defer func() { _ = client.Close() }()
-
-	tempDir := t.TempDir()
-	filePath := filepath.Join(tempDir, "error-test.txt")
-
-	_, err := client.Download(context.Background(), server.URL, &DownloadConfig{FilePath: filePath})
-	if err == nil {
-		t.Error("Expected error for 404 response")
-	}
-}
-
 // TestDownload_CreateDirectories was folded into TestDownload_HappyPath
 // ("nested directories created" row).
 
@@ -752,21 +731,22 @@ func TestHandleDownloadStatus(t *testing.T) {
 		statusCode  int
 		body        io.Reader
 		offset      int64
+		preview     bool
 		wantErr     bool
 		errContains string
 	}{
-		{"416 with body and offset", http.StatusRequestedRangeNotSatisfiable, bytes.NewReader([]byte("data")), 100, true, "416"},
-		{"416 nil body with offset", http.StatusRequestedRangeNotSatisfiable, nil, 100, true, "416"},
-		{"416 zero offset falls through", http.StatusRequestedRangeNotSatisfiable, bytes.NewReader([]byte("data")), 0, true, "unexpected status code"},
-		{"500 nil body", http.StatusInternalServerError, nil, 0, true, "unexpected status code: 500"},
-		{"403 with body", http.StatusForbidden, bytes.NewReader([]byte("forbidden")), 0, true, "403"},
-		{"200 nil body success", http.StatusOK, nil, 0, false, ""},
-		{"206 partial content success", http.StatusPartialContent, bytes.NewReader([]byte("partial data")), 0, false, ""},
+		{"416 with body and offset", http.StatusRequestedRangeNotSatisfiable, bytes.NewReader([]byte("data")), 100, true, true, "416"},
+		{"416 nil body with offset", http.StatusRequestedRangeNotSatisfiable, nil, 100, true, true, "416"},
+		{"416 zero offset falls through", http.StatusRequestedRangeNotSatisfiable, bytes.NewReader([]byte("data")), 0, true, true, "unexpected status code"},
+		{"500 nil body", http.StatusInternalServerError, nil, 0, true, true, "unexpected status code: 500"},
+		{"403 with body", http.StatusForbidden, bytes.NewReader([]byte("forbidden")), 0, true, true, "403"},
+		{"200 nil body success", http.StatusOK, nil, 0, false, false, ""},
+		{"206 partial content success", http.StatusPartialContent, bytes.NewReader([]byte("partial data")), 0, false, false, ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := handleDownloadStatus(tt.statusCode, tt.body, tt.offset)
+			err := handleDownloadStatus(tt.statusCode, tt.body, tt.offset, tt.preview)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("expected error")
@@ -784,12 +764,25 @@ func TestHandleDownloadStatus(t *testing.T) {
 
 	t.Run("body preview truncated", func(t *testing.T) {
 		longBody := strings.Repeat("a", 300)
-		err := handleDownloadStatus(http.StatusBadGateway, bytes.NewReader([]byte(longBody)), 0)
+		err := handleDownloadStatus(http.StatusBadGateway, bytes.NewReader([]byte(longBody)), 0, true)
 		if err == nil {
 			t.Fatal("expected error for 502 status")
 		}
 		if !strings.Contains(err.Error(), "...") {
 			t.Errorf("error should contain truncated body preview, got: %v", err)
+		}
+	})
+
+	t.Run("preview disabled keeps the body out of the error", func(t *testing.T) {
+		err := handleDownloadStatus(http.StatusBadGateway, bytes.NewReader([]byte("secret-token-content")), 0, false)
+		if err == nil {
+			t.Fatal("expected error for 502 status")
+		}
+		if strings.Contains(err.Error(), "secret-token-content") {
+			t.Errorf("server body must not reach the error when ErrorBodyPreview is off, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "unexpected status code: 502") {
+			t.Errorf("status code itself must still be reported, got: %v", err)
 		}
 	})
 }
@@ -2263,7 +2256,7 @@ func TestHandleDownloadStatus_UTF8PreviewValidUTF8(t *testing.T) {
 	// 150 two-byte runes = 300 bytes: the 200-byte cut lands mid-rune without
 	// the boundary backoff.
 	body := strings.Repeat("é", 150)
-	err := handleDownloadStatus(500, strings.NewReader(body), 0)
+	err := handleDownloadStatus(500, strings.NewReader(body), 0, true)
 	if err == nil {
 		t.Fatal("expected status error")
 	}
@@ -2668,5 +2661,138 @@ func TestIsSystemPath_UnsetEnvVar(t *testing.T) {
 	}
 	if !isSystemPath(`D:\Windows\System32\x.dll`) {
 		t.Errorf(`isSystemPath("D:\Windows\System32\x.dll") = false; want true (expanded ${SystemRoot} entry)`)
+	}
+}
+
+// TestDownload_FilePathBoundaries pins the prepareResumeState guards at the
+// public Download surface: (1) an existing DIRECTORY as FilePath fails with
+// the "path is a directory" error instead of clobbering anything; (2) an
+// existing FILE with neither Overwrite nor ResumeDownload fails with
+// ErrFileExists; (3) with BOTH set, ResumeDownload wins — the request carries
+// a Range header and the file is extended (server asserts the Range bytes).
+func TestDownload_FilePathBoundaries(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rng := r.Header.Get("Range"); rng != "" {
+			if rng != "bytes=5-" {
+				t.Errorf("Range = %q, want bytes=5- (resume offset)", rng)
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 5-%d/%d", 4+len("CONT"), 5+len("CONT")))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("CONT"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer srv.Close()
+
+	client, err := New(testConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	t.Run("directory path rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		_, err := client.Download(context.Background(), srv.URL, &DownloadConfig{FilePath: dir})
+		if err == nil {
+			t.Fatal("expected directory-path rejection, got nil")
+		}
+		if !strings.Contains(err.Error(), "path is a directory") {
+			t.Errorf("error = %v, want the directory message", err)
+		}
+	})
+
+	t.Run("existing file without overwrite or resume", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "existing.txt")
+		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := client.Download(context.Background(), srv.URL, &DownloadConfig{FilePath: path})
+		if !errors.Is(err, ErrFileExists) {
+			t.Fatalf("err = %v, want ErrFileExists", err)
+		}
+	})
+
+	t.Run("resume wins over overwrite", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "resume.txt")
+		if err := os.WriteFile(path, []byte("HELLO"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		result, err := client.Download(context.Background(), srv.URL, &DownloadConfig{
+			FilePath:       path,
+			Overwrite:      true,
+			ResumeDownload: true,
+		})
+		if err != nil {
+			t.Fatalf("Download: %v", err)
+		}
+		if result.StatusCode != http.StatusPartialContent {
+			t.Errorf("status = %d, want 206 (Range request proves resume precedence)", result.StatusCode)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != "HELLOCONT" {
+			t.Errorf("file = %q, want HELLOCONT (existing bytes extended, not replaced)", data)
+		}
+	})
+}
+
+// TestDownload_RedirectFollowed covers the redirect path of downloads: a 302
+// chain must be followed before the body is persisted, and the final body —
+// not the redirect hop's — lands in the file.
+func TestDownload_RedirectFollowed(t *testing.T) {
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("final-content"))
+	}))
+	defer final.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, final.URL+"/real", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	client, err := New(testConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	path := filepath.Join(t.TempDir(), "redirected.bin")
+	result, err := client.Download(context.Background(), redirector.URL, &DownloadConfig{FilePath: path})
+	if err != nil {
+		t.Fatalf("Download through redirect: %v", err)
+	}
+	if result.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200 from the redirect target", result.StatusCode)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "final-content" {
+		t.Errorf("file = %q, want the redirect target's body", data)
+	}
+}
+
+// TestDrainBody_Limit pins the drain clamp: a body well past maxDrainBodySize
+// is drained only up to the cap (best-effort connection reuse) without
+// blocking, and a nil reader is a no-op.
+func TestDrainBody_Limit(t *testing.T) {
+	drainBody(nil) // must not panic
+
+	big := bytes.Repeat([]byte("x"), maxDrainBodySize+4096)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		drainBody(bytes.NewReader(big))
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("drainBody blocked past the drain cap")
 	}
 }

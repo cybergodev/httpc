@@ -22,6 +22,8 @@ import "syscall"
 var wsaRetryableErrors = map[syscall.Errno]bool{
 	10053: true, // WSAECONNABORTED — Connection aborted by the local host (e.g. proxy CONNECT/TLS setup torn down mid-flight); transient in practice
 	10054: true, // WSAECONNRESET — Connection reset by remote
+	10052: true, // WSAENETRESET — Connection reset by keepalive probe timeout; transient
+	10055: true, // WSAENOBUFS — No buffer space available; transient resource exhaustion
 	10060: true, // WSAETIMEDOUT — Connection timed out
 	10061: true, // WSAECONNREFUSED — Target machine actively refused
 	10051: true, // WSAENETUNREACH — Network is unreachable

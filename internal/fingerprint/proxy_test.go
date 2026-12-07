@@ -185,7 +185,7 @@ func TestAdapterRoundTrip_ThroughProxy(t *testing.T) {
 	if m == nil {
 		t.Fatal("per-proxy backend map is empty")
 	}
-	if _, ok := (*m)[key]; !ok {
+	if _, ok := m.m[key]; !ok {
 		t.Error("per-proxy backend was not cached")
 	}
 }

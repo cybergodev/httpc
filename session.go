@@ -14,7 +14,7 @@ import (
 )
 
 // SessionConfig configures SessionManager behavior.
-// Use DefaultSessionConfig() to get a configuration with sensible defaults.
+// See DefaultSessionConfig for the defaults.
 type SessionConfig struct {
 	// CookieSecurity configures cookie security validation.
 	// If nil, no cookie security validation is performed.
@@ -33,16 +33,15 @@ func DefaultSessionConfig() SessionConfig {
 	return SessionConfig{}
 }
 
-// SessionManager manages session state including cookies and headers
-// for DomainClient instances. It provides thread-safe access to session data.
-// Create one with NewSessionManager or NewSessionManagerDefault; a zero-value
-// SessionManager is also usable — its internal maps initialize lazily on the
-// first write.
+// SessionManager manages session state (cookies and headers) for DomainClient instances.
+// It provides thread-safe access to session data.
+// Create one with NewSessionManager or NewSessionManagerDefault;
+// a zero-value SessionManager is also usable; its internal maps initialize lazily on first write.
 //
-// Cookies are stored keyed by name only: a same-name cookie with a different
-// Path or Domain overwrites the earlier one. DomainClient scopes each session
-// to a single base origin, so this is not hit in normal use; sharing one
-// SessionManager across origins that set same-name cookies is not supported.
+// Cookies are stored keyed by name only;
+// a same-name cookie with a different Path or Domain overwrites the earlier one.
+// DomainClient scopes each session to a single base origin, so this is not hit in normal use;
+// sharing one SessionManager across origins that set same-name cookies is not supported.
 type SessionManager struct {
 	mu             sync.RWMutex
 	cookies        map[string]*http.Cookie
@@ -51,8 +50,7 @@ type SessionManager struct {
 }
 
 // NewSessionManager creates a new SessionManager with the given configuration.
-// Pass DefaultSessionConfig() for defaults, or use NewSessionManagerDefault() as
-// a zero-argument shortcut.
+// Pass DefaultSessionConfig() for defaults, or use NewSessionManagerDefault() as a shortcut.
 //
 // Example:
 //
@@ -60,7 +58,7 @@ type SessionManager struct {
 //	cfg.CookieSecurity = mySecurityConfig
 //	sm, err := httpc.NewSessionManager(cfg)
 //
-// Currently always returns a nil error; the error return is reserved for future validation.
+// The returned error is always nil; the signature reserves it for future validation failures.
 func NewSessionManager(cfg SessionConfig) (*SessionManager, error) {
 	return &SessionManager{
 		cookies:        make(map[string]*http.Cookie),
@@ -70,9 +68,8 @@ func NewSessionManager(cfg SessionConfig) (*SessionManager, error) {
 }
 
 // NewSessionManagerDefault creates a SessionManager with default settings.
-// It is a convenience shortcut for NewSessionManager(DefaultSessionConfig()),
-// mirroring NewDefault() for the main client. Like NewSessionManager, it
-// currently always returns a nil error.
+// It is a shortcut for NewSessionManager(DefaultSessionConfig());
+// see NewSessionManager for the error contract.
 //
 // Example:
 //
@@ -81,12 +78,11 @@ func NewSessionManagerDefault() (*SessionManager, error) {
 	return NewSessionManager(DefaultSessionConfig())
 }
 
-// ensureMaps lazily initializes the session maps. NewSessionManager allocates
-// both at construction; a SessionManager built as a zero value
-// (&SessionManager{}) would otherwise panic on the first write to a nil map.
-// Accepting the zero value here matches the nil-receiver guards on every
-// method: a mis-constructed SessionManager degrades to an empty session
-// instead of a runtime panic.
+// ensureMaps lazily initializes the session maps.
+// NewSessionManager allocates both at construction;
+// a zero-value SessionManager (&SessionManager{}) would otherwise panic on the first write to a nil map.
+// Accepting the zero value matches the nil-receiver guards on every method:
+// a mis-constructed SessionManager degrades to an empty session instead of a runtime panic.
 // Caller must hold s.mu.
 func (s *SessionManager) ensureMaps() {
 	if s.cookies == nil {
@@ -108,16 +104,19 @@ func (s *SessionManager) SetCookieSecurity(config *CookieSecurityConfig) {
 	s.cookieSecurity = config
 }
 
-// SetHeader adds or updates a header in the session. The key is stored in
-// canonical (http.CanonicalHeaderKey) form, so "cache-control" and
-// "Cache-Control" address the same entry and the last write wins.
+// SetHeader adds or updates a header in the session.
+// The key is stored in canonical (http.CanonicalHeaderKey) form,
+// so "cache-control" and "Cache-Control" address the same entry, and the last write wins.
 // Returns an error if the header key or value is invalid.
 func (s *SessionManager) SetHeader(key, value string) error {
 	if s == nil {
-		return fmt.Errorf("session manager is nil")
+		return ErrNilSessionManager
 	}
 	if err := validation.ValidateHeaderKeyValue(key, value); err != nil {
-		return fmt.Errorf("invalid header: %w", err)
+		// Same sentinel as the option path (WithHeader): errors.Is across
+		// both layers must agree for the same validation failure. The
+		// rendered text is unchanged ("invalid header: …").
+		return fmt.Errorf("%w: %w", ErrInvalidHeader, err)
 	}
 
 	s.mu.Lock()
@@ -128,20 +127,24 @@ func (s *SessionManager) SetHeader(key, value string) error {
 	return nil
 }
 
-// SetHeaders adds or updates multiple headers in the session. Keys are
-// stored in canonical form (see SetHeader); input keys are visited in
-// sorted order so a header supplied under multiple casings resolves to the
-// later key in sort order, not Go's random map iteration order.
+// SetHeaders adds or updates multiple headers in the session.
+// Keys are stored in canonical form (see SetHeader); input keys are visited in sorted order,
+// so a header supplied under multiple casings resolves to the later key in sort order,
+// not Go's random map iteration order.
 // Returns an error if any header key or value is invalid.
 func (s *SessionManager) SetHeaders(headers map[string]string) error {
 	if s == nil {
-		return fmt.Errorf("session manager is nil")
+		return ErrNilSessionManager
 	}
-	// Validate in sorted key order so the reported offending key is
-	// deterministic regardless of map iteration order (see WithHeaderMap).
-	for _, k := range sortedKeys(headers) {
+	// Validate and write in sorted key order:
+	// the reported offending key is then deterministic regardless of map iteration order,
+	// the same determinism contract as WithHeaderMap.
+	keys := sortedKeys(headers)
+	for _, k := range keys {
 		if err := validation.ValidateHeaderKeyValue(k, headers[k]); err != nil {
-			return fmt.Errorf("invalid header %s: %w", k, err)
+			// Same sentinel as the option path (WithHeaderMap); the rendered
+			// text is unchanged ("invalid header <key>: …").
+			return fmt.Errorf("%w %s: %w", ErrInvalidHeader, k, err)
 		}
 	}
 
@@ -149,15 +152,15 @@ func (s *SessionManager) SetHeaders(headers map[string]string) error {
 	defer s.mu.Unlock()
 	s.ensureMaps()
 
-	for _, k := range sortedKeys(headers) {
+	for _, k := range keys {
 		s.headers[http.CanonicalHeaderKey(k)] = headers[k]
 	}
 	return nil
 }
 
-// DeleteHeader removes a header from the session. The lookup is
-// case-insensitive: a header stored as "Cache-Control" is removed by
-// DeleteHeader("cache-control") and vice versa.
+// DeleteHeader removes a header from the session.
+// The lookup is case-insensitive: it canonicalizes the key (see SetHeader),
+// so DeleteHeader("cache-control") removes a header stored as "Cache-Control".
 func (s *SessionManager) DeleteHeader(key string) {
 	if s == nil {
 		return
@@ -179,8 +182,8 @@ func (s *SessionManager) ClearHeaders() {
 	s.headers = make(map[string]string)
 }
 
-// GetHeaders returns a copy of all session headers. Keys are in canonical
-// (http.CanonicalHeaderKey) form — see SetHeader.
+// GetHeaders returns a copy of all session headers,
+// with keys in canonical (http.CanonicalHeaderKey) form — see SetHeader.
 func (s *SessionManager) GetHeaders() map[string]string {
 	if s == nil {
 		return nil
@@ -193,38 +196,36 @@ func (s *SessionManager) GetHeaders() map[string]string {
 	return headers
 }
 
-// isDeletionCookie reports whether cookie carries RFC 6265 deletion
-// semantics: net/http maps a Set-Cookie with Max-Age=0 (or an Expires in the
-// past) to MaxAge < 0 / a past Expires, meaning "remove the cookie by name".
-// Such a cookie must delete the stored entry, never be stored by name —
-// otherwise a logged-out session id is replayed on every subsequent request
-// forever. Shared by storeCookies (capture path) and SetCookie/SetCookies
-// (public API path).
+// isDeletionCookie reports whether cookie carries RFC 6265 deletion semantics:
+// net/http maps a Max-Age=0 Set-Cookie, or one with a past Expires,
+// to MaxAge < 0 / a past Expires, meaning "remove the cookie by name".
+// Such a cookie must delete the stored entry, never be stored by name,
+// otherwise a logged-out session id is replayed on every subsequent request forever.
+// Shared by storeCookies (capture path) and SetCookie/SetCookies (public API path).
 func isDeletionCookie(cookie *http.Cookie) bool {
-	// RFC 6265 §5.2.2: Max-Age takes precedence over Expires. MaxAge < 0
-	// (also how net/http maps a server's Max-Age=0) always deletes. A cookie
-	// with a POSITIVE MaxAge and a past Expires is NOT a deletion — the
-	// Max-Age wins and the cookie lives until its Max-Age elapses. MaxAge 0
-	// means "unspecified", leaving Expires to decide.
+	// RFC 6265 §5.2.2: Max-Age takes precedence over Expires.
+	// MaxAge < 0 always deletes (also how net/http maps a server's Max-Age=0).
+	// A cookie with a POSITIVE MaxAge and a past Expires is NOT a deletion,
+	// because the Max-Age wins and the cookie lives until its Max-Age elapses.
+	// MaxAge 0 means "unspecified", leaving Expires to decide.
 	if cookie.MaxAge != 0 {
 		return cookie.MaxAge < 0
 	}
 	return !cookie.Expires.IsZero() && cookie.Expires.Before(time.Now())
 }
 
-// isExpiredCookie reports whether a stored cookie's Expires moment has
-// passed. Sessions have no background sweeper — expiry is enforced on read
-// (prepareOptions, GetCookies, GetCookie) so an expired cookie stops being
-// sent and stops appearing in the session view at the same instant.
+// isExpiredCookie reports whether a stored cookie's Expires moment has passed.
+// Sessions have no background sweeper:
+// expiry is enforced on read (prepareOptions, GetCookies, GetCookie),
+// so an expired cookie stops being sent and disappears from the session view at the same instant.
 func isExpiredCookie(cookie *http.Cookie) bool {
 	return !cookie.Expires.IsZero() && cookie.Expires.Before(time.Now())
 }
 
-// applyMaxAgeExpiry normalizes a stored cookie's positive Max-Age into an
-// Expires moment so the read-side isExpiredCookie — which compares Expires
-// only — enforces it (RFC 6265 §5.2.2: Max-Age takes precedence, so it
-// overwrites any Expires the cookie carried). Previously a Max-Age=60 cookie
-// with no Expires attribute never expired and was replayed forever.
+// applyMaxAgeExpiry normalizes a stored cookie's positive Max-Age into an Expires moment,
+// so the read-side isExpiredCookie, which compares Expires only, can enforce it;
+// RFC 6265 §5.2.2: Max-Age takes precedence, so it overwrites any Expires the cookie carried.
+// Without this normalization, a Max-Age-only cookie never expires.
 func applyMaxAgeExpiry(c *http.Cookie) {
 	if c.MaxAge > 0 {
 		c.Expires = time.Now().Add(time.Duration(c.MaxAge) * time.Second)
@@ -232,10 +233,15 @@ func applyMaxAgeExpiry(c *http.Cookie) {
 	}
 }
 
-// cookieMatchesRequest applies the RFC 6265 replay scoping rules to a stored
-// cookie: the Secure attribute (never replayed over cleartext) and §5.1.4
-// path-match. An empty cookie Path (or one not starting with "/", which
-// §5.2.4 says to ignore) defaults to the match-everything "/" scope.
+// cookieMatchesRequest applies the RFC 6265 replay scoping rules to a stored cookie:
+// the Secure attribute (never replayed over cleartext) and §5.1.4 path-match.
+// An empty cookie Path defaults to the match-everything "/" scope,
+// as does one not starting with "/", which §5.2.4 says to ignore.
+// DEVIATION from §5.4 default-path derivation, deliberate: RFC 6265 scopes a
+// Path-less cookie to the DIRECTORY of the URI that set it, but the session
+// store does not record that URI (the public SetCookie API has no URL
+// context), so the default-path cannot be derived; the cookie instead matches
+// every path. Blast radius is bounded by DomainClient's base-origin gate.
 func cookieMatchesRequest(c *http.Cookie, reqPath string, secureScheme bool) bool {
 	if c.Secure && !secureScheme {
 		return false
@@ -247,26 +253,25 @@ func cookieMatchesRequest(c *http.Cookie, reqPath string, secureScheme bool) boo
 	if cookiePath == reqPath {
 		return true
 	}
-	// Prefix match requires a path-segment boundary: either the cookie path
-	// ends with "/" or the next request-path byte is "/" (blocks "/admin"
-	// matching "/adminx"). Equality was handled above, so the index is in
-	// range.
+	// Prefix match requires a path-segment boundary:
+	// either the cookie path ends with "/" or the next request-path byte is "/",
+	// which blocks "/admin" matching "/adminx".
+	// Equality was handled above, so the index is in range.
 	return strings.HasPrefix(reqPath, cookiePath) &&
 		(strings.HasSuffix(cookiePath, "/") || reqPath[len(cookiePath)] == '/')
 }
 
 // SetCookie adds or updates a cookie in the session.
-// Returns an error if the cookie is nil or invalid.
-// If cookie security is configured, validates against security requirements.
-// A cookie with RFC 6265 deletion semantics (MaxAge < 0 or an Expires in the
-// past) removes the stored cookie instead of being stored — same rule the
-// capture path applies.
+// Returns an error if the cookie is nil or invalid;
+// if cookie security is configured, the cookie must also pass those requirements.
+// A cookie with RFC 6265 deletion semantics, MaxAge < 0 or a past Expires,
+// removes the stored cookie instead of being stored, matching the capture path.
 func (s *SessionManager) SetCookie(cookie *http.Cookie) error {
 	if s == nil {
-		return fmt.Errorf("session manager is nil")
+		return ErrNilSessionManager
 	}
 	if cookie == nil {
-		return fmt.Errorf("cookie cannot be nil")
+		return fmt.Errorf("%w: cookie cannot be nil", ErrInvalidCookie)
 	}
 	if isDeletionCookie(cookie) {
 		s.mu.Lock()
@@ -287,9 +292,9 @@ func (s *SessionManager) SetCookie(cookie *http.Cookie) error {
 		return fmt.Errorf("cookie security validation failed: %w", err)
 	}
 
-	// Defensive copy, matching storeCookies/captureFromOptions: storing the
-	// caller's pointer would let later mutations of that *http.Cookie race
-	// the session's read paths (which snapshot the value under RLock).
+	// Defensive copy, matching storeCookies/captureFromOptions:
+	// storing the caller's pointer would let that *http.Cookie be mutated later,
+	// racing the session's read paths (which snapshot the value under RLock).
 	cp := *cookie
 	applyMaxAgeExpiry(&cp)
 	s.cookies[cp.Name] = &cp
@@ -301,15 +306,15 @@ func (s *SessionManager) SetCookie(cookie *http.Cookie) error {
 // If cookie security is configured, validates against security requirements.
 func (s *SessionManager) SetCookies(cookies []*http.Cookie) error {
 	if s == nil {
-		return fmt.Errorf("session manager is nil")
+		return ErrNilSessionManager
 	}
-	// Pre-validate all cookies outside the lock. Deletion-semantic cookies
-	// (logout cookies typically carry no Secure/HttpOnly attributes) are
-	// skipped by BOTH validation passes: validating them first made a strict
-	// cookie-security config abort the whole batch and leave the stale
-	// session cookie in place — the exact replay condition the deletion
-	// check exists to prevent. They only remove state; there is nothing to
-	// validate.
+	// Pre-validate all cookies outside the lock.
+	// Deletion-semantic cookies are skipped by BOTH validation passes:
+	// logout cookies typically carry no Secure/HttpOnly attributes,
+	// and validating them first would let a strict cookie-security config abort the whole batch,
+	// leaving the stale session cookie in place,
+	// the exact replay condition the deletion check exists to prevent.
+	// They only remove state; there is nothing to validate.
 	for i, cookie := range cookies {
 		if cookie == nil {
 			return fmt.Errorf("cookie at index %d is nil", i)
@@ -337,8 +342,8 @@ func (s *SessionManager) SetCookies(cookies []*http.Cookie) error {
 	}
 
 	// All passed, store cookies — defensively copied (see SetCookie).
-	// Deletion-semantic cookies remove their stored entry instead, matching
-	// SetCookie and storeCookies (see isDeletionCookie).
+	// Deletion-semantic cookies remove their stored entry instead,
+	// matching SetCookie and storeCookies (see isDeletionCookie).
 	for _, cookie := range cookies {
 		if isDeletionCookie(cookie) {
 			delete(s.cookies, cookie.Name)
@@ -373,9 +378,9 @@ func (s *SessionManager) ClearCookies() {
 	s.cookies = make(map[string]*http.Cookie)
 }
 
-// GetCookies returns a copy of all session cookies. Cookies whose Expires
-// moment has passed are omitted — the returned view matches what a request
-// would actually send.
+// GetCookies returns a copy of all session cookies.
+// Cookies whose Expires moment has passed are omitted;
+// the returned view matches what a request would actually send.
 func (s *SessionManager) GetCookies() []*http.Cookie {
 	if s == nil {
 		return nil
@@ -392,8 +397,8 @@ func (s *SessionManager) GetCookies() []*http.Cookie {
 	if n == 0 {
 		return nil
 	}
-	// Allocate all cookie structs in one contiguous backing array
-	// to reduce N individual heap allocations to 2 (backing + pointer slice).
+	// Allocate all cookie structs in one contiguous backing array,
+	// reducing N individual heap allocations to 2 (backing + pointer slice).
 	backing := make([]http.Cookie, n)
 	cookies := make([]*http.Cookie, 0, n)
 	for _, cookie := range s.cookies {
@@ -423,9 +428,10 @@ func (s *SessionManager) GetCookie(name string) *http.Cookie {
 
 // prepareOptions creates RequestOptions from the current session state.
 // This is used internally by DomainClient to apply session cookies and headers to outgoing requests.
-// fullURL is the request target: session cookies are replayed only when their
-// stored Path and Secure attributes match it (RFC 6265 §5.1.4 path-match and
-// the Secure flag), so a cookie scoped to /admin is never broadcast site-wide.
+// fullURL is the request target:
+// session cookies are replayed only when their stored Path and Secure attributes match it,
+// per RFC 6265 §5.1.4 path-match and the Secure flag,
+// so a cookie scoped to /admin is never broadcast site-wide.
 func (s *SessionManager) prepareOptions(fullURL string) []RequestOption {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -437,10 +443,11 @@ func (s *SessionManager) prepareOptions(fullURL string) []RequestOption {
 		return nil
 	}
 
-	// Replay scoping inputs. Parse failures and empty paths fall back to the
-	// permissive defaults ("/" matches every cookie-path, scheme not secure):
-	// the URL was built and validated by buildURL, so this only guards
-	// against regressions without withholding session state on false alarms.
+	// Replay scoping inputs.
+	// Parse failures and empty paths fall back to the permissive defaults,
+	// where "/" matches every cookie-path and the scheme is not secure:
+	// buildURL has already built and validated the URL,
+	// so this only guards against regressions without withholding session state on false alarms.
 	reqPath, secureScheme := "/", false
 	if u, err := url.Parse(fullURL); err == nil {
 		if u.Path != "" {
@@ -453,12 +460,12 @@ func (s *SessionManager) prepareOptions(fullURL string) []RequestOption {
 
 	if cookieCount > 0 {
 		// Batch all cookies into a single option to avoid N closure allocations.
-		// Sorted by name so the Cookie header order is deterministic regardless
-		// of map iteration order — matching WithCookieMap's determinism
-		// contract (gateways that sign or replay-check headers care).
-		// Expired entries are skipped (isExpiredCookie): without this filter a
-		// cookie whose Expires passed kept being sent forever, since sessions
-		// only remove entries on explicit deletion.
+		// Sorted by name so the Cookie header order is deterministic regardless of map iteration order,
+		// matching WithCookieMap's determinism contract,
+		// which gateways that sign or replay-check headers care about.
+		// Expired entries are skipped (isExpiredCookie):
+		// without this filter, a cookie whose Expires passed would be sent forever,
+		// since sessions only remove entries on explicit deletion.
 		names := make([]string, 0, cookieCount)
 		for name := range s.cookies {
 			names = append(names, name)
@@ -539,10 +546,10 @@ func (s *SessionManager) storeCookies(cookies []*http.Cookie) {
 		if cookie == nil {
 			continue
 		}
-		// RFC 6265 deletion cookies (net/http maps Max-Age=0 to MaxAge < 0;
-		// an Expires in the past deletes as well) remove the stored cookie
-		// instead of being stored by name — otherwise a logged-out session
-		// id is replayed on every subsequent request forever.
+		// RFC 6265 deletion cookies remove the stored cookie instead of being stored by name,
+		// because net/http maps Max-Age=0 to MaxAge < 0,
+		// and an Expires in the past deletes as well;
+		// otherwise a logged-out session id is replayed on every subsequent request forever.
 		if isDeletionCookie(cookie) {
 			delete(s.cookies, cookie.Name)
 			continue
@@ -559,17 +566,16 @@ func (s *SessionManager) storeCookies(cookies []*http.Cookie) {
 	}
 }
 
-// captureFromOptions extracts cookies and headers from RequestOptions and
-// stores them in the session.
+// captureFromOptions extracts cookies and headers from RequestOptions,
+// storing them in the session.
 //
-// The extraction is STATIC: it type-switches over the named option types that
-// carry cookies or headers (cookieOption, headerOption, headerMapOption) and
-// never executes the option closure. This is the fix for the old capture pass,
-// which ran every user option a second time (so WithOnRequest/WithOnResponse
-// fired twice and side-effecting options raced). Cookies and headers set by a
-// custom (unrecognized) option are therefore NOT captured — persist session
-// state via DomainClient.SetCookie/SetHeader or SessionManager instead of an
-// inline RequestOption.
+// The extraction is STATIC, so user options are not executed a second time:
+// it type-switches over the named option types,
+// namely cookieOption, headerOption, and headerMapOption,
+// and never executes the option closure.
+// Cookies and headers set by a custom (unrecognized) option are therefore NOT captured,
+// so persist session state via DomainClient.SetCookie/SetHeader or SessionManager,
+// not via an inline RequestOption.
 func (s *SessionManager) captureFromOptions(options []RequestOption) {
 	var cookies []http.Cookie
 	var headers map[string]string
@@ -587,9 +593,9 @@ func (s *SessionManager) captureFromOptions(options []RequestOption) {
 			if headers == nil {
 				headers = make(map[string]string, len(o.headers))
 			}
-			// Sorted order (same rule as SetHeaders): a map carrying the
-			// same header under multiple casings resolves to the later key
-			// in sort order, independent of Go's randomized map iteration.
+			// Sorted order (same rule as SetHeaders):
+			// a map carrying the same header under multiple casings resolves to the later key in sort order,
+			// independent of Go's randomized map iteration.
 			for _, k := range sortedKeys(o.headers) {
 				headers[http.CanonicalHeaderKey(k)] = o.headers[k]
 			}
@@ -606,23 +612,23 @@ func (s *SessionManager) captureFromOptions(options []RequestOption) {
 	defer s.mu.Unlock()
 	s.ensureMaps()
 
-	// Delegate to storeCookies: the same validate-then-copy gate (and the
-	// single security entry point, validateCookieSecurity) as every other
-	// write path — the previous inline copy of that gate could drift when
-	// storeCookies gains a rule. WithCookies already validates at
-	// option-application time, so this only matters for custom options that
-	// call SetCookies directly.
+	// Delegate to storeCookies:
+	// the same validate-then-copy gate and the same single security entry point,
+	// validateCookieSecurity, as every other write path;
+	// an inline copy of that gate would drift as storeCookies gains rules.
+	// WithCookies already validates at option-application time,
+	// so this only matters for custom options that call SetCookies directly.
 	cookiePtrs := make([]*http.Cookie, len(cookies))
 	for i := range cookies {
 		cookiePtrs[i] = &cookies[i]
 	}
 	s.storeCookies(cookiePtrs)
 
-	// Keys arrive already canonicalized (see the extraction loop above), so
-	// distinct entries cannot collide here; the write order is therefore
-	// irrelevant. The later-option-wins result matches what the request
-	// actually sent: the engine's SetHeader canonicalizes too, and options
-	// apply in order with the last write winning deterministically.
+	// Keys arrive already canonicalized (see the extraction loop above),
+	// so distinct entries cannot collide here and the write order is irrelevant.
+	// The later-option-wins result matches what the request actually sent:
+	// the engine's SetHeader canonicalizes too,
+	// and options apply in order with the last write winning deterministically.
 	for key, value := range headers {
 		if err := validation.ValidateHeaderKeyValue(key, value); err != nil {
 			continue

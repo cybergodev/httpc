@@ -288,6 +288,33 @@ func navigationInsertGet(accept string) []headerField {
 	}
 }
 
+// desktopBaseHeaders builds the static header skeleton shared by every
+// browser family: pseudo-header and Host placeholders, the family's
+// Accept-Encoding value, Accept-Language, the empty credential/origin/referer
+// placeholders that occupy order slots but are dropped while empty, and the
+// OS-resolved User-Agent — the base-set twin of navigationInsertGet, with
+// Accept-Encoding as the one per-family value. Chrome layers its Client
+// Hints rows on top (chromeBaseHeaders).
+func desktopBaseHeaders(p *browserProfile, os osKey, acceptEncoding string) []headerField {
+	return []headerField{
+		{Name: ":authority", Value: ""},
+		{Name: ":method", Value: ""},
+		// Host is written by the transport, not read from this map; the
+		// empty placeholder exists so the name reaches the order list and
+		// the browser's first-header position is preserved on HTTP/1.1.
+		{Name: "Host", Value: ""},
+		{Name: ":path", Value: ""},
+		{Name: ":scheme", Value: ""},
+		{Name: "Accept-Encoding", Value: acceptEncoding},
+		{Name: "Accept-Language", Value: "en-US,en;q=0.9"},
+		{Name: "Authorization", Value: ""},
+		{Name: "Cookie", Value: ""},
+		{Name: "Origin", Value: ""},
+		{Name: "Referer", Value: ""},
+		{Name: "User-Agent", Value: p.ua[os]},
+	}
+}
+
 // profileFor resolves a preset registry entry to its concrete profile
 // variant and OS key. iOS resolves to the WebKit-based profiles: every iOS
 // browser (CriOS, FxiOS) must use Apple's network stack, so their TLS and
@@ -324,7 +351,12 @@ func profileFor(spec profileSpec) (*browserProfile, osKey) {
 		}
 	case "safari":
 		p = safariIOS
-	default: // "chrome" — the current shipped major (155)
+	default:
+		// "chrome" and any unknown browser string land here; the shipped
+		// major (155) is the deliberate fallback. profileFor runs only after
+		// ResolvePresetName validated the full preset name, so an unknown
+		// browser means a registry entry was added without extending this
+		// switch — extend it above when adding a browser to the registry.
 		switch os {
 		case osIOS:
 			p = chrome155IOS

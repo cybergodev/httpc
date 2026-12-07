@@ -217,12 +217,12 @@ type appendStringWriter interface {
 
 // AppendQueryEscape appends the URL-query-escaped form of s directly to b.
 // Writing straight into the writer avoids the intermediate escaped string
-// allocation that b.WriteString(QueryEscape(s)) would incur whenever s
-// contains characters that need escaping. Inputs with no escapable bytes are
-// written verbatim after a single scan. Uses the RFC 3986 unreserved set —
+// allocation that b.WriteString(QueryEscape(s)) would incur whenever s contains characters that need escaping.
+// Inputs with no escapable bytes are written verbatim after a single scan.
+// Uses the RFC 3986 unreserved set —
 // note this differs from url.QueryEscape for the space character (%20 here,
-// '+' in the stdlib form encoding), which servers decode identically. Very
-// large inputs fall back to the standard library.
+// '+' in the stdlib form encoding), which servers decode identically.
+// Very large inputs fall back to the standard library.
 func AppendQueryEscape(b appendStringWriter, s string) {
 	// NOTE: every appendStringWriter implementation (*strings.Builder,
 	// *bytes.Buffer) is memory-backed and cannot fail, so the write errors
@@ -292,18 +292,14 @@ func appendQueryParams(existingQuery string, params map[string]any) string {
 	}
 
 	var numBuf [32]byte // stack-allocated buffer for numeric formatting
+	first := existingQuery == ""
 
 	// Fast path: a single parameter has no ordering to determine, so the
 	// key slice (and its sort) can be skipped entirely — one fewer allocation
 	// for the very common single-WithQuery request.
 	if len(params) == 1 {
 		for key, value := range params {
-			if existingQuery != "" {
-				sb.WriteByte('&')
-			}
-			AppendQueryEscape(sb, key)
-			sb.WriteByte('=')
-			writeQueryParamValue(sb, value, numBuf[:0])
+			writeQueryParamPairs(sb, key, value, numBuf[:0], &first)
 		}
 		result := sb.String() // String() copies; nothing aliases the pooled buffer
 		putTextBuffer(sb, maxTextBufferCap)
@@ -323,23 +319,49 @@ func appendQueryParams(existingQuery string, params map[string]any) string {
 	}
 	slices.Sort(*kp)
 
-	first := existingQuery == ""
 	for _, key := range *kp {
-		if first {
-			first = false
-		} else {
-			sb.WriteByte('&')
-		}
-		AppendQueryEscape(sb, key)
-		sb.WriteByte('=')
-
-		writeQueryParamValue(sb, params[key], numBuf[:0])
+		writeQueryParamPairs(sb, key, params[key], numBuf[:0], &first)
 	}
 	putQueryKeys(kp)
 
 	result := sb.String() // String() copies; nothing aliases the pooled buffer
 	putTextBuffer(sb, maxTextBufferCap)
 	return result
+}
+
+// writeQueryParamPairs writes every "key=value" pair for one query-map entry.
+// Multi-value slices ([]string, []any) repeat the key — "tag=a&tag=b", the
+// repeated-query-key form the single-valued query map cannot express on its own.
+// An empty or nil slice emits nothing and leaves separator state untouched.
+// Nested slices inside []any are flattened (recursing per element) instead of
+// falling through to the %v default, which would render "[b c]" as one value.
+// first carries the '&' separator state across entries; *first flips to false
+// after the first pair is written.
+func writeQueryParamPairs(sb appendStringWriter, key string, value any, numBuf []byte, first *bool) {
+	switch elems := value.(type) {
+	case []string:
+		for _, e := range elems {
+			writeQueryParamPair(sb, key, e, numBuf, first)
+		}
+		return
+	case []any:
+		for _, e := range elems {
+			writeQueryParamPairs(sb, key, e, numBuf, first)
+		}
+		return
+	}
+	writeQueryParamPair(sb, key, value, numBuf, first)
+}
+
+func writeQueryParamPair(sb appendStringWriter, key string, value any, numBuf []byte, first *bool) {
+	if *first {
+		*first = false
+	} else {
+		_ = sb.WriteByte('&') // memory-backed: cannot fail
+	}
+	AppendQueryEscape(sb, key)
+	_ = sb.WriteByte('=') // memory-backed: cannot fail
+	writeQueryParamValue(sb, value, numBuf)
 }
 
 // writeQueryParamValue appends a query parameter value to sb.
@@ -351,8 +373,10 @@ func appendQueryParams(existingQuery string, params map[string]any) string {
 //
 // MAINTENANCE: this type switch has two siblings that MUST stay in sync —
 // FormatQueryParam (request.go, inspection/doc path) and the facade's
-// queryValueLength (public_options.go). query_param_parity_test.go guards
-// the drift; when adding a type, add it to all three.
+// queryValueLength (public_options_header.go). Parity tests guard the drift; when
+// adding a type, add it to all three. Multi-value slices ([]string, []any) are
+// a carve-out: they never reach this switch — writeQueryParamPairs expands
+// them into repeated pairs one element at a time.
 func writeQueryParamValue(sb appendStringWriter, value any, numBuf []byte) {
 	if value == nil {
 		return

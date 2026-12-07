@@ -23,14 +23,14 @@ import (
 	"github.com/cybergodev/httpc/internal/validation"
 )
 
-// ErrPoolExhausted is returned when the connection pool has reached its
-// maximum capacity and cannot accept new connections. Callers can detect
-// this condition with errors.Is(err, connection.ErrPoolExhausted).
+// ErrPoolExhausted is returned when the connection pool has reached its maximum capacity
+// and cannot accept new connections.
+// Callers can detect this condition with errors.Is(err, connection.ErrPoolExhausted).
 var ErrPoolExhausted = errors.New("connection pool exhausted")
 
-// ErrProxyConnectionFailed wraps errors that occur while connecting to a
-// proxy server (dial failure, invalid address, refused connection, etc.).
-// The retry engine checks for this sentinel when proxy rotation is active
+// ErrProxyConnectionFailed wraps errors that occur while connecting to a proxy server
+// (dial failure, invalid address, refused connection, etc.).
+// The retry engine checks for this sentinel when proxy rotation is active,
 // to decide whether to retry with the next proxy in the pool.
 var ErrProxyConnectionFailed = errors.New("proxy connection failed")
 
@@ -85,10 +85,10 @@ type PoolManager struct {
 	// consumer reads.
 }
 
-// CertPinner defines the interface for certificate pinning. It is the exported
-// counterpart of the former unexported certPinner type, so the engine can plumb
-// the public security.CertificatePinner through Config as a normal field
-// instead of the SetCertPinner side channel (see buildConnectionConfig).
+// CertPinner defines the interface for certificate pinning.
+// The engine assigns the public security.CertificatePinner
+// to Config.CertPinner (see buildConnectionConfig),
+// and createTLSConfig wires it into the transport's VerifyPeerCertificate hook.
 //
 // security.CertificatePinner (which adds a Pin() string method) is a superset
 // of this interface, so a pinner built with the public constructors assigns
@@ -126,26 +126,26 @@ type Config struct {
 	// System proxy configuration
 	EnableSystemProxy bool // Automatically detect and use system proxy settings
 
-	// Proxy pool configuration. When set, requests are distributed across the
-	// listed proxies with passive circuit breaking. Lower priority than
-	// ProxyURL, higher than EnableSystemProxy.
+	// Proxy pool configuration. When set,
+	// requests are distributed across the listed proxies with passive circuit breaking.
+	// Lower priority than ProxyURL, higher than EnableSystemProxy.
 	ProxyPool             []string
 	ProxyPoolStrategy     proxypool.Strategy
 	ProxyFailureThreshold int
 	ProxyCooldown         time.Duration
 
-	// EnableProxyPoolHTTP2 routes pool traffic through one dedicated transport
-	// per proxy (each with its own HTTP/2 pool) instead of forcing HTTP/1 on
-	// the shared transport. See NewPoolManager's dispatcher activation for the
-	// exact conditions and pool.go's force-HTTP/1 comment for the rationale.
+	// EnableProxyPoolHTTP2 routes pool traffic through one dedicated transport per proxy
+	// (each with its own HTTP/2 pool) instead of forcing HTTP/1 on the shared transport.
+	// See NewPoolManager's dispatcher activation for the exact conditions,
+	// and pool.go's force-HTTP/1 comment for the rationale.
 	EnableProxyPoolHTTP2 bool
 
 	AllowPrivateIPs bool
 
-	// BlockBenchmarkRange additionally treats 198.18.0.0/15 (RFC 2544) as
-	// blocked in every SSRF predicate this package applies (dial validation,
-	// proxied-target guard, resolve cache). Mirrors the public
-	// Security.BlockBenchmarkRange field; see validation.IsBenchmarkIP.
+	// BlockBenchmarkRange additionally treats 198.18.0.0/15 (RFC 2544) as blocked
+	// in every SSRF predicate this package applies (dial validation,
+	// proxied-target guard, resolve cache). Mirrors the public Security.BlockBenchmarkRange field;
+	// see validation.IsBenchmarkIP.
 	BlockBenchmarkRange bool
 
 	ExemptNets []*net.IPNet
@@ -163,13 +163,16 @@ type Config struct {
 	// DNS configuration
 	EnableDoH   bool          // Enable DNS-over-HTTPS
 	DoHCacheTTL time.Duration // DoH cache TTL
+	// DoHFailClosed: when every DoH provider fails, return the joined
+	// provider errors instead of falling back to the system resolver.
+	// Mirrors the public ConnectionConfig.DoHFailClosed.
+	DoHFailClosed bool
 
-	// SSRFResolveCacheEnabled opts the two SSRF VALIDATION layers that run per
-	// NEW proxied connection (the proxied-target guard in the net/http Proxy
-	// callback, the fingerprint pre-flight) into a bounded TTL cache of
-	// resolve-and-filter verdicts. Default false. The enforcing DIAL layers
-	// never use it (they resolve fresh per connection). Zero TTL/maxEntries
-	// take the defaults documented on public SecurityConfig.
+	// SSRFResolveCacheEnabled opts the two SSRF VALIDATION layers that run per NEW proxied connection
+	// (the proxied-target guard in the net/http Proxy callback, the fingerprint pre-flight)
+	// into a bounded TTL cache of resolve-and-filter verdicts. Default false.
+	// The enforcing DIAL layers never use it (they resolve fresh per connection).
+	// Zero TTL/maxEntries take the defaults documented on public SecurityConfig.
 	SSRFResolveCacheEnabled    bool
 	SSRFResolveCacheTTL        time.Duration
 	SSRFResolveCacheMaxEntries int
@@ -178,14 +181,11 @@ type Config struct {
 	CertPinner CertPinner
 }
 
-// metrics provides connection pool performance metrics.
+// Metrics provides connection pool performance metrics.
 //
 // TotalConnections is the cumulative count of successfully established
-// connections (monotonic); the current number of open connections is
-// ActiveConnections. ConnectionHitRate = Total/(Total+Rejected), i.e. the
-// share of dial attempts the pool admitted (the old implementation mixed the
-// live-connection gauge with the monotonic rejection counter, making the rate
-// drift and jitter).
+// connections (monotonic); the current number of open connections is ActiveConnections.
+// ConnectionHitRate = Total/(Total+Rejected) is the share of dial attempts the pool admitted.
 type Metrics struct {
 	ActiveConnections   int64
 	TotalConnections    int64
@@ -223,6 +223,7 @@ func DefaultConfig() *Config {
 }
 
 // NewPoolManager creates a new connection pool manager with the given configuration.
+// Returns an error when pool or resolver initialization fails; a nil config selects DefaultConfig().
 func NewPoolManager(config *Config) (*PoolManager, error) {
 	if config == nil {
 		config = DefaultConfig()
@@ -243,6 +244,9 @@ func NewPoolManager(config *Config) (*PoolManager, error) {
 	// Initialize DoH resolver if enabled
 	if config.EnableDoH {
 		pm.dohResolver = dns.NewDoHResolver(nil, config.DoHCacheTTL)
+		if config.DoHFailClosed {
+			pm.dohResolver.SetFailClosed(true)
+		}
 	}
 
 	// Opt-in SSRF resolve cache for the validation layers (never the dial
@@ -446,16 +450,16 @@ func (pm *PoolManager) buildTransport(forceAttemptHTTP2 bool) *http.Transport {
 	return transport
 }
 
-// SelectProxy returns the proxy URL that applies to req, applying the same
-// selection logic the standard transport path uses: the per-attempt index
-// (WithProxyAttempt) and ProxyRecorder carried on the request context are
-// honored, so proxy-pool rotation and per-request reporting behave identically
-// for external transports. Returns (nil, nil) for a direct connection.
+// SelectProxy returns the proxy URL that applies to req,
+// applying the same selection logic the standard transport path uses:
+// the per-attempt index (WithProxyAttempt) and ProxyRecorder carried on the request context are honored,
+// so proxy-pool rotation and per-request reporting behave identically
+// for external transports.
+// The fingerprint adapter and the HTTP/2 proxy dispatcher are the two callers.
+// Returns (nil, nil) for a direct connection.
 //
-// req (with its URL and context) must be non-nil; both callers — the
-// fingerprint adapter and the HTTP/2 dispatcher — hold the real request, so
-// the synthesized placeholder request this function used to build per call
-// is gone.
+// req (with its URL and context) must be non-nil;
+// callers must pass the real request; a synthesized placeholder is not acceptable.
 func (pm *PoolManager) SelectProxy(req *http.Request) (*url.URL, error) {
 	if pm == nil || pm.proxyFunc == nil || req == nil || req.URL == nil {
 		return nil, nil
@@ -474,13 +478,14 @@ func (pm *PoolManager) SelectProxy(req *http.Request) (*url.URL, error) {
 // pass the pre-flight check (ValidateSSRFHost does not resolve hostnames) and
 // be forwarded by the proxy, completing a full SSRF.
 //
-// net/http invokes Proxy only when dialing a NEW connection (a request
-// reusing an idle connection skips the callback), so this hook enforces the
-// policy exactly when a proxy is about to carry a request over a fresh
-// connection. Verdicts: an allowed target keeps the proxy; a blocked target
-// fails the request (nil, err) — there is no direct-connection downgrade,
-// because the caller asked for a proxy and silently going direct would
-// change the route.
+// net/http consults the Proxy callback once per request: roundTrip resolves
+// the connect method (calling Proxy) BEFORE the idle-connection lookup in
+// getConn, so this guard runs for every proxied request — including each
+// redirect hop — whether the connection underneath is freshly dialed or
+// reused from the pool. Verdicts: an allowed target keeps the proxy; a
+// blocked target fails the request (nil, err) — there is no
+// direct-connection downgrade, because the caller asked for a proxy and
+// silently going direct would change the route.
 //
 // Returns the proxy unchanged (and does no DNS work) when AllowPrivateIPs is
 // true or a per-request override is present: private-IP blocking is disabled,
@@ -533,13 +538,12 @@ func (pm *PoolManager) ssrfGuardProxyFunc(proxyFunc func(*http.Request) (*url.UR
 	}
 }
 
-// DoHLookup returns the DoH resolver's lookup, or nil (system resolver) when
-// DoH is disabled. Every resolution-based check must use the SAME resolver
-// as the dial path or the layers can disagree on what a hostname resolves to
-// (DoH says public, system DNS says private) and reject requests the dial
-// path would have allowed — or vice versa. Consumers: the standard path's
-// proxied-target SSRF guard and the fingerprint transport (preflight + the
-// validating direct dialer), both fed through Config plumbing.
+// DoHLookup returns the DoH resolver's lookup, or nil (system resolver) when DoH is disabled.
+// Every resolution-based check must use the SAME resolver as the dial path,
+// or the layers can disagree on what a hostname resolves to (DoH says public, system DNS says private)
+// and reject requests the dial path would have allowed — or vice versa.
+// Consumers: the standard path's proxied-target SSRF guard and the fingerprint transport
+// (preflight + the validating direct dialer), both fed through Config plumbing.
 func (pm *PoolManager) DoHLookup() func(ctx context.Context, host string) ([]net.IPAddr, error) {
 	if pm.dohResolver == nil {
 		return nil
@@ -547,10 +551,10 @@ func (pm *PoolManager) DoHLookup() func(ctx context.Context, host string) ([]net
 	return pm.dohResolver.LookupIPAddr
 }
 
-// SSRFResolveCache returns the opt-in validation-layer resolve cache, or nil
-// when SSRFResolveCacheEnabled is false. Consumers pass it to
-// validateProxiedTarget and the fingerprint adapter's pre-flight; the dial
-// layers deliberately never receive it.
+// SSRFResolveCache returns the opt-in validation-layer resolve cache,
+// or nil when SSRFResolveCacheEnabled is false.
+// Consumers pass it to validateProxiedTarget and the fingerprint adapter's pre-flight;
+// the dial layers deliberately never receive it.
 func (pm *PoolManager) SSRFResolveCache() *validation.ResolveCache {
 	if pm == nil {
 		return nil
@@ -558,18 +562,27 @@ func (pm *PoolManager) SSRFResolveCache() *validation.ResolveCache {
 	return pm.resolveCache
 }
 
-// ReportProxyFailure records a connection-level failure against the proxy at
-// addr (canonical host:port), advancing its circuit breaker. Intended for
-// transports that dial outside this package; the standard dialer reports
-// internally.
+// DOHResolver returns the DoH resolver, or nil when EnableDoH is false.
+// Exposed for wiring tests and diagnostics; the dialer holds its own reference.
+func (pm *PoolManager) DOHResolver() *dns.DoHResolver {
+	if pm == nil {
+		return nil
+	}
+	return pm.dohResolver
+}
+
+// ReportProxyFailure records a connection-level failure against the proxy at addr
+// (canonical host:port), advancing its circuit breaker.
+// Intended for transports that dial outside this package;
+// the standard dialer reports internally.
 func (pm *PoolManager) ReportProxyFailure(addr string) {
 	if pm != nil && pm.proxyPool != nil {
 		pm.proxyPool.ReportFailure(addr)
 	}
 }
 
-// ReportProxySuccess clears the failure streak of the proxy at addr after a
-// successful request. See ReportProxyFailure.
+// ReportProxySuccess clears the failure streak of the proxy at addr after a successful request.
+// See ReportProxyFailure.
 func (pm *PoolManager) ReportProxySuccess(addr string) {
 	if pm != nil && pm.proxyPool != nil {
 		pm.proxyPool.ReportSuccess(addr)
@@ -697,27 +710,38 @@ func (pm *PoolManager) releaseConnSlot() {
 	}
 }
 
-// dialCandidates tries each candidate address in turn and returns the first
-// successful connection, mirroring IPv6→IPv4 failover; every candidate has
-// already passed SSRF validation on both paths that feed it, so dialing any
-// of them is rebinding-safe. Counter accounting (accepted/rejected/totalConns
-// and the trackedConn wrap) lives here so the DoH and standard paths share
-// one implementation — previously two near-identical 40-line blocks each
-// carried their own copies of the bookkeeping.
-func (pm *PoolManager) dialCandidates(ctx context.Context, dialer *net.Dialer, network string, candidates []string) (net.Conn, error) {
+// DialValidatedCandidates tries each validated "ip:port" candidate in turn
+// and returns the first successful connection, mirroring IPv6→IPv4 failover.
+// Every candidate must already have passed SSRF validation (both call sites
+// feed it from validation.ValidatedCandidates), so dialing any of them is
+// rebinding-safe by construction. On total failure the returned error wraps
+// the last dial error — seeded so an empty candidate list cannot render as
+// %!w(<nil>). Exported so the fingerprint validating dialer shares this loop
+// instead of carrying a drift-prone copy.
+func DialValidatedCandidates(ctx context.Context, dialer *net.Dialer, network string, candidates []string) (net.Conn, error) {
 	var conn net.Conn
 	// Seeded so an empty candidate list cannot render as %!w(<nil>).
 	lastErr := errors.New("no validated addresses to dial")
 	for _, addr := range candidates {
 		conn, lastErr = dialer.DialContext(ctx, network, addr)
 		if conn != nil {
-			break
+			return conn, nil
 		}
 	}
+	return nil, fmt.Errorf("connection failed after trying %d validated address(es): %w", len(candidates), lastErr)
+}
 
-	if conn == nil {
+// dialCandidates tries each candidate address in turn and returns the first
+// successful connection (see DialValidatedCandidates for the shared loop).
+// Counter accounting (accepted/rejected/totalConns and the trackedConn wrap)
+// lives here so the DoH and standard paths share one implementation —
+// previously two near-identical 40-line blocks each carried their own copies
+// of the bookkeeping.
+func (pm *PoolManager) dialCandidates(ctx context.Context, dialer *net.Dialer, network string, candidates []string) (net.Conn, error) {
+	conn, err := DialValidatedCandidates(ctx, dialer, network, candidates)
+	if err != nil {
 		pm.releaseConnSlot()
-		return nil, fmt.Errorf("connection failed after trying %d address(es): %w", len(candidates), lastErr)
+		return nil, err
 	}
 
 	pm.acceptedConns.Add(1)
@@ -750,11 +774,10 @@ func (pm *PoolManager) isProxyAddr(address string) bool {
 }
 
 // validateProxiedTarget enforces SSRF policy for a request that will be
-// carried by a proxy. It resolves the target hostname and rejects it when
-// every resolved address is blocked (private/reserved/link-local and not
-// exempted) — the same FilterAllowedIPs rule the direct dial path applies in
-// resolveAndValidateAddress. IP-literal targets are validated directly without
-// DNS, mirroring the standard path's fast path.
+// carried by a proxy: the shared proxied-target sequence
+// (validation.ValidateResolvedHost) under this path's "SSRF protection:"
+// wording — fold, IP-literal fast path, then resolve-and-filter with the
+// same FilterAllowedIPs rule the direct dial path applies.
 //
 // SECURITY: this closes the proxied-target SSRF gap — see
 // ssrfGuardProxyFunc. It does NOT restore the direct path's DNS-rebinding
@@ -766,51 +789,10 @@ func (pm *PoolManager) isProxyAddr(address string) bool {
 // the DoH resolver's lookup when DoH is enabled, so this check and the dial
 // path cannot disagree on what a hostname resolves to (DoH says public,
 // system DNS says private — or vice versa — and the guard rejected requests
-// the dial path would have allowed).
-//
-// The body is a thin composition of the two shared SSRF helpers
-// (validation.ValidateIPWithExemptions + validation.ResolveFilteredIPs) with
-// this call site's own "SSRF protection:" error prefixes — the RULES live in
-// internal/validation; only the sequence shape is local. Do not re-inline
-// the filter rule here.
+// the dial path would have allowed). Do not re-inline the sequence or the
+// filter rule here.
 func validateProxiedTarget(ctx context.Context, u *url.URL, exemptNets []*net.IPNet, blockBenchmark bool, dialTimeout time.Duration, lookup func(context.Context, string) ([]net.IPAddr, error), cache *validation.ResolveCache) error {
-	// Punycode-convert like net/http does at dial time (idnaASCIIFromURL):
-	// the system and DoH resolvers both reject non-ASCII labels, so a raw
-	// IDN host would fail HERE for a URL the transport would have served.
-	host := validation.ASCIIFromIDN(u.Hostname())
-	if host == "" {
-		return fmt.Errorf("SSRF protection: empty request host")
-	}
-
-	// IP-literal targets validate without DNS, exactly like the direct path.
-	if ip := net.ParseIP(host); ip != nil {
-		if err := validation.ValidateIPWithExemptions(ip, exemptNets, blockBenchmark); err != nil {
-			return fmt.Errorf("SSRF protection: %w", err)
-		}
-		return nil
-	}
-
-	// Resolve-and-filter via the shared SSRF rule (validation.ResolveFilteredIPs,
-	// the same helper the direct dial path and the fingerprint paths use): one
-	// implementation of the hostname→blocked-IP check, so the proxied path's
-	// policy can never drift from the direct path's. The opt-in cache (nil =
-	// always resolve fresh) fronts the rule without changing it.
-	var (
-		allowed []net.IP
-		err     error
-	)
-	if cache != nil {
-		allowed, err = cache.Filtered(ctx, host, exemptNets, blockBenchmark, dialTimeout, lookup)
-	} else {
-		allowed, err = validation.ResolveFilteredIPs(ctx, host, exemptNets, blockBenchmark, dialTimeout, lookup)
-	}
-	if err != nil {
-		return fmt.Errorf("SSRF protection: DNS resolution failed for %s: %w", host, err)
-	}
-	if len(allowed) == 0 {
-		return fmt.Errorf("SSRF protection: domain %s resolves only to blocked addresses", host)
-	}
-	return nil
+	return validation.ValidateResolvedHost(ctx, u.Hostname(), exemptNets, blockBenchmark, dialTimeout, lookup, cache, "SSRF protection", "SSRF protection")
 }
 
 func (pm *PoolManager) createTLSConfig() *tls.Config {
@@ -931,8 +913,8 @@ func (pm *PoolManager) GetTransport() *http.Transport {
 }
 
 // GetRoundTripper returns the RoundTripper requests should be sent through:
-// the per-proxy dispatcher when EnableProxyPoolHTTP2 is active, otherwise the
-// shared transport. The engine installs this as the http.Client's Transport.
+// the per-proxy dispatcher when EnableProxyPoolHTTP2 is active,
+// otherwise the shared transport. The engine installs this as the http.Client's Transport.
 func (pm *PoolManager) GetRoundTripper() http.RoundTripper {
 	if pm.proxyDispatcher != nil {
 		return pm.proxyDispatcher
@@ -955,9 +937,9 @@ func (pm *PoolManager) CloseIdleConnections() {
 }
 
 // NextProxyIndex advances the proxy pool's round-robin cursor once and returns
-// the resulting base index. The caller (retry engine) combines this with the
-// attempt number (base + attempt) to deterministically select a different proxy
-// per retry, while still rotating across sequential requests.
+// the resulting base index. The caller (retry engine) combines this with the attempt number
+// (base + attempt) to deterministically select a different proxy per retry,
+// while still rotating across sequential requests.
 // Returns (0, false) when no proxy pool is configured.
 func (pm *PoolManager) NextProxyIndex() (int, bool) {
 	if pm.proxyPool == nil {
@@ -969,8 +951,8 @@ func (pm *PoolManager) NextProxyIndex() (int, bool) {
 // HasProxy reports whether requests are routed through an explicitly
 // configured proxy — a manual ProxyURL or a proxy pool. System-proxy detection
 // is not covered because its selection is resolved dynamically per request.
-// The engine uses this to attach a ProxyRecorder only when a proxy may be
-// selected, keeping the direct-connection path allocation-free.
+// The engine uses this to attach a ProxyRecorder only when a proxy may be selected,
+// keeping the direct-connection path allocation-free.
 func (pm *PoolManager) HasProxy() bool {
 	return pm.proxyPool != nil || pm.config.ProxyURL != ""
 }
@@ -998,9 +980,9 @@ func (pm *PoolManager) GetMetrics() Metrics {
 	}
 }
 
-// Close releases the PoolManager's resources, including the DoH resolver and
-// the shared transport. It is safe to call multiple times; subsequent calls
-// are no-ops. Returns any error encountered while closing sub-components.
+// Close releases the PoolManager's resources, including the DoH resolver and the shared transport.
+// It is safe to call multiple times; subsequent calls are no-ops.
+// Returns any error encountered while closing sub-components.
 func (pm *PoolManager) Close() error {
 	if !pm.closed.CompareAndSwap(false, true) {
 		return nil

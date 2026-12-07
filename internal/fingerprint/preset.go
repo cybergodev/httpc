@@ -9,7 +9,7 @@ import (
 // an optional operating-system flavour. An empty OS means the desktop
 // default; "android" and "ios" select the mobile form factor.
 type profileSpec struct {
-	browser string // "chrome" (v155), "chrome152" / "firefox148" (retired pins), "firefox" (v158)
+	browser string // "chrome" (v155), "chrome152" / "firefox148" (retired pins), "firefox" (v158), "safari" (iOS only)
 	os      string // "", "windows", "macos", "linux", "android", "ios"
 }
 
@@ -65,11 +65,11 @@ var presets = map[string]profileSpec{
 	"ios-safari-latest": {browser: "safari", os: "ios"},
 }
 
-// ResolvePresetName normalizes a configured fingerprint value (short alias,
-// version-accurate name, or OS-suffixed name like "chrome", "chrome-152",
-// "chrome-windows") and reports whether the registry knows it. Matching is
-// case-insensitive with surrounding whitespace trimmed, mirroring the
-// tolerance the previous backend's resolver had for "Chrome" / " chrome ".
+// ResolvePresetName normalizes a configured fingerprint value
+// (short alias, version-accurate name, or OS-suffixed name like "chrome", "chrome-152", "chrome-windows")
+// and reports whether the registry knows it.
+// Matching is case-insensitive with surrounding whitespace trimmed,
+// so configured values like "Chrome" or " chrome " resolve correctly.
 func ResolvePresetName(v string) (string, bool) {
 	name := strings.ToLower(strings.TrimSpace(v))
 	if name == "" {
@@ -81,11 +81,10 @@ func ResolvePresetName(v string) (string, bool) {
 	return "", false
 }
 
-// PresetNames returns the sorted names of every registered preset. It is the
-// enumeration counterpart of ResolvePresetName: callers that must cover the
-// whole vocabulary (validation hints, debug tooling, coverage gates) iterate
-// this list instead of hard-coding names that silently drift as the registry
-// grows.
+// PresetNames returns the sorted names of every registered preset.
+// It is the enumeration counterpart of ResolvePresetName:
+// callers that must cover the whole vocabulary (validation hints, debug tooling, coverage gates)
+// iterate this list instead of hard-coding names that silently drift as the registry grows.
 func PresetNames() []string {
 	names := make([]string, 0, len(presets))
 	for name := range presets {

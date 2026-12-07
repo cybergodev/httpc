@@ -64,6 +64,8 @@ func validateInputString(input string, maxLen int, name string, additionalChecks
 }
 
 // ValidateCredential validates credentials for Basic Auth.
+// Returns an error if cred is empty, exceeds maxLen, contains control characters,
+// or — when checkColon is set — contains a colon.
 func ValidateCredential(cred string, maxLen int, checkColon bool, credType string) error {
 	return validateInputString(cred, maxLen, credType, func(r rune) error {
 		if checkColon && r == ':' {
@@ -74,6 +76,7 @@ func ValidateCredential(cred string, maxLen int, checkColon bool, credType strin
 }
 
 // ValidateToken validates bearer tokens according to RFC 6750.
+// Returns an error if token is empty, exceeds MaxTokenLen, or contains control characters or spaces.
 func ValidateToken(token string) error {
 	return validateInputString(token, MaxTokenLen, "token", func(r rune) error {
 		if r == ' ' {
@@ -84,6 +87,7 @@ func ValidateToken(token string) error {
 }
 
 // ValidateQueryKey validates query parameter keys.
+// Returns an error if key is empty, exceeds MaxKeyLen, contains control characters, or a reserved character (&, =, #, ?).
 func ValidateQueryKey(key string) error {
 	return validateInputString(key, MaxKeyLen, "query key", func(r rune) error {
 		if r == '&' || r == '=' || r == '#' || r == '?' {
@@ -96,6 +100,7 @@ func ValidateQueryKey(key string) error {
 // ValidateFieldName validates form field names and filenames.
 // It checks for dangerous characters and path traversal patterns to prevent
 // directory traversal attacks and injection vulnerabilities.
+// Returns an error if name contains path traversal or dangerous characters, or exceeds MaxFilenameLen.
 func ValidateFieldName(name string, fieldType string) error {
 	// Check for path traversal patterns before character validation
 	if strings.Contains(name, "..") || strings.ContainsAny(name, "/\\") {
@@ -110,18 +115,18 @@ func ValidateFieldName(name string, fieldType string) error {
 	})
 }
 
-// ValidateMultipartToken validates a token (form field name or filename) that
-// will be embedded in a Content-Disposition quoted-string at the multipart
-// encoding sink (engine request building). It rejects control characters —
-// the bytes that can break out of the quoted string and inject additional
-// MIME headers (CR/LF) or corrupt the part stream — plus excessive length.
+// ValidateMultipartToken validates a token (form field name or filename)
+// that will be embedded in a Content-Disposition quoted-string at the multipart encoding sink
+// (engine request building). It rejects control characters —
+// the bytes that can break out of the quoted string and inject additional MIME headers (CR/LF)
+// or corrupt the part stream — plus excessive length.
 //
-// Unlike ValidateFieldName (the stricter option-layer policy applied by
-// WithFile), characters such as '/', '&', or non-ASCII remain legal here:
-// they cannot escape a quoted-string parameter value because the encoder
-// backslash-escapes '"' and '\', and the multipart writer quotes every value.
-// Every path that encodes a *FormData must call this so the validation cannot
-// be bypassed by constructing FormData directly instead of via WithFile.
+// Unlike ValidateFieldName (the stricter option-layer policy applied by WithFile),
+// characters such as '/', '&', or non-ASCII remain legal here:
+// they cannot escape a quoted-string parameter value because the encoder backslash-escapes '"' and '\',
+// and the multipart writer quotes every value.
+// Every path that encodes a *FormData must call this:
+// the validation cannot be bypassed by constructing FormData directly instead of via WithFile.
 func ValidateMultipartToken(s, what string) error {
 	if len(s) > MaxFilenameLen {
 		return fmt.Errorf("%s too long (max %d)", what, MaxFilenameLen)
@@ -136,19 +141,17 @@ func ValidateMultipartToken(s, what string) error {
 
 // ValidateHeaderKeyValue validates HTTP header keys and values.
 //
-// Byte-level fast path: the generic validateInputString walks the key as
-// runes and calls a per-character closure, which costs ~35% of this
-// function's time (measured: 220ns → 138ns for a six-header request) on a
-// path that runs for every header of every validated request. The loop and
-// the value check below produce byte-identical results and error messages to
-// that generic form:
+// Byte-level fast path:
+// the generic validateInputString walks the key as runes and calls a per-character closure,
+// which costs ~35% of this function's time (measured: 220ns → 138ns for a six-header request)
+// on a path that runs for every header of every validated request.
+// The loop and the value check below produce byte-identical results and error messages to that generic form:
 //   - the empty/too-long checks mirror validateInputString's guards;
-//   - a byte >= 0x80 fails the ASCII-only header-key table, so any non-ASCII
-//     rune (whose UTF-8 lead byte is >= 0x80) is rejected, exactly like the
-//     generic per-rune form would;
-//   - bytes < 0x20 or == 0x7F are rejected first, so the table lookup only
-//     runs for printable ASCII (the table itself marks them invalid, so the
-//     ordering only affects which message is produced, not the outcome).
+//   - a byte >= 0x80 fails the ASCII-only header-key table, so any non-ASCII rune
+//     (whose UTF-8 lead byte is >= 0x80) is rejected, exactly like the generic per-rune form would;
+//   - bytes < 0x20 or == 0x7F are rejected first, so the table lookup only runs for printable ASCII
+//     (the table itself marks them invalid, so the ordering only affects which message is produced,
+//     not the outcome).
 func ValidateHeaderKeyValue(key, value string) error {
 	if key == "" {
 		return fmt.Errorf("header key cannot be empty")
@@ -260,8 +263,8 @@ func validateCookieValue(value string) error {
 	return nil
 }
 
-// ValidateCookie performs comprehensive validation of an HTTP cookie including
-// name, value, domain, and path attributes.
+// ValidateCookie validates an HTTP cookie's name, value, domain, and path attributes.
+// Returns an error if cookie is nil or a set attribute fails validation.
 func ValidateCookie(cookie *http.Cookie) error {
 	if cookie == nil {
 		return fmt.Errorf("cookie is nil")

@@ -11,6 +11,21 @@
 // A request that is not a net/http redirect hop (Response nil, or a synthetic
 // Response without Request) keeps the profile's first-hop values — corrected
 // only by the initiator derivation when the request declares one.
+//
+// Origin/Referer realism: on a redirect hop that CROSSES an origin, browsers
+// rewrite both headers the way the Fetch redirect rules dictate — Origin (when
+// the chain's first request carried one) becomes "null", and Referer is
+// recomputed under the previous response's Referrer-Policy (the browser
+// default strict-origin-when-cross-origin sends only the previous hop's
+// origin form). Same-origin hops and first hops keep their bytes untouched.
+// This mirrors what the sec-fetch-* corrections do for fetch metadata, and
+// removes the inconsistency a consistency probe could detect (an original
+// Origin riding next to a recomputed sec-fetch-site on a cross-origin 307
+// POST chain — a combination no real browser emits).
+//
+// Known residual: the https→http downgrade semantics of
+// no-referrer-when-downgrade are not modeled; net/http's own copier already
+// strips the Referer on such downgrades, which approximates the browser.
 
 package fingerprint
 
@@ -99,6 +114,21 @@ type redirectFacts struct {
 	// this hop keeps fetch/XHR header semantics even when the method was
 	// downgraded to GET by a 301/302/303.
 	fetchChain bool
+
+	// crossOrigin reports that this hop crosses an origin
+	// (!validation.SameOrigin(prevURL, req.URL)) — the only branch on which
+	// Origin/Referer may be rewritten. Same-origin hops never touch either
+	// header. Deliberately NOT derived from site: fetchSite collapses
+	// same-origin into a string shared with same-site classification.
+	crossOrigin bool
+
+	// prevURL is the previous hop's URL (nil on the first hop): the source
+	// for the recomputed Referer's origin form.
+	prevURL *url.URL
+
+	// policy is the nearest Referrer-Policy declared on the redirect chain
+	// behind this hop (the browser default when absent or all-unknown).
+	policy referrerPolicy
 }
 
 // redirectFactsFor inspects a wire request for redirect-hop corrections. It
@@ -114,6 +144,9 @@ func redirectFactsFor(req *http.Request) redirectFacts {
 
 	f.hop = true
 	f.site = fetchSite(req.Response.Request.URL, req.URL)
+	f.prevURL = req.Response.Request.URL
+	f.crossOrigin = !validation.SameOrigin(f.prevURL, req.URL)
+	f.policy = chainReferrerPolicy(req.Response)
 
 	first := req.Response.Request
 	for first.Response != nil && first.Response.Request != nil {
@@ -221,4 +254,108 @@ func registrableDomain(host string) string {
 		return strings.Join(labels[len(labels)-3:], ".")
 	}
 	return strings.Join(labels[len(labels)-2:], ".")
+}
+
+// referrerPolicy is the parsed Referrer-Policy token set a browser applies to
+// one redirect hop. The zero value is the browser default
+// (strict-origin-when-cross-origin); no-referrer-when-downgrade keeps its
+// legacy cross-origin behavior (full URL) rather than being folded into the
+// default — net/http's own https→http strip covers the downgrade corner.
+type referrerPolicy int
+
+const (
+	policyStrictOriginWhenCrossOrigin referrerPolicy = iota // browser default
+	policyNoReferrer
+	policyNoReferrerWhenDowngrade
+	policySameOrigin
+	policyOrigin
+	policyOriginWhenCrossOrigin
+	policyStrictOrigin
+	policyUnsafeURL
+)
+
+// referrerPolicyNames maps the Referrer-Policy tokens browsers recognize.
+var referrerPolicyNames = map[string]referrerPolicy{
+	"no-referrer":                     policyNoReferrer,
+	"no-referrer-when-downgrade":      policyNoReferrerWhenDowngrade,
+	"same-origin":                     policySameOrigin,
+	"origin":                          policyOrigin,
+	"origin-when-cross-origin":        policyOriginWhenCrossOrigin,
+	"strict-origin":                   policyStrictOrigin,
+	"strict-origin-when-cross-origin": policyStrictOriginWhenCrossOrigin,
+	"unsafe-url":                      policyUnsafeURL,
+}
+
+// parseReferrerPolicy applies the Fetch spec's parsing algorithm to a
+// Referrer-Policy header value: split on commas, keep the first recognized
+// token; absent or all-unknown values leave the browser default.
+func parseReferrerPolicy(value string) referrerPolicy {
+	for _, tok := range strings.Split(value, ",") {
+		if p, ok := referrerPolicyNames[strings.ToLower(strings.TrimSpace(tok))]; ok {
+			return p
+		}
+	}
+	return policyStrictOriginWhenCrossOrigin
+}
+
+// chainReferrerPolicy walks the redirect chain behind resp backward — nearest
+// response first — and returns the nearest declared Referrer-Policy: browsers
+// carry the last declared policy forward until a new response declares one,
+// so a response with no header lets the earlier one's policy stand.
+// The walk is bounded by the engine's redirect cap.
+func chainReferrerPolicy(resp *http.Response) referrerPolicy {
+	for resp != nil {
+		if resp.Header != nil {
+			if v := resp.Header.Get("Referrer-Policy"); v != "" {
+				return parseReferrerPolicy(v)
+			}
+		}
+		if resp.Request == nil {
+			return policyStrictOriginWhenCrossOrigin
+		}
+		resp = resp.Request.Response
+	}
+	return policyStrictOriginWhenCrossOrigin
+}
+
+// originFormFor renders u's origin the way a browser writes a cross-origin
+// Referer: scheme://host[:port], with userinfo and path/query/fragment
+// dropped. u.Host already omits an explicit default port.
+func originFormFor(u *url.URL) string {
+	if u == nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// applyOriginRefererOverrides applies the browser Fetch redirect semantics to
+// Origin and Referer after the profile pipeline, on the cross-origin branch
+// only. Same-origin hops and first hops keep their bytes untouched, and the
+// profile's empty Origin/Referer placeholders keep passing caller-set values
+// through. Origin: a cross-origin redirect of a request that carried Origin
+// makes it opaque ("null"); one without Origin never gains it. Referer: is
+// recomputed from the previous hop's URL under the previous response's
+// Referrer-Policy — origin form under the default
+// strict-origin-when-cross-origin (and the origin-family policies), deleted
+// under no-referrer and same-origin, full URL kept under unsafe-url and
+// no-referrer-when-downgrade. enabled=false
+// (Security.DisableRedirectOriginRefererRewrite) restores the byte-for-byte
+// inheritance of previous releases.
+func applyOriginRefererOverrides(dst *ehttp.Header, f redirectFacts, enabled bool) {
+	if !enabled || !f.hop || !f.crossOrigin || f.prevURL == nil {
+		return // first hop and same-origin hop: bytes untouched
+	}
+	if dst.Get("Origin") != "" {
+		dst.Set("Origin", "null")
+	}
+	switch f.policy {
+	case policyNoReferrer, policySameOrigin:
+		dst.Del("Referer")
+	case policyUnsafeURL, policyNoReferrerWhenDowngrade:
+		// keep the full URL net/http's redirect copier wrote
+	default:
+		if dst.Get("Referer") != "" {
+			dst.Set("Referer", originFormFor(f.prevURL))
+		}
+	}
 }

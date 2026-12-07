@@ -110,6 +110,22 @@ func TestCertificatePinnerChain_ZeroPinners(t *testing.T) {
 	}
 }
 
+// TestCertificatePinnerChain_NilEntry pins the nil-element skip: a chain with
+// nil pinners mixed in must skip them (a nil interface method call would
+// panic inside the TLS handshake) and still verify through the real pinner.
+func TestCertificatePinnerChain_NilEntry(t *testing.T) {
+	der, spki := selfSignedCertDER(t)
+	real, err := NewPublicKeyPinner(spki)
+	if err != nil {
+		t.Fatalf("NewPublicKeyPinner: %v", err)
+	}
+
+	chain := NewCertificatePinnerChain(nil, real, nil)
+	if err := chain.VerifyPeerCertificate([][]byte{der}, nil); err != nil {
+		t.Errorf("chain with nil entries rejected a pinned cert: %v", err)
+	}
+}
+
 // selfSignedCertDER generates a throwaway self-signed certificate and returns
 // its DER encoding plus the SPKI hash input (RawSubjectPublicKeyInfo) —
 // offline, deterministic, stdlib-only (ed25519 keys make generation fast).

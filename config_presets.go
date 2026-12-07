@@ -7,7 +7,6 @@ import (
 )
 
 // SecureConfig returns a configuration optimized for security-critical applications.
-// This config uses stricter timeouts, disables redirects, and has SSRF protection enabled.
 //
 // Key security features:
 //   - AllowPrivateIPs = false: Blocks connections to private/reserved IP addresses (SSRF protection)
@@ -16,15 +15,14 @@ import (
 //   - Stricter timeouts: Reduces window for slowloris attacks
 //   - Smaller response limits: Prevents memory exhaustion
 //   - Cookie jar with a Public Suffix List: Prevents cross-site cookie leakage
-//     (the only preset that links the PSL table — see the note below)
+//     (both cookie-enabled presets wire the PSL table; see the notes below).
 //
 // Use this preset when making requests to user-provided URLs or in security-sensitive contexts.
 //
-// Cookies: EnableCookies is true here with PublicSuffixList set to
-// golang.org/x/net/publicsuffix.List. The PSL lookup table adds to the binary
-// size of every program importing this package, which is why DefaultConfig
-// leaves it nil — SecureConfig is the opt-in that pays that cost for
-// suffix-scoped cookie isolation.
+// Cookies: EnableCookies is true with PublicSuffixList set to golang.org/x/net/publicsuffix.List,
+// so a compromised host cannot set cookies for sibling domains (Domain=com supercookies are rejected).
+// Both cookie-enabled presets (SecureConfig, PerformanceConfig) link the PSL table;
+// DefaultConfig leaves cookies off entirely.
 func SecureConfig() Config {
 	cfg := DefaultConfig()
 
@@ -35,8 +33,8 @@ func SecureConfig() Config {
 	cfg.Timeouts.ResponseHeader = 10 * time.Second // Transport-level defense-in-depth against slowloris
 	cfg.Timeouts.IdleConn = 30 * time.Second
 
-	// Connection - conservative limits; cookies guarded by the public suffix
-	// list so a compromised host cannot set cookies for sibling domains
+	// Connection - conservative limits; cookies guarded by the public suffix list,
+	// so a compromised host cannot set cookies for sibling domains.
 	cfg.Connection.MaxIdleConns = 20
 	cfg.Connection.MaxConnsPerHost = 5
 	cfg.Connection.EnableCookies = true
@@ -61,35 +59,32 @@ func SecureConfig() Config {
 	return cfg
 }
 
-// PerformanceConfig returns a configuration optimized for high-throughput scenarios.
-// This config uses larger connection pools, longer timeouts, while maintaining
-// essential security validations.
+// PerformanceConfig returns a configuration optimized for high-throughput scenarios:
+// larger connection pools, a tighter request deadline, and longer dial/TLS/idle windows,
+// with URL and header validation kept enabled.
+// To disable those validations in a trusted environment,
+// set cfg.Security.ValidateURL = false and cfg.Security.ValidateHeaders = false;
+// be aware of the security implications (injection attacks, SSRF).
 //
-// SECURITY NOTE: This configuration maintains URL and header validation for security.
-// If you need to disable these for maximum performance in a trusted environment,
-// manually set cfg.Security.ValidateURL = false and cfg.Security.ValidateHeaders = false, but be
-// aware of the security implications (injection attacks, SSRF).
-//
-// NOTE: EnableCookies is set to true with no PublicSuffixList (the PSL table
-// costs binary size and lookup time). For cookie isolation across suffixes,
-// either set cfg.Connection.PublicSuffixList = publicsuffix.List
-// (golang.org/x/net/publicsuffix) before calling New, or use SecureConfig(),
-// which wires it up out of the box.
+// NOTE: cookies are jar-guarded by the public suffix list (same as SecureConfig):
+// a compromised host cannot set cookies for sibling domains (Domain=com supercookies rejected).
 func PerformanceConfig() Config {
 	cfg := DefaultConfig()
 
-	// Timeouts - tight request deadline for fast fail; slightly longer
-	// dial/TLS/idle windows for busy pools
+	// Timeouts - tight request deadline for fast fail;
+	// slightly longer dial/TLS/idle windows for busy pools.
 	cfg.Timeouts.Request = 60 * time.Second
 	cfg.Timeouts.Dial = 15 * time.Second
 	cfg.Timeouts.TLSHandshake = 15 * time.Second
 	cfg.Timeouts.ResponseHeader = 0 // Use Request timeout (60s) as sole control
 	cfg.Timeouts.IdleConn = 120 * time.Second
 
-	// Connection - larger pools for throughput
+	// Connection - larger pools for throughput; cookies guarded by the public
+	// suffix list, so jar reuse across hosts cannot leak sibling-domain cookies.
 	cfg.Connection.MaxIdleConns = 100
 	cfg.Connection.MaxConnsPerHost = 20
 	cfg.Connection.EnableCookies = true
+	cfg.Connection.PublicSuffixList = publicsuffix.List
 
 	// Security - maintain essential validation for security
 	cfg.Security.MaxResponseBodySize = 50 * 1024 * 1024 // 50MB
@@ -105,12 +100,10 @@ func PerformanceConfig() Config {
 	return cfg
 }
 
-// TestingConfig returns a configuration optimized for testing environments.
-// WARNING: This config disables security features and should NEVER be used in production.
-// Use this ONLY for local development and testing with localhost/private networks.
-//
-// SECURITY: This function will log a warning if called outside of a test environment.
-// For production, use SecureConfig() or DefaultConfig() instead.
+// TestingConfig returns a configuration for local testing:
+// TLS verification, SSRF protection, and URL/header validation are all disabled.
+// Never use it in production; use SecureConfig() or DefaultConfig() there instead.
+// A warning is logged when this is called outside a test environment.
 func TestingConfig() Config {
 	// Security warning for non-test environments
 	warnTestingConfigInProduction()
@@ -123,11 +116,14 @@ func TestingConfig() Config {
 	cfg.Timeouts.ResponseHeader = 0 // Use Request timeout as sole control
 	cfg.Timeouts.IdleConn = 30 * time.Second
 
-	// Connection - minimal for testing
+	// Connection - minimal for testing; the jar still gets the PSL guard:
+	// it costs nothing (the table is linked for the other presets anyway)
+	// and keeps test servers' Domain=com cookies out of sibling hosts.
 	cfg.Connection.MaxIdleConns = 10
 	cfg.Connection.MaxConnsPerHost = 5
 	cfg.Connection.EnableHTTP2 = false
 	cfg.Connection.EnableCookies = true
+	cfg.Connection.PublicSuffixList = publicsuffix.List
 
 	// Security - DISABLED for testing only
 	cfg.Security.InsecureSkipVerify = true
@@ -146,8 +142,8 @@ func TestingConfig() Config {
 	return cfg
 }
 
-// MinimalConfig returns a lightweight configuration for simple, one-off
-// requests: retries disabled, redirects disabled, a small connection pool,
+// MinimalConfig returns a lightweight configuration for simple one-off requests:
+// retries disabled, redirects disabled, a small connection pool,
 // and a 1 MB response body limit. Security validation stays enabled.
 func MinimalConfig() Config {
 	cfg := DefaultConfig()

@@ -254,6 +254,7 @@ result, err := client.Download(context.Background(), url, opts)
 - `Checksum` (string) - Expected hex-encoded checksum for integrity verification (optional)
 - `ChecksumAlgorithm` (ChecksumAlgorithm) - Hash algorithm for verification (default: `httpc.ChecksumSHA256`)
 - `ProgressCallback` (func) - Progress tracking callback (optional)
+- `ErrorBodyPreview` (bool) - Echo the server's error body (first 200 chars) in "unexpected status code" errors on 4xx/5xx (default: **false** — the body is server-controlled and can echo credentials; opt in when a gateway describes failures in the body)
 
 **DownloadResult Fields:**
 - `FilePath` (string) - Path where the file was saved

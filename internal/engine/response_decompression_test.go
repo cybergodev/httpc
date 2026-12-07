@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -190,56 +191,11 @@ func TestResponseProcessor_Decompression(t *testing.T) {
 			var bodyReader io.Reader
 			bodyReader = strings.NewReader(tt.content)
 
-			// Compress content if encoding requires it
-			switch tt.encoding {
-			case "gzip", " gzip ":
-				var buf bytes.Buffer
-				gzipWriter := gzip.NewWriter(&buf)
-				_, err := gzipWriter.Write([]byte(tt.content))
-				if err != nil {
-					t.Fatalf("Failed to write gzip data: %v", err)
-				}
-				if err := gzipWriter.Close(); err != nil {
-					t.Fatalf("Failed to close gzip writer: %v", err)
-				}
-				bodyReader = &buf
-			case "deflate":
-				var buf bytes.Buffer
-				deflateWriter, err := flate.NewWriter(&buf, flate.DefaultCompression)
-				if err != nil {
-					t.Fatalf("Failed to create deflate writer: %v", err)
-				}
-				_, err = deflateWriter.Write([]byte(tt.content))
-				if err != nil {
-					t.Fatalf("Failed to write deflate data: %v", err)
-				}
-				if err := deflateWriter.Close(); err != nil {
-					t.Fatalf("Failed to close deflate writer: %v", err)
-				}
-				bodyReader = &buf
-			case "br":
-				var buf bytes.Buffer
-				brotliWriter := brotli.NewWriter(&buf)
-				if _, err := brotliWriter.Write([]byte(tt.content)); err != nil {
-					t.Fatalf("Failed to write brotli data: %v", err)
-				}
-				if err := brotliWriter.Close(); err != nil {
-					t.Fatalf("Failed to close brotli writer: %v", err)
-				}
-				bodyReader = &buf
-			case "zstd":
-				var buf bytes.Buffer
-				zstdWriter, err := zstd.NewWriter(&buf)
-				if err != nil {
-					t.Fatalf("Failed to create zstd writer: %v", err)
-				}
-				if _, err := zstdWriter.Write([]byte(tt.content)); err != nil {
-					t.Fatalf("Failed to write zstd data: %v", err)
-				}
-				if err := zstdWriter.Close(); err != nil {
-					t.Fatalf("Failed to close zstd writer: %v", err)
-				}
-				bodyReader = &buf
+			// Compress the payload per the encoding ("" and "identity" stay
+			// uncompressed; padded header values trim to their token).
+			if enc := strings.TrimSpace(tt.encoding); slices.Contains(
+				[]string{"gzip", "deflate", "br", "zstd"}, enc) {
+				bodyReader = bytes.NewReader(compressBody(t, enc, []byte(tt.content)))
 			}
 
 			headers := http.Header{
@@ -358,16 +314,6 @@ func TestResponseProcessor_DecompressionWithSizeLimit(t *testing.T) {
 	// Create data that will exceed limit after decompression
 	largeData := strings.Repeat("A", 200) // 200 bytes uncompressed
 
-	var buf bytes.Buffer
-	gzipWriter := gzip.NewWriter(&buf)
-	_, err := gzipWriter.Write([]byte(largeData))
-	if err != nil {
-		t.Fatalf("Failed to write gzip data: %v", err)
-	}
-	if err := gzipWriter.Close(); err != nil {
-		t.Fatalf("Failed to close gzip writer: %v", err)
-	}
-
 	httpResponse := &http.Response{
 		StatusCode: 200,
 		Status:     "200 OK",
@@ -375,11 +321,11 @@ func TestResponseProcessor_DecompressionWithSizeLimit(t *testing.T) {
 			"Content-Type":     []string{"text/plain"},
 			"Content-Encoding": []string{"gzip"},
 		},
-		Body:    io.NopCloser(&buf),
+		Body:    io.NopCloser(bytes.NewReader(compressBody(t, "gzip", []byte(largeData)))),
 		Request: &http.Request{},
 	}
 
-	_, err = processor.Process(httpResponse)
+	_, err := processor.Process(httpResponse)
 	if err == nil {
 		t.Error("Expected error for decompressed data exceeding limit, got nil")
 	}
@@ -397,19 +343,6 @@ func TestResponseProcessor_DecompressionWithSizeLimit(t *testing.T) {
 // MaxDecompressedBodySize bytes is accepted, one byte over is rejected with
 // the DISTINCT zip-bomb message (not the plain identity-limit wording).
 func TestResponseProcessor_DecompressedBodySizeExactBoundary(t *testing.T) {
-	gzipBytes := func(t *testing.T, n int) []byte {
-		t.Helper()
-		var buf bytes.Buffer
-		gw := gzip.NewWriter(&buf)
-		if _, err := gw.Write(bytes.Repeat([]byte("A"), n)); err != nil {
-			t.Fatalf("seed gzip writer: %v", err)
-		}
-		if err := gw.Close(); err != nil {
-			t.Fatalf("close gzip writer: %v", err)
-		}
-		return buf.Bytes()
-	}
-
 	tests := []struct {
 		name    string
 		size    int
@@ -431,7 +364,7 @@ func TestResponseProcessor_DecompressedBodySizeExactBoundary(t *testing.T) {
 			httpResponse := &http.Response{
 				StatusCode: 200,
 				Header:     http.Header{"Content-Encoding": []string{"gzip"}},
-				Body:       io.NopCloser(bytes.NewReader(gzipBytes(t, tt.size))),
+				Body:       io.NopCloser(bytes.NewReader(compressBody(t, "gzip", bytes.Repeat([]byte("A"), tt.size)))),
 				Request:    &http.Request{Method: "GET"},
 			}
 
@@ -478,25 +411,6 @@ func TestResponseProcessor_CaseInsensitiveEncoding(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			var writer io.WriteCloser
-
-			// Create appropriate compressor based on encoding type
-			if strings.ToLower(tt.encoding) == "gzip" {
-				writer = gzip.NewWriter(&buf)
-			} else {
-				w, _ := flate.NewWriter(&buf, flate.DefaultCompression)
-				writer = w
-			}
-
-			_, err := writer.Write([]byte(originalData))
-			if err != nil {
-				t.Fatalf("Failed to write compressed data: %v", err)
-			}
-			if err := writer.Close(); err != nil {
-				t.Fatalf("Failed to close writer: %v", err)
-			}
-
 			httpResponse := &http.Response{
 				StatusCode: 200,
 				Status:     "200 OK",
@@ -504,7 +418,7 @@ func TestResponseProcessor_CaseInsensitiveEncoding(t *testing.T) {
 					"Content-Type":     []string{"text/plain"},
 					"Content-Encoding": []string{tt.encoding},
 				},
-				Body:    io.NopCloser(&buf),
+				Body:    io.NopCloser(bytes.NewReader(compressBody(t, strings.ToLower(tt.encoding), []byte(originalData)))),
 				Request: &http.Request{},
 			}
 
@@ -808,16 +722,9 @@ func TestGzipReaderPoolNewUsable(t *testing.T) {
 		t.Fatalf("gzipReaderPool.New must return a non-nil *gzip.Reader, got %T (%v)", raw, raw)
 	}
 
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	if _, err := gw.Write([]byte("pool reuse payload")); err != nil {
-		t.Fatalf("seed gzip data: %v", err)
-	}
-	if err := gw.Close(); err != nil {
-		t.Fatalf("close seed writer: %v", err)
-	}
+	wire := compressBody(t, "gzip", []byte("pool reuse payload"))
 
-	if err := raw.Reset(bytes.NewReader(buf.Bytes())); err != nil {
+	if err := raw.Reset(bytes.NewReader(wire)); err != nil {
 		t.Fatalf("Reset on a pool-fresh reader must succeed on valid gzip data: %v", err)
 	}
 	body, err := io.ReadAll(raw)
@@ -869,12 +776,9 @@ func TestCreateDecompressor_FlateNonResetter(t *testing.T) {
 
 	// When createDecompressor gets this non-Resetter, it should fall through
 	// to creating a new flate.NewReader
-	var buf bytes.Buffer
-	fw, _ := flate.NewWriter(&buf, flate.DefaultCompression)
-	_, _ = fw.Write([]byte("flate test"))
-	_ = fw.Close()
+	wire := compressBody(t, "deflate", []byte("flate test"))
 
-	decompressor, err := processor.createDecompressor(bufio.NewReader(bytes.NewReader(buf.Bytes())), "deflate")
+	decompressor, err := processor.createDecompressor(bufio.NewReader(bytes.NewReader(wire)), "deflate")
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -899,12 +803,9 @@ func TestCreateDecompressor_GzipDirectNewReader(t *testing.T) {
 	config := &Config{Timeout: 30 * time.Second}
 	processor := newResponseProcessor(config)
 
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	_, _ = gw.Write([]byte("direct gzip"))
-	_ = gw.Close()
+	wire := compressBody(t, "gzip", []byte("direct gzip"))
 
-	decompressor, err := processor.createDecompressor(bufio.NewReader(bytes.NewReader(buf.Bytes())), "gzip")
+	decompressor, err := processor.createDecompressor(bufio.NewReader(bytes.NewReader(wire)), "gzip")
 	if err != nil {
 		t.Fatalf("Unexpected error: %v", err)
 	}
@@ -926,32 +827,6 @@ func TestCreateDecompressor_GzipDirectNewReader(t *testing.T) {
 // which the ordinary end-to-end decompression tests only reach when the pool
 // happens to be warm.
 func TestCreateDecompressor_PooledResetPaths(t *testing.T) {
-	gzipWire := func(t *testing.T, payload string) []byte {
-		t.Helper()
-		var buf bytes.Buffer
-		gw := gzip.NewWriter(&buf)
-		if _, err := gw.Write([]byte(payload)); err != nil {
-			t.Fatalf("seed gzip writer: %v", err)
-		}
-		if err := gw.Close(); err != nil {
-			t.Fatalf("close gzip writer: %v", err)
-		}
-		return buf.Bytes()
-	}
-
-	flateWire := func(t *testing.T, payload string) []byte {
-		t.Helper()
-		var buf bytes.Buffer
-		fw, _ := flate.NewWriter(&buf, flate.DefaultCompression)
-		if _, err := fw.Write([]byte(payload)); err != nil {
-			t.Fatalf("seed flate writer: %v", err)
-		}
-		if err := fw.Close(); err != nil {
-			t.Fatalf("close flate writer: %v", err)
-		}
-		return buf.Bytes()
-	}
-
 	config := &Config{Timeout: 30 * time.Second}
 	processor := newResponseProcessor(config)
 
@@ -959,7 +834,7 @@ func TestCreateDecompressor_PooledResetPaths(t *testing.T) {
 		clearResponsePools() // Get() now deterministically returns the pool-New reader
 
 		decompressor, err := processor.createDecompressor(
-			bufio.NewReader(bytes.NewReader(gzipWire(t, "pooled gzip payload"))), "gzip")
+			bufio.NewReader(bytes.NewReader(compressBody(t, "gzip", []byte("pooled gzip payload")))), "gzip")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -993,7 +868,7 @@ func TestCreateDecompressor_PooledResetPaths(t *testing.T) {
 		clearResponsePools()
 
 		decompressor, err := processor.createDecompressor(
-			bufio.NewReader(bytes.NewReader(flateWire(t, "pooled flate payload"))), "deflate")
+			bufio.NewReader(bytes.NewReader(compressBody(t, "deflate", []byte("pooled flate payload")))), "deflate")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1018,7 +893,7 @@ func TestCreateDecompressor_PooledResetPaths(t *testing.T) {
 		flateReaderPool = sync.Pool{New: func() any { return fake }}
 		defer clearResponsePools()
 
-		wire := flateWire(t, "fallback flate payload")
+		wire := compressBody(t, "deflate", []byte("fallback flate payload"))
 
 		decompressor, err := processor.createDecompressor(bufio.NewReader(bytes.NewReader(wire)), "deflate")
 		if err != nil {
@@ -1150,15 +1025,7 @@ func TestResponseProcessor_CompressedDeclaredLengthNotCappedByDecompressedLimit(
 	// for this construct) while the inflated size (200) stays within it.
 	largeData := strings.Repeat("A", 200)
 
-	var buf bytes.Buffer
-	gzipWriter := gzip.NewWriter(&buf)
-	if _, err := gzipWriter.Write([]byte(largeData)); err != nil {
-		t.Fatalf("Failed to write gzip data: %v", err)
-	}
-	if err := gzipWriter.Close(); err != nil {
-		t.Fatalf("Failed to close gzip writer: %v", err)
-	}
-	compressed := append([]byte(nil), buf.Bytes()...) // stable copy for the body
+	compressed := append([]byte(nil), compressBody(t, "gzip", []byte(largeData))...) // stable copy for the body
 
 	config := &Config{
 		Timeout:                 30 * time.Second,

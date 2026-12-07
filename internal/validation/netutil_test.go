@@ -1204,3 +1204,66 @@ func TestIsPrivateOrReservedIP_BlockBenchmarkMode(t *testing.T) {
 		}
 	})
 }
+
+// TestValidateResolvedHost pins the shared proxied-target sequence directly:
+// fold, empty-host, IP-literal fast path, cached-or-fresh resolve-filter, and
+// the exact per-stage/policy prefix placement the two call sites
+// (connection.validateProxiedTarget, fingerprint.preflightSSRF) rely on to
+// keep their established error wording.
+func TestValidateResolvedHost(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty host uses the stage prefix", func(t *testing.T) {
+		err := ValidateResolvedHost(ctx, "", nil, false, 0, nil, nil, "POL", "STAGE")
+		if err == nil || err.Error() != "STAGE: empty request host" {
+			t.Errorf("err = %v, want staged empty-host message", err)
+		}
+	})
+
+	t.Run("IDN host folds before the literal fast path", func(t *testing.T) {
+		if err := ValidateResolvedHost(ctx, "10.0.0.8", nil, false, 0, nil, nil, "POL", "STAGE"); err == nil {
+			t.Error("private literal must be rejected without DNS")
+		} else if err.Error() != "POL: blocked IP address" {
+			t.Errorf("err = %v, want policy-prefixed literal message", err)
+		}
+		// A Unicode host must fold to punycode before resolution, not fail as raw.
+		lookup := stubLookup("93.184.216.34")
+		if err := ValidateResolvedHost(ctx, "münchen.example", nil, false, 0, lookup, nil, "POL", "STAGE"); err != nil {
+			t.Errorf("IDN host: %v", err)
+		}
+	})
+
+	t.Run("public literal passes without DNS", func(t *testing.T) {
+		// lookup fails the test if consulted: the literal path must not resolve.
+		fail := func(context.Context, string) ([]net.IPAddr, error) {
+			t.Error("literal fast path must not consult DNS")
+			return nil, nil
+		}
+		if err := ValidateResolvedHost(ctx, "93.184.216.34", nil, false, 0, fail, nil, "POL", "STAGE"); err != nil {
+			t.Errorf("public literal: %v", err)
+		}
+	})
+
+	t.Run("DNS failure uses the stage prefix", func(t *testing.T) {
+		lookup := func(context.Context, string) ([]net.IPAddr, error) {
+			return nil, &net.DNSError{Err: "no such host", Name: "nx.example"}
+		}
+		err := ValidateResolvedHost(ctx, "nx.example", nil, false, 0, lookup, nil, "POL", "STAGE")
+		if err == nil || !strings.Contains(err.Error(), "STAGE: DNS resolution failed for nx.example") {
+			t.Errorf("err = %v, want staged DNS-failure message", err)
+		}
+	})
+
+	t.Run("all-blocked resolution uses the policy prefix", func(t *testing.T) {
+		err := ValidateResolvedHost(ctx, "blocked.example", nil, false, 0, stubLookup("10.0.0.8"), nil, "POL", "STAGE")
+		if err == nil || err.Error() != "POL: domain blocked.example resolves only to blocked addresses" {
+			t.Errorf("err = %v, want policy-prefixed all-blocked message", err)
+		}
+	})
+
+	t.Run("mixed records pass with the allowed set", func(t *testing.T) {
+		if err := ValidateResolvedHost(ctx, "mixed.example", nil, false, 0, stubLookup("10.0.0.8", "93.184.216.34"), nil, "POL", "STAGE"); err != nil {
+			t.Errorf("mixed records: %v", err)
+		}
+	})
+}

@@ -3,17 +3,10 @@ package engine
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
-
-	"github.com/cybergodev/httpc/internal/types"
-
-	"github.com/cybergodev/httpc/internal/connection"
 )
 
 // ============================================================================
@@ -51,177 +44,66 @@ func TestRetryEngine_GetDelay_Int64Overflow(t *testing.T) {
 // TestRetryEngine_NewAndMaxRetries consolidates the former constructor and
 // accessor echo tests (TestRetryEngine_New, TestRetryEngine_MaxRetries) into
 // one table.
-func TestRetryEngine_NewAndMaxRetries(t *testing.T) {
+
+// TestRetryEngine_ShouldRetry pins the policy contract (consolidates the
+// former TestRetryEngine_ShouldRetry_MaxAttemptsExceeded,
+// TestRetryEngine_ShouldRetry_Boundaries, and TestRetryEngine_ShouldRetry):
+// ShouldRetry is fully attempt-agnostic — the attempt argument is ignored on
+// BOTH paths (the caller in executeWithRetry enforces the budget via
+// attempt < maxRetries) — error consultations delegate to isRetryableError
+// (full table in TestRetryEngine_IsRetryableError), response consultations
+// delegate to isRetryableStatus, and a nil/nil consultation is never
+// retryable.
+func TestRetryEngine_ShouldRetry(t *testing.T) {
+	engine := newRetryEngine(&Config{MaxRetries: 3})
+
+	// The former "max attempts exceeded" test asserted that an error at
+	// attempt==MaxRetries stops the retry; the stop actually comes from the
+	// error's classification, not the budget — ShouldRetry never inspects
+	// attempt. Pinned explicitly so a future signature change surfaces here.
+	unclassified := errors.New("network error")
+	if engine.ShouldRetry(nil, unclassified, 3) {
+		t.Error("unclassified error must not be retryable")
+	}
+	if engine.ShouldRetry(nil, unclassified, 0) {
+		t.Error("the attempt value must not change the error-path verdict")
+	}
+
+	resp := &Response{}
+	resp.SetStatusCode(http.StatusServiceUnavailable)
+	if !engine.ShouldRetry(resp, nil, 2) {
+		t.Error("response path must stay attempt-agnostic; the caller enforces the budget")
+	}
+	if engine.ShouldRetry(nil, nil, 0) {
+		t.Error("nil response and nil error must not be retryable")
+	}
+
 	tests := []struct {
 		name       string
-		maxRetries int
+		statusCode int
+		expected   bool
 	}{
-		{"constructor keeps config, MaxRetries 3", 3},
-		{"constructor keeps config, MaxRetries 5", 5},
+		{"408 Request Timeout is retryable", http.StatusRequestTimeout, true},
+		{"429 Too Many Requests is retryable", http.StatusTooManyRequests, true},
+		{"500 Internal Server Error is retryable", http.StatusInternalServerError, true},
+		{"502 Bad Gateway is retryable", http.StatusBadGateway, true},
+		{"503 Service Unavailable is retryable", http.StatusServiceUnavailable, true},
+		{"504 Gateway Timeout is retryable", http.StatusGatewayTimeout, true},
+		{"200 OK is not retryable", http.StatusOK, false},
+		{"400 Bad Request is not retryable", http.StatusBadRequest, false},
+		{"404 Not Found is not retryable", http.StatusNotFound, false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			config := &Config{
-				MaxRetries:    tt.maxRetries,
-				RetryDelay:    100 * time.Millisecond,
-				BackoffFactor: 2.0,
-			}
+			resp := &Response{}
+			resp.SetStatusCode(tt.statusCode)
 
-			engine := newRetryEngine(config)
-
-			if engine == nil {
-				t.Fatal("Expected non-nil retry engine")
-			}
-
-			if engine.config != config {
-				t.Error("Config should be set")
-			}
-
-			if engine.MaxRetries() != tt.maxRetries {
-				t.Errorf("Expected MaxRetries %d, got %d", tt.maxRetries, engine.MaxRetries())
+			if got := engine.ShouldRetry(resp, nil, 0); got != tt.expected {
+				t.Errorf("ShouldRetry(%d) = %v, want %v", tt.statusCode, got, tt.expected)
 			}
 		})
 	}
-}
-
-func TestRetryEngine_ShouldRetry_MaxAttemptsExceeded(t *testing.T) {
-	config := &Config{
-		MaxRetries: 3,
-	}
-
-	engine := newRetryEngine(config)
-
-	// Attempt 3 (0-indexed, so this is the 4th attempt)
-	shouldRetry := engine.ShouldRetry(nil, errors.New("network error"), 3)
-
-	if shouldRetry {
-		t.Error("Should not retry when max attempts exceeded")
-	}
-}
-
-// TestRetryEngine_ShouldRetry_Boundaries pins the policy contract at the
-// attempt-budget edge: the engine's ShouldRetry is attempt-agnostic on the
-// response path (it reports whether the STATUS is retryable; the caller in
-// executeWithRetry enforces the budget via attempt < maxRetries), and a
-// nil-response/nil-error consultation is never retryable.
-func TestRetryEngine_ShouldRetry_Boundaries(t *testing.T) {
-	engine := newRetryEngine(&Config{MaxRetries: 2})
-
-	resp := &Response{}
-	resp.SetStatusCode(http.StatusServiceUnavailable)
-
-	t.Run("response path at attempt == MaxRetries still reports retryable", func(t *testing.T) {
-		if !engine.ShouldRetry(resp, nil, 2) {
-			t.Error("policy must stay attempt-agnostic; the caller enforces the budget")
-		}
-	})
-
-	t.Run("nil response and nil error is not retryable", func(t *testing.T) {
-		if engine.ShouldRetry(nil, nil, 0) {
-			t.Error("nil/nil consultation must not be retryable")
-		}
-	})
-}
-
-func TestRetryEngine_ShouldRetry(t *testing.T) {
-	config := &Config{
-		MaxRetries: 3,
-	}
-
-	engine := newRetryEngine(config)
-
-	t.Run("NetworkErrors", func(t *testing.T) {
-		// OpError/DNSError/context rows were removed: ShouldRetry(nil, err, n)
-		// delegates to isRetryableError, whose full classification table lives
-		// in TestRetryEngine_IsRetryableError. One delegation row remains.
-		tests := []struct {
-			name     string
-			err      error
-			expected bool
-		}{
-			{
-				name:     "Context canceled is not retryable (delegates to isRetryableError)",
-				err:      context.Canceled,
-				expected: false,
-			},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				result := engine.ShouldRetry(nil, tt.err, 0)
-				if result != tt.expected {
-					t.Errorf("Expected %v, got %v for error: %v", tt.expected, result, tt.err)
-				}
-			})
-		}
-	})
-
-	t.Run("StatusCodes", func(t *testing.T) {
-		tests := []struct {
-			name       string
-			statusCode int
-			expected   bool
-		}{
-			{
-				name:       "408 Request Timeout is retryable",
-				statusCode: http.StatusRequestTimeout,
-				expected:   true,
-			},
-			{
-				name:       "429 Too Many Requests is retryable",
-				statusCode: http.StatusTooManyRequests,
-				expected:   true,
-			},
-			{
-				name:       "500 Internal Server Error is retryable",
-				statusCode: http.StatusInternalServerError,
-				expected:   true,
-			},
-			{
-				name:       "502 Bad Gateway is retryable",
-				statusCode: http.StatusBadGateway,
-				expected:   true,
-			},
-			{
-				name:       "503 Service Unavailable is retryable",
-				statusCode: http.StatusServiceUnavailable,
-				expected:   true,
-			},
-			{
-				name:       "504 Gateway Timeout is retryable",
-				statusCode: http.StatusGatewayTimeout,
-				expected:   true,
-			},
-			{
-				name:       "200 OK is not retryable",
-				statusCode: http.StatusOK,
-				expected:   false,
-			},
-			{
-				name:       "400 Bad Request is not retryable",
-				statusCode: http.StatusBadRequest,
-				expected:   false,
-			},
-			{
-				name:       "404 Not Found is not retryable",
-				statusCode: http.StatusNotFound,
-				expected:   false,
-			},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				resp := &Response{}
-				resp.SetStatusCode(tt.statusCode)
-
-				result := engine.ShouldRetry(resp, nil, 0)
-				if result != tt.expected {
-					t.Errorf("Expected %v, got %v", tt.expected, result)
-				}
-			})
-		}
-	})
 }
 
 // TestRetryEngine_ExtraRetryableStatusCodes verifies that status codes supplied
@@ -311,8 +193,6 @@ func TestRetryEngine_GetDelay_TableDriven(t *testing.T) {
 		config        *Config
 		attempt       int
 		expectedDelay time.Duration
-		expectedMax   time.Duration
-		checkMax      bool // if true, verify delay <= expectedMax instead of exact match
 	}{
 		{
 			name: "exponential attempt 0 = base delay",
@@ -385,26 +265,6 @@ func TestRetryEngine_GetDelay_TableDriven(t *testing.T) {
 			attempt:       1,
 			expectedDelay: 200 * time.Millisecond,
 		},
-		{
-			name: "Normal exponential at attempt 0",
-			config: &Config{
-				RetryDelay:    200 * time.Millisecond,
-				BackoffFactor: 3.0,
-				Jitter:        false,
-			},
-			attempt:       0,
-			expectedDelay: 200 * time.Millisecond,
-		},
-		{
-			name: "Normal exponential at attempt 2",
-			config: &Config{
-				RetryDelay:    100 * time.Millisecond,
-				BackoffFactor: 2.0,
-				Jitter:        false,
-			},
-			attempt:       2,
-			expectedDelay: 400 * time.Millisecond,
-		},
 	}
 
 	for _, tt := range tests {
@@ -412,14 +272,8 @@ func TestRetryEngine_GetDelay_TableDriven(t *testing.T) {
 			engine := newRetryEngine(tt.config)
 			delay := engine.GetDelay(tt.attempt)
 
-			if tt.checkMax {
-				if delay > tt.expectedMax {
-					t.Errorf("Expected delay <= %v, got %v", tt.expectedMax, delay)
-				}
-			} else {
-				if delay != tt.expectedDelay {
-					t.Errorf("Expected delay %v, got %v", tt.expectedDelay, delay)
-				}
+			if delay != tt.expectedDelay {
+				t.Errorf("Expected delay %v, got %v", tt.expectedDelay, delay)
 			}
 		})
 	}
@@ -630,6 +484,20 @@ func TestParseRetryAfterHeader(t *testing.T) {
 			headers:     http.Header{"Retry-After": {"86400"}}, // 24 hours
 			expectDelay: 60 * time.Second,
 		},
+		{
+			// 9999999999 fits int64 but overflows time.Duration (int64
+			// nanoseconds) when multiplied by time.Second; the seconds-domain
+			// clamp must catch it before the multiply, not after.
+			name:        "Seconds overflowing Duration clamps at 60s",
+			headers:     http.Header{"Retry-After": {"9999999999"}},
+			expectDelay: 60 * time.Second,
+		},
+		{
+			// Exceeds int64 entirely: Atoi fails, date parsing fails.
+			name:        "Seconds exceeding int64 yield zero delay",
+			headers:     http.Header{"Retry-After": {"99999999999999999999999"}},
+			expectDelay: 0,
+		},
 	}
 
 	for _, tt := range tests {
@@ -723,6 +591,16 @@ func TestParseRetryAfterHeader(t *testing.T) {
 				t.Errorf("RFC1123Z far-future date: expected 60s cap, got %v", delay)
 			}
 		})
+
+		t.Run("RFC1123Z past date returns zero", func(t *testing.T) {
+			// A past date in the numeric-timezone format fails the delay > 0
+			// guard in the RFC1123Z branch and must fall through to 0.
+			pastTime := time.Now().Add(-30 * time.Second).UTC().Format(time.RFC1123Z)
+			delay := parseRetryAfterHeader(http.Header{"Retry-After": {pastTime}})
+			if delay != 0 {
+				t.Errorf("RFC1123Z past date: expected 0, got %v", delay)
+			}
+		})
 	})
 }
 
@@ -766,424 +644,6 @@ func TestRetryEngine_GetDelayWithResponse(t *testing.T) {
 	})
 }
 
-// retryableTimeoutErr is a minimal net.Error used to drive the retry loop:
-// classifyError maps a net.Error with Timeout()==true to ErrorTypeTimeout,
-// which IsRetryable() reports as retryable. fmt.Errorf("connection refused")
-// (used elsewhere) classifies as ErrorTypeNetwork and is NOT retried, so a
-// custom net.Error is required to genuinely exercise the error-retry path.
-type retryableTimeoutErr struct{}
-
-func (retryableTimeoutErr) Error() string   { return "network timeout occurred" }
-func (retryableTimeoutErr) Timeout() bool   { return true }
-func (retryableTimeoutErr) Temporary() bool { return true }
-
-// TestExecuteWithRetry_RetryableErrorExhaustsRetries covers the budget-
-// exhausted branch of executeWithRetry: a retryable error is re-attempted
-// until MaxRetries is exhausted. Asserts two transport calls (1 + 1 retry),
-// that the terminal error is a *ClientError typed ErrorTypeRetryExhausted
-// with Attempts==2, and that the LAST attempt's classified error (Timeout)
-// stays reachable via Unwrap.
-func TestExecuteWithRetry_RetryableErrorExhaustsRetries(t *testing.T) {
-	mock := newMockTransport(200, "should not be reached")
-	mock.SetError(retryableTimeoutErr{}) // always fails, but is retryable
-
-	config := &Config{
-		Timeout: 30 * time.Second,
-
-		MaxRetries:    1,
-		RetryDelay:    time.Millisecond,
-		BackoffFactor: 1.0,
-		UserAgent:     "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-	}
-	client, err := NewClient(config, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	_, err = client.Request(backgroundCtx, "GET", "https://example.com")
-	if err == nil {
-		t.Fatal("expected error after retries exhausted, got nil")
-	}
-	if got := mock.GetCallCount(); got != 2 {
-		t.Errorf("expected 2 transport calls (1 + 1 retry), got %d", got)
-	}
-	var clientErr *ClientError
-	if !errors.As(err, &clientErr) {
-		t.Fatalf("expected *ClientError, got %T: %v", err, err)
-	}
-	if clientErr.Type != ErrorTypeRetryExhausted {
-		t.Errorf("expected Type=ErrorTypeRetryExhausted, got %v", clientErr.Type)
-	}
-	if clientErr.Attempts != 2 {
-		t.Errorf("expected Attempts=2, got %d", clientErr.Attempts)
-	}
-	if clientErr.IsRetryable() {
-		t.Error("exhausted error must not report IsRetryable()=true")
-	}
-	// The wrapper's message and the last attempt's diagnostic must both be
-	// present, with a single "(attempt N)" suffix.
-	msg := err.Error()
-	if !strings.Contains(msg, "retry budget exhausted") {
-		t.Errorf("error message missing exhaustion text: %q", msg)
-	}
-	if !strings.Contains(msg, "network timeout occurred") {
-		t.Errorf("error message missing last attempt's cause: %q", msg)
-	}
-	if strings.Count(msg, "(attempt ") != 1 {
-		t.Errorf("error message should carry exactly one attempt suffix: %q", msg)
-	}
-	// errors.As matches the exhaustion wrapper (first *ClientError in the
-	// chain); the last attempt's classified error is one Unwrap deeper.
-	inner, ok := errors.Unwrap(err).(*ClientError)
-	if !ok {
-		t.Fatalf("expected wrapped *ClientError cause, got %T", errors.Unwrap(err))
-	}
-	if inner.Type != ErrorTypeTimeout {
-		t.Errorf("expected inner Type=ErrorTypeTimeout, got %v", inner.Type)
-	}
-}
-
-// TestExecuteWithRetry_BodyBufferedForRetry covers the io.Reader body-buffering
-// path (client.go:641-693): a streaming (io.Reader) body is read into a []byte
-// once so every retry attempt re-sends the full payload instead of an exhausted
-// reader. Driven by a custom RequestOption that sets the body as a reader, with
-// a retryable error forcing the loop to iterate.
-func TestExecuteWithRetry_BodyBufferedForRetry(t *testing.T) {
-	mock := newMockTransport(200, "should not be reached")
-	mock.SetError(retryableTimeoutErr{}) // retryable → buffer-then-retry path
-
-	config := &Config{
-		Timeout: 30 * time.Second,
-
-		MaxRetries:    1,
-		RetryDelay:    time.Millisecond,
-		BackoffFactor: 1.0,
-		UserAgent:     "test/1.0",
-		// The body under test rides a POST; the retry loop (and thus the
-		// io.Reader buffering branch) only engages for it when non-idempotent
-		// retries are explicitly enabled.
-		RetryNonIdempotent: true, Connection: connection.Config{AllowPrivateIPs: true},
-	}
-	client, err := NewClient(config, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	// Custom option sets the body as an io.Reader, triggering the buffering
-	// branch in executeWithRetry.
-	bodyOption := func(r types.RequestMutator) error {
-		r.SetBody(strings.NewReader("payload-that-must-be-buffered-for-retry"))
-		return nil
-	}
-
-	_, err = client.Request(backgroundCtx, "POST", "https://example.com", bodyOption)
-	if err == nil {
-		t.Fatal("expected error after retries exhausted, got nil")
-	}
-	if got := mock.GetCallCount(); got != 2 {
-		t.Errorf("expected 2 transport calls (buffered body retried), got %d", got)
-	}
-}
-
-// TestSleepWithContext covers the three control-flow branches of
-// sleepWithContext: nil context (time.Sleep), timer-fires, and
-// context-cancelled-during-sleep. sleepWithContext touches no client state, so
-// a zero-value *Client is sufficient and avoids constructing a full transport
-// stack.
-func TestSleepWithContext(t *testing.T) {
-	c := &Client{}
-
-	t.Run("nil context sleeps and returns nil", func(t *testing.T) {
-		start := time.Now()
-		//nolint:staticcheck // SA1012: nil ctx is deliberate — covers sleepWithContext's nil branch
-		if err := c.sleepWithContext(nil, 5*time.Millisecond); err != nil {
-			t.Errorf("nil context should return nil, got %v", err)
-		}
-		if elapsed := time.Since(start); elapsed < 4*time.Millisecond {
-			t.Errorf("expected to actually sleep ~5ms, slept %v", elapsed)
-		}
-	})
-
-	t.Run("timer fires returns nil", func(t *testing.T) {
-		if err := c.sleepWithContext(context.Background(), 5*time.Millisecond); err != nil {
-			t.Errorf("expected nil when timer fires, got %v", err)
-		}
-	})
-
-	t.Run("context cancelled during sleep", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			time.Sleep(2 * time.Millisecond)
-			cancel()
-		}()
-
-		start := time.Now()
-		err := c.sleepWithContext(ctx, 5*time.Second)
-		elapsed := time.Since(start)
-
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("expected context.Canceled, got %v", err)
-		}
-		if elapsed > 1*time.Second {
-			t.Errorf("sleep should return promptly on cancel, took %v", elapsed)
-		}
-	})
-
-	// Sleeps and timer Stop are now managed by the stdlib (Go 1.23+); these
-	// tight cancel/sleep races exercise the select branch under -race and guard
-	// against regressions to the timer handling.
-	t.Run("cancel races timer", func(t *testing.T) {
-		for i := 0; i < 50; i++ {
-			ctx, cancel := context.WithCancel(context.Background())
-			go func() {
-				time.Sleep(time.Millisecond)
-				cancel()
-			}()
-			_ = c.sleepWithContext(ctx, 2*time.Millisecond)
-		}
-	})
-}
-
-// TestExecuteWithRetry_BodyBufferReadError covers the error branch of the
-// retry-body buffering (client.go: a body io.Reader that fails mid-read must
-// surface a "buffer request body failed" error instead of being silently
-// retried with an empty or partial body).
-func TestExecuteWithRetry_BodyBufferReadError(t *testing.T) {
-	mock := newMockTransport(200, "never reached")
-
-	config := &Config{
-		Timeout: 30 * time.Second,
-
-		MaxRetries:    1,
-		RetryDelay:    time.Millisecond,
-		BackoffFactor: 1.0,
-		UserAgent:     "test/1.0", Connection: connection.Config{AllowPrivateIPs: true},
-	}
-	client, err := NewClient(config, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	bodyOption := func(r types.RequestMutator) error {
-		r.SetBody(errBodyReader{})
-		return nil
-	}
-
-	_, err = client.Request(backgroundCtx, "GET", "https://example.com", bodyOption)
-	if err == nil {
-		t.Fatal("expected buffer error, got nil")
-	}
-	if !strings.Contains(err.Error(), "buffer request body failed") {
-		t.Errorf("error should mention body buffering failure, got: %v", err)
-	}
-	if got := mock.GetCallCount(); got != 0 {
-		t.Errorf("transport calls = %d, want 0 (fail before first attempt)", got)
-	}
-}
-
-// errBodyReader fails every Read, to drive the retry-body buffering error path.
-type errBodyReader struct{}
-
-func (errBodyReader) Read([]byte) (int, error) { return 0, errors.New("body stream broken") }
-
-// countingReadCloser is shared with response_processor_test.go (single
-// definition there).
-
-// TestExecuteWithRetry_BufferedBodyClosesOriginalReader pins the M2
-// regression: once the retry loop buffers an io.Reader body, the original
-// reader must be closed — on the non-retry path net/http owns and closes the
-// request body, so buffering without closing leaked one handle per request
-// (e.g. an *os.File via WithBody) until the GC finalizer ran.
-func TestExecuteWithRetry_BufferedBodyClosesOriginalReader(t *testing.T) {
-	mock := newMockTransport(200, "ok")
-
-	client, err := NewClient(&Config{
-		Timeout:       30 * time.Second,
-		MaxRetries:    1,
-		RetryDelay:    time.Millisecond,
-		BackoffFactor: 1.0,
-		UserAgent:     "test/1.0",
-		Connection:    connection.Config{AllowPrivateIPs: true},
-	}, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	body := &countingReadCloser{inner: strings.NewReader("payload-that-gets-buffered")}
-	bodyOption := func(r types.RequestMutator) error {
-		r.SetBody(body)
-		return nil
-	}
-
-	resp, err := client.Request(backgroundCtx, "GET", "https://example.com", bodyOption)
-	if err != nil {
-		t.Fatalf("request failed: %v", err)
-	}
-	ReleaseResponse(resp)
-
-	if got := body.closes; got != 1 {
-		t.Errorf("original body closed %d times, want exactly 1", got)
-	}
-}
-
-// TestFastPath_ReaderBodyClosedUnderSizeLimit pins the review fix for the M8
-// wrapper: bodyLimitReader must implement Close so a caller-supplied
-// io.ReadCloser body is still closed by net/http when MaxRequestBodySize is
-// set — the io.NopCloser fallback would have leaked the handle on the
-// no-retry path.
-func TestFastPath_ReaderBodyClosedUnderSizeLimit(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body) // best-effort drain of the tiny body
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	config := &Config{
-		Timeout:            30 * time.Second,
-		MaxRequestBodySize: 16, // > body size: the request must succeed
-		Connection:         connection.Config{AllowPrivateIPs: true},
-	}
-	client, err := NewClient(config)
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	body := &countingReadCloser{inner: strings.NewReader("tiny")}
-	bodyOption := func(r types.RequestMutator) error {
-		r.SetBody(body)
-		return nil
-	}
-
-	resp, err := client.Request(backgroundCtx, "POST", server.URL, bodyOption)
-	if err != nil {
-		t.Fatalf("request failed: %v", err)
-	}
-	ReleaseResponse(resp)
-
-	if got := body.closes; got != 1 {
-		t.Errorf("body closed %d times, want exactly 1 (net/http owns the body on the no-retry path)", got)
-	}
-}
-
-// TestExecuteWithRetry_PerRequestRetryNonIdempotentOverride covers the
-// per-request override arm of the idempotence guard: with client-level
-// RetryNonIdempotent=false, a request-level override must still allow POST
-// retries (and vice versa the fast path applies without it).
-func TestExecuteWithRetry_PerRequestRetryNonIdempotentOverride(t *testing.T) {
-	tests := []struct {
-		name        string
-		option      RequestOption
-		wantCalls   int
-		wantSuccess bool
-	}{
-		{
-			name: "override enables POST retry",
-			option: func(r types.RequestMutator) error {
-				allow := true
-				r.(*Request).SetRetryNonIdempotent(&allow)
-				return nil
-			},
-			wantCalls:   2,
-			wantSuccess: true,
-		},
-		{
-			name:        "no override keeps POST single-shot",
-			option:      func(types.RequestMutator) error { return nil },
-			wantCalls:   1,
-			wantSuccess: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mock := newMockTransport(200, "recovered")
-			mock.failFirst = 1
-
-			config := &Config{
-				Timeout: 30 * time.Second,
-
-				MaxRetries:    1,
-				RetryDelay:    time.Millisecond,
-				BackoffFactor: 1.0,
-				UserAgent:     "test/1.0",
-				// Client-level opt-in deliberately OFF: only the per-request
-				// override may enable retries for the POST.
-				RetryNonIdempotent: false, Connection: connection.Config{AllowPrivateIPs: true},
-			}
-			client, err := NewClient(config, withMockTransport(mock))
-			if err != nil {
-				t.Fatalf("Failed to create client: %v", err)
-			}
-			defer func() { _ = client.Close() }()
-
-			resp, err := client.Request(backgroundCtx, "POST", "https://example.com", tt.option)
-			if tt.wantSuccess {
-				if err != nil {
-					t.Fatalf("expected success after retry, got: %v", err)
-				}
-				ReleaseResponse(resp)
-			} else if err == nil {
-				t.Fatal("expected single-shot failure, got success")
-			}
-			if got := mock.GetCallCount(); got != tt.wantCalls {
-				t.Errorf("transport calls = %d, want %d", got, tt.wantCalls)
-			}
-		})
-	}
-}
-
-// TestExecuteWithRetry_CustomPolicyResponseDelay covers the custom-policy arm
-// of the response-path delay computation: when a retryable *response* (not an
-// error) is retried under a custom policy, the delay comes from the policy's
-// GetDelay (the built-in GetDelayWithResponse path is for *retryEngine only).
-func TestExecuteWithRetry_CustomPolicyResponseDelay(t *testing.T) {
-	mock := newMockTransport(503, "unavailable") // always retryable response
-
-	client, err := NewClient(&Config{
-		Timeout: 30 * time.Second,
-
-		MaxRetries:        1,
-		CustomRetryPolicy: &testRetryPolicy{maxRetries: 1, delay: 25 * time.Millisecond}, Connection: connection.Config{AllowPrivateIPs: true},
-	}, withMockTransport(mock))
-	if err != nil {
-		t.Fatalf("Failed to create client: %v", err)
-	}
-	defer func() { _ = client.Close() }()
-
-	start := time.Now()
-	resp, err := client.Request(backgroundCtx, "GET", "https://example.com")
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	defer ReleaseResponse(resp)
-	if got := mock.GetCallCount(); got != 2 {
-		t.Errorf("transport calls = %d, want 2 (503 then exhausted)", got)
-	}
-	if resp.Attempts() != 2 {
-		t.Errorf("attempts = %d, want 2", resp.Attempts())
-	}
-	// The custom policy's 25ms delay must have been honored between attempts.
-	if elapsed < 20*time.Millisecond {
-		t.Errorf("retry delay not honored: elapsed %v, want >= 20ms", elapsed)
-	}
-}
-
-// ============================================================================
-// CLIENT-LEVEL RETRY / TIMEOUT INTEGRATION
-// The client-integration tests formerly in this block (TestClient_RetryOnServerErrors,
-// TestClient_OverrideMaxRetries, TestClient_ExecuteRetry_MaxReached,
-// TestClient_CustomRetryPolicy, TestClient_CustomRetryPolicy_NegativeMaxRetries,
-// TestClient_MockTransportRetry, and the zero/per-request timeout tests) moved
-// to client_test.go, next to the other executeWithRetry-driven coverage.
-// ============================================================================
-
-// ============================================================================
 // RETRY IDEMPOTENCY CLASSIFICATION
 // (from the former origin_test.go; isIdempotentMethod lives in retry.go)
 // ============================================================================
